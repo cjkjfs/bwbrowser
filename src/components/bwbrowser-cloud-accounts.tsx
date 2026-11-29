@@ -118,7 +118,14 @@ import { useBwbrowserPermissions } from "@/hooks/use-bwbrowser-permissions";
 import { useProxyEvents } from "@/hooks/use-proxy-events";
 import { translateBackendError } from "@/lib/backend-errors";
 import { CLOUD_ROOT } from "@/lib/cloud-config";
+import { cloudPrefLoad, cloudPrefSave } from "@/lib/cloud-prefs";
 import { textToQrDataUrl } from "@/lib/qrcode";
+import {
+  isBarePhoneNumber,
+  isSmsTimeStale,
+  normalize_sms_url,
+  smsTimeShort,
+} from "@/lib/sms-link";
 import { showErrorToast, showSuccessToast } from "@/lib/toast-utils";
 import { extractSecretFromUrl, generateTOTP } from "@/lib/totp";
 import { cn } from "@/lib/utils";
@@ -683,10 +690,13 @@ export function BwbrowserCloudAccountsDialog({
   const { t } = useTranslation();
   const [sorting, setSorting] = useState<SortingState>([]);
   // 列显隐：表头「列设置」可勾选（平台/归属/环境/节点IP/时区/Cookie更新/备注标签编辑/操作）；
-  // 选择通过 ui_pref_save/ui_pref_load 存本地 JSON 文件（settings_dir/ui_pref_cloud_columns.json），
+  // 选择通过云端用户设置 KV 存储（2026-11-29 前：本地 JSON 文件 ui_pref_cloud_columns.json，已迁移）。
   // 不用 webview localStorage——指纹浏览器缓存清理/重装/换 profile 会清掉 webview 数据，
   // 本地文件才是真正的"保存到本地"（用户反馈重新登录后设置丢失）。默认全部开启。
-  const CLOUD_COLUMNS_PREF_KEY = "cloud_columns";
+  // 2026-11-29 起存云端用户设置 KV（save_user_setting，登录用户级）：
+  // 换机子登录同一账号即同步。localStorage 仅作离线缓存兜底（云端读失败时用上次同步值）。
+  const CLOUD_COLUMNS_PREF_KEY = "ui_cloud_columns";
+  const CLOUD_COLUMNS_CACHE_KEY = "bwbrowser_cloud_columns_cache";
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({
     platform: true,
     owner_name: true,
@@ -697,25 +707,55 @@ export function BwbrowserCloudAccountsDialog({
     remark_tags: true,
     actions: true,
   });
-  // 组件挂载后从本地文件恢复上次的选择（文件不存在/损坏时保持默认全开）
+  // 组件挂载后恢复上次的选择：云端优先 → 本地缓存 → 旧本地文件（ui_pref_cloud_columns 迁移上云）
   useEffect(() => {
-    void invoke<string | null>("ui_pref_load", {
-      key: CLOUD_COLUMNS_PREF_KEY,
-    })
-      .then((raw) => {
-        if (!raw) return;
-        try {
-          const saved = JSON.parse(raw) as VisibilityState;
-          if (saved && typeof saved === "object") {
-            setColumnVisibility((prev) => ({ ...prev, ...saved }));
-          }
-        } catch {
-          // 文件内容损坏：保持默认
+    let cancelled = false;
+    const apply = (raw: string) => {
+      try {
+        const saved = JSON.parse(raw) as VisibilityState;
+        if (saved && typeof saved === "object") {
+          setColumnVisibility((prev) => ({ ...prev, ...saved }));
         }
-      })
-      .catch(() => {
-        // 读取失败（文件缺失等）：保持默认
-      });
+      } catch {
+        // 内容损坏：保持默认
+      }
+    };
+    void cloudPrefLoad(CLOUD_COLUMNS_PREF_KEY).then((remote) => {
+      if (cancelled) return;
+      if (remote) {
+        apply(remote);
+        try {
+          localStorage.setItem(CLOUD_COLUMNS_CACHE_KEY, remote);
+        } catch {
+          /* 缓存写失败忽略 */
+        }
+        return;
+      }
+      // 云端无数据：本地缓存 → 旧本地文件（迁移源）
+      try {
+        const cached = localStorage.getItem(CLOUD_COLUMNS_CACHE_KEY);
+        if (cached) {
+          apply(cached);
+          return;
+        }
+      } catch {
+        /* localStorage 不可用忽略 */
+      }
+      void invoke<string | null>("ui_pref_load", { key: "cloud_columns" })
+        .then((legacy) => {
+          if (cancelled || !legacy) return;
+          apply(legacy);
+          void cloudPrefSave(
+            CLOUD_COLUMNS_PREF_KEY,
+            legacy,
+            CLOUD_COLUMNS_CACHE_KEY,
+          );
+        })
+        .catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const handleColumnVisibilityChange = useCallback(
@@ -724,13 +764,12 @@ export function BwbrowserCloudAccountsDialog({
     ) => {
       setColumnVisibility((prev) => {
         const next = typeof updater === "function" ? updater(prev) : updater;
-        // 持久化到本地文件（不受 webview 缓存清理/重装影响；失败仅本次会话生效）
-        void invoke("ui_pref_save", {
-          key: CLOUD_COLUMNS_PREF_KEY,
-          value: JSON.stringify(next),
-        }).catch(() => {
-          // 存储不可用时忽略
-        });
+        // 持久化到云端（换机子同步）+ 本地缓存兜底；失败仅本次会话生效
+        void cloudPrefSave(
+          CLOUD_COLUMNS_PREF_KEY,
+          JSON.stringify(next),
+          CLOUD_COLUMNS_CACHE_KEY,
+        );
         return next;
       });
     },
@@ -738,27 +777,52 @@ export function BwbrowserCloudAccountsDialog({
     [],
   );
   // 文字大小三档（小/中/大）：作用域 class 挂在弹窗根节点上，由 globals.css
-  // 按档位覆盖表格里所有字号工具类；选择存 localStorage，下次打开保持。
+  // 按档位覆盖表格里所有字号工具类；2026-11-29 起存云端用户 KV（换机子同步），
+  // localStorage 仅作离线缓存兜底。
+  const FONT_SIZE_PREF_KEY = "ui_cloud_font_size";
+  const FONT_SIZE_CACHE_KEY = "bwbrowser_cloud_font_size";
   const [cloudFontSize, setCloudFontSize] = useState<
     "small" | "medium" | "large"
-  >(
-    (() => {
-      try {
-        const raw = localStorage.getItem("bwbrowser_cloud_font_size");
-        return raw === "small" || raw === "large" ? raw : "medium";
-      } catch {
-        return "medium";
+  >("medium");
+  // 异步恢复：云端优先 → 本地缓存兜底；云端无数据但本地有 → 顺手迁移上云
+  useEffect(() => {
+    let cancelled = false;
+    const apply = (raw: string | null) => {
+      if (!cancelled && (raw === "small" || raw === "large")) {
+        setCloudFontSize(raw);
       }
-    })(),
-  );
+    };
+    void cloudPrefLoad(FONT_SIZE_PREF_KEY).then((remote) => {
+      if (cancelled) return;
+      if (remote) {
+        apply(remote);
+        try {
+          localStorage.setItem(FONT_SIZE_CACHE_KEY, remote);
+        } catch {
+          /* 忽略 */
+        }
+        return;
+      }
+      try {
+        const cached = localStorage.getItem(FONT_SIZE_CACHE_KEY);
+        if (cached) {
+          apply(cached);
+          void cloudPrefSave(FONT_SIZE_PREF_KEY, cached, FONT_SIZE_CACHE_KEY);
+        }
+      } catch {
+        /* 忽略 */
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const handleFontSizeChange = useCallback(
     (size: "small" | "medium" | "large") => {
       setCloudFontSize(size);
-      try {
-        localStorage.setItem("bwbrowser_cloud_font_size", size);
-      } catch {
-        // 存储不可用时仅本次会话生效
-      }
+      void cloudPrefSave(FONT_SIZE_PREF_KEY, size, FONT_SIZE_CACHE_KEY);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     },
     [],
   );
@@ -775,34 +839,69 @@ export function BwbrowserCloudAccountsDialog({
     new Set(),
   );
   const [sectorFilter, setSectorFilter] = useState<string | null>(null);
-  // 筛选栏 tab 显示设置：各组被隐藏的项（赛道/人员/平台），保存到本地 localStorage。
+  // 筛选栏 tab 显示设置：各组被隐藏的项（赛道/人员/平台），2026-11-29 起存云端用户 KV。
   // 语义：设置面板里勾选 = 显示 tab，不勾选 = 隐藏该 tab；存"隐藏列表"，新增人员/赛道/平台默认显示。
+  // localStorage 仅作离线缓存兜底（云端读失败时用上次同步值）。
+  const FILTER_HIDDEN_PREF_KEY = "ui_filter_hidden";
+  const FILTER_HIDDEN_CACHE_KEY = "bwbrowser_cloud_filter_hidden_v1";
   const [filterHidden, setFilterHidden] = useState<{
     sectors: string[];
     owners: number[];
     platforms: string[];
-  }>(() => {
-    try {
-      const raw = localStorage.getItem("bwbrowser_cloud_filter_hidden_v1");
-      if (raw) {
+  }>({ sectors: [], owners: [], platforms: [] });
+  // 异步恢复：云端优先 → 本地缓存兜底；云端无数据但本地有 → 顺手迁移上云
+  useEffect(() => {
+    let cancelled = false;
+    const apply = (raw: string) => {
+      try {
         const p = JSON.parse(raw) as {
           sectors?: unknown;
           owners?: unknown;
           platforms?: unknown;
         };
-        return {
+        const next = {
           sectors: Array.isArray(p.sectors) ? (p.sectors as string[]) : [],
           owners: Array.isArray(p.owners) ? (p.owners as number[]) : [],
           platforms: Array.isArray(p.platforms)
             ? (p.platforms as string[])
             : [],
         };
+        if (!cancelled) setFilterHidden(next);
+      } catch {
+        /* 数据损坏时忽略，保持默认全显示 */
       }
-    } catch {
-      /* 本地数据损坏时忽略，回退默认全显示 */
-    }
-    return { sectors: [], owners: [], platforms: [] };
-  });
+    };
+    void cloudPrefLoad(FILTER_HIDDEN_PREF_KEY).then((remote) => {
+      if (cancelled) return;
+      if (remote) {
+        apply(remote);
+        try {
+          localStorage.setItem(FILTER_HIDDEN_CACHE_KEY, remote);
+        } catch {
+          /* 忽略 */
+        }
+        return;
+      }
+      // 云端无数据：本地缓存（同时也是迁移源）
+      try {
+        const cached = localStorage.getItem(FILTER_HIDDEN_CACHE_KEY);
+        if (cached) {
+          apply(cached);
+          void cloudPrefSave(
+            FILTER_HIDDEN_PREF_KEY,
+            cached,
+            FILTER_HIDDEN_CACHE_KEY,
+          );
+        }
+      } catch {
+        /* 忽略 */
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const updateFilterHidden = useCallback(
     (
       patch: Partial<{
@@ -813,17 +912,16 @@ export function BwbrowserCloudAccountsDialog({
     ) => {
       setFilterHidden((prev) => {
         const next = { ...prev, ...patch };
-        try {
-          localStorage.setItem(
-            "bwbrowser_cloud_filter_hidden_v1",
-            JSON.stringify(next),
-          );
-        } catch {
-          /* 写入失败不影响功能，仅不持久化 */
-        }
+        // 持久化到云端（换机子同步）+ 本地缓存兜底；失败仅本次会话生效
+        void cloudPrefSave(
+          FILTER_HIDDEN_PREF_KEY,
+          JSON.stringify(next),
+          FILTER_HIDDEN_CACHE_KEY,
+        );
         return next;
       });
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   const [autofillEnabled, setAutofillEnabled] = useState(true);
@@ -1184,85 +1282,106 @@ export function BwbrowserCloudAccountsDialog({
     code: "",
     error: "",
   });
-  // 短信验证码（展开扫码区时自动获取一次；链接是一次性的，不轮询）
-  const [qrSms, setQrSms] = useState<{ code: string; error: string }>({
-    code: "",
-    error: "",
-  });
+  // Google Authenticator 倒计时（30 秒 TOTP 周期内剩余秒数）
+  const [totpCountdown, setTotpCountdown] = useState(0);
+  // 短信验证码（展开扫码区时自动获取一次；time = 服务端短信接收时间）
+  const [qrSms, setQrSms] = useState<{
+    code: string;
+    error: string;
+    time: string;
+  }>({ code: "", error: "", time: "" });
   const [qrSmsLoading, setQrSmsLoading] = useState(false);
 
-  // 从 safe_link 提取 secret 并拉取 2FA 验证码（每 30 秒自动刷新）
-  useEffect(() => {
-    if (editQrFolded || !editAccount) return;
-    let cancelled = false;
-    const safeLink = editDetail?.safe_link || editAccount.safe_link || "";
-    const fetch2fa = async () => {
-      if (cancelled) return;
-      try {
-        const secret = extractSecretFromUrl(safeLink);
-        if (secret) {
-          const code = await generateTOTP(secret);
-          if (!cancelled) setQr2fa({ code, error: "" });
-          return;
-        }
-        // 无 secret 的完整链接：直接 fetch 取 6 位数字
-        const res = await fetch(safeLink);
-        const text = await res.text();
-        const match = text.match(/\b\d{6}\b/);
-        if (!cancelled) {
-          setQr2fa(
-            match
-              ? { code: match[0], error: "" }
-              : { code: "", error: "未取到验证码" },
-          );
-        }
-      } catch {
-        if (!cancelled) setQr2fa({ code: "", error: "获取失败" });
-      }
-    };
-    fetch2fa();
-    // 2026-11-29：30 秒 → 10 秒刷新一次（用户要求；服务端 2fa.php 出码是确定性的，
-    // 同一 30 秒窗口内重复拉取返回同一个码，不会有副作用）
-    const timer = setInterval(fetch2fa, 10_000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [editQrFolded, editAccount, editDetail]);
-
-  // 拉短信验证码（2026-11-29 改自动获取：展开折叠区即拉一次；链接通常一次性，不轮询）
-  const fetchQrSms = useCallback(async () => {
-    if (!editAccount) return;
-    const smsUrl = editDetail?.bind_phone || editAccount.bind_phone || "";
-    if (!smsUrl) {
-      setQrSms({ code: "", error: "未配置短信链接" });
-      return;
-    }
-    setQrSmsLoading(true);
+  // 2FA 出码逻辑（提成回调：刷新倒计时 tick 在 10 秒周期边界时也会调用）
+  const refresh2fa = useCallback(async () => {
+    const safeLink = editDetail?.safe_link || editAccount?.safe_link || "";
+    if (!safeLink) return;
     try {
-      const res = await fetch(smsUrl);
+      const secret = extractSecretFromUrl(safeLink);
+      if (secret) {
+        const code = await generateTOTP(secret);
+        setQr2fa({ code, error: "" });
+        return;
+      }
+      // 无 secret 的完整链接：直接 fetch 取 6 位数字
+      const res = await fetch(safeLink);
       const text = await res.text();
-      const match = text.match(/\b\d{4,6}\b/);
-      setQrSms(
+      const match = text.match(/\b\d{6}\b/);
+      setQr2fa(
         match
           ? { code: match[0], error: "" }
           : { code: "", error: "未取到验证码" },
       );
     } catch {
-      setQrSms({ code: "", error: "获取失败" });
+      setQr2fa({ code: "", error: "获取失败" });
+    }
+  }, [editAccount, editDetail]);
+
+  // 拉短信验证码（bind_phone 兼容纯手机号与完整链接，normalize_sms_url 归一化）
+  const fetchQrSms = useCallback(async () => {
+    if (!editAccount) return;
+    const rawSms = editDetail?.bind_phone || editAccount.bind_phone || "";
+    if (!rawSms.trim()) {
+      setQrSms({ code: "", error: "未配置短信链接", time: "" });
+      return;
+    }
+    setQrSmsLoading(true);
+    try {
+      const res = await fetch(normalize_sms_url(rawSms));
+      const text = await res.text();
+      let code = "";
+      let time = "";
+      try {
+        const json = JSON.parse(text);
+        code = json.code || "";
+        time = json.time || "";
+      } catch {
+        const match = text.match(/\b\d{4,8}\b/);
+        if (match) code = match[0];
+        // HTML 大字页兜底：meta 行「2026-11-29 15:48:03 · 边军政 · 来自 xxx」取时间
+        const t = text.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
+        if (t) time = t[1];
+      }
+      // 服务端无码时 code 可能是「暂无」占位文本，不算验证码
+      if (code && !/^\d{4,8}$/.test(code)) code = "";
+      setQrSms(
+        code
+          ? { code, error: "", time }
+          : { code: "", error: "未取到验证码", time: "" },
+      );
+    } catch {
+      setQrSms({ code: "", error: "获取失败", time: "" });
     } finally {
       setQrSmsLoading(false);
     }
   }, [editAccount, editDetail]);
 
-  // 展开扫码区时自动拉短信验证码（每次展开只拉一次）
-  const qrSmsAutoFetchedRef = useRef(false);
+  // 展开扫码区：立即出 2FA 码 + 立即拉一次短信验证码
   useEffect(() => {
     if (editQrFolded || !editAccount) return;
-    if (qrSmsAutoFetchedRef.current) return;
-    qrSmsAutoFetchedRef.current = true;
+    refresh2fa();
     void fetchQrSms();
-  }, [editQrFolded, editAccount, fetchQrSms]);
+  }, [editQrFolded, editAccount, refresh2fa, fetchQrSms]);
+
+  // 刷新倒计时：10 秒周期剩余秒数，每秒跳一次。
+  // 周期边界（剩余秒数从 1 → 10 跳变）同时刷新 2FA + 短信验证码。
+  useEffect(() => {
+    if (editQrFolded || !editAccount) return;
+    let lastRemain = 0;
+    const tick = () => {
+      const remain = 10 - (Math.floor(Date.now() / 1000) % 10);
+      setTotpCountdown(remain);
+      // 从 1 → 10 的跳变即新周期开始，2FA 与短信一起刷新
+      if (lastRemain === 1 && remain === 10) {
+        void refresh2fa();
+        void fetchQrSms();
+      }
+      lastRemain = remain;
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [editQrFolded, editAccount, refresh2fa, fetchQrSms]);
   // 探测本机常见浏览器默认数据目录（打开编辑弹窗时触发）
   const loadImportDirs = useCallback(async () => {
     try {
@@ -1477,7 +1596,15 @@ export function BwbrowserCloudAccountsDialog({
     Record<number, { code: string; loading: boolean; time: number }>
   >({});
   const [smsCodes, setSmsCodes] = useState<
-    Record<number, { code: string; loading: boolean; time: number }>
+    Record<
+      number,
+      {
+        code: string;
+        loading: boolean;
+        time: number;
+        smsTime?: string;
+      }
+    >
   >({});
 
   // 订阅代理事件（hook 内部维持云端代理缓存与监听；VPS 菜单移除后不再取 storedProxies）
@@ -1692,25 +1819,26 @@ export function BwbrowserCloudAccountsDialog({
     [accounts],
   );
 
-  // 刷新短信验证码
+  // 刷新短信验证码（bind_phone 兼容纯手机号与完整链接）
   const handleRefreshSms = useCallback(
     async (accountId: number) => {
       const account = accounts.find((a) => a.id === accountId);
-      if (!account?.bind_phone) {
+      if (!account?.bind_phone?.trim()) {
         showErrorToast("该账号未配置短信验证链接");
         return;
       }
       setSmsCodes((prev) => ({
         ...prev,
-        [accountId]: { code: "", loading: true, time: Date.now() },
+        [accountId]: { code: "", loading: true, time: Date.now(), smsTime: "" },
       }));
       try {
-        const res = await fetch(account.bind_phone, {
+        const res = await fetch(normalize_sms_url(account.bind_phone), {
           method: "GET",
           headers: { "Content-Type": "application/json" },
         });
         const text = await res.text();
         let code = "";
+        let smsTime = "";
         try {
           const json = JSON.parse(text);
           code =
@@ -1720,26 +1848,47 @@ export function BwbrowserCloudAccountsDialog({
             json.sms_code ||
             json.msg_code ||
             "";
+          smsTime = json.time || "";
         } catch {
-          const match = text.match(/\b\d{4,6}\b/);
+          const match = text.match(/\b\d{4,8}\b/);
           if (match) code = match[0];
+          // HTML 大字页兜底：meta 行取短信接收时间
+          const t = text.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
+          if (t) smsTime = t[1];
         }
+        // 服务端无码时可能返回「暂无」占位文本，不算验证码
+        if (code && !/^\d{4,8}$/.test(code)) code = "";
         if (code) {
           setSmsCodes((prev) => ({
             ...prev,
-            [accountId]: { code, loading: false, time: Date.now() },
+            [accountId]: {
+              code,
+              loading: false,
+              time: Date.now(),
+              smsTime,
+            },
           }));
         } else {
           setSmsCodes((prev) => ({
             ...prev,
-            [accountId]: { code: "", loading: false, time: Date.now() },
+            [accountId]: {
+              code: "",
+              loading: false,
+              time: Date.now(),
+              smsTime: "",
+            },
           }));
           showErrorToast("未获取到短信验证码");
         }
       } catch (e) {
         setSmsCodes((prev) => ({
           ...prev,
-          [accountId]: { code: "", loading: false, time: Date.now() },
+          [accountId]: {
+            code: "",
+            loading: false,
+            time: Date.now(),
+            smsTime: "",
+          },
         }));
         showErrorToast(
           `获取短信验证码失败: ${e instanceof Error ? e.message : String(e)}`,
@@ -1871,10 +2020,9 @@ export function BwbrowserCloudAccountsDialog({
       setEditDetail(null);
       setEditLoading(true);
       setEditDialogOpen(true);
-      // 重置扫码区状态：内联二维码收起、短信自动拉取标记复位、验证码清空
+      // 重置扫码区状态：内联二维码收起、验证码清空（自动拉取由展开 effect 处理）
       setQrField(null);
-      qrSmsAutoFetchedRef.current = false;
-      setQrSms({ code: "", error: "" });
+      setQrSms({ code: "", error: "", time: "" });
       setQr2fa({ code: "", error: "" });
       // 重置导入状态并探测本机浏览器默认数据目录
       setEditImportMsg("");
@@ -4158,29 +4306,52 @@ export function BwbrowserCloudAccountsDialog({
               cell: ({ row }: { row: { original: BwbrowserAccount } }) => {
                 const account = row.original;
                 const phone = account.bind_phone;
+                const canFetchSms =
+                  !!phone?.trim() &&
+                  (phone.startsWith("http") || isBarePhoneNumber(phone));
                 const smsState = smsCodes[account.id];
                 return (
                   <div className="inline-flex items-center gap-1">
-                    {phone ? (
-                      phone.startsWith("http") ? (
-                        smsState?.code ? (
-                          // 与 2FA 列同款：取到验证码后显示为可点击复制的大字按钮
-                          <button
-                            type="button"
-                            className="inline-flex items-center rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-xs font-bold text-emerald-600 cursor-pointer hover:bg-emerald-500/20 dark:text-emerald-400"
-                            onClick={() => {
-                              navigator.clipboard.writeText(smsState.code);
-                              showSuccessToast("短信验证码已复制");
-                            }}
-                            title={`点击复制 · ${new Date(smsState.time).toLocaleTimeString("zh-CN")}`}
+                    {smsState?.code ? (
+                      // 已拉到验证码（纯手机号 / 链接通用）：显示为可点击复制的大字
+                      <>
+                        <button
+                          type="button"
+                          className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-xs font-bold cursor-pointer ${
+                            smsState.smsTime && isSmsTimeStale(smsState.smsTime)
+                              ? "bg-orange-500/10 text-orange-600 hover:bg-orange-500/20 dark:text-orange-400"
+                              : "bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400"
+                          }`}
+                          onClick={() => {
+                            navigator.clipboard.writeText(smsState.code);
+                            showSuccessToast("短信验证码已复制");
+                          }}
+                          title={
+                            smsState.smsTime
+                              ? `短信接收时间：${smsState.smsTime} · 点击复制`
+                              : "点击复制"
+                          }
+                        >
+                          {smsState.code}
+                        </button>
+                        {smsState.smsTime && (
+                          <span
+                            className={`text-[10px] ${
+                              isSmsTimeStale(smsState.smsTime)
+                                ? "text-orange-500"
+                                : "text-muted-foreground"
+                            }`}
+                            title={`短信接收时间：${smsState.smsTime}`}
                           >
-                            {smsState.code}
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium text-blue-600">
-                            已绑定
+                            {smsTimeShort(smsState.smsTime)}
                           </span>
-                        )
+                        )}
+                      </>
+                    ) : phone ? (
+                      phone.startsWith("http") ? (
+                        <span className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium text-blue-600">
+                          已绑定
+                        </span>
                       ) : (
                         <button
                           type="button"
@@ -4199,7 +4370,7 @@ export function BwbrowserCloudAccountsDialog({
                         未设置
                       </span>
                     )}
-                    {phone?.startsWith("http") && (
+                    {canFetchSms && (
                       <button
                         type="button"
                         onClick={() => void handleRefreshSms(account.id)}
@@ -7369,7 +7540,7 @@ export function BwbrowserCloudAccountsDialog({
                             bind_phone: e.target.value,
                           }))
                         }
-                        placeholder="短信验证手机号"
+                        placeholder="手机号（13938923130）或短信链接"
                         className={cn(
                           !editPerms.canEditAll && "bg-muted opacity-70",
                         )}
@@ -7560,14 +7731,27 @@ export function BwbrowserCloudAccountsDialog({
                           <>
                             <span
                               className="shrink-0 text-muted-foreground"
-                              title="10 秒自动刷新"
+                              title="30 秒周期自动刷新"
                             >
                               Google Authenticator
                             </span>
                             {qr2fa.code ? (
-                              <span className="font-mono text-lg font-bold tracking-widest text-primary">
-                                {qr2fa.code}
-                              </span>
+                              <>
+                                <span className="font-mono text-lg font-bold tracking-widest text-primary">
+                                  {qr2fa.code}
+                                </span>
+                                {/* 刷新倒计时：10 秒周期剩余秒数，最后 3 秒变红提醒 */}
+                                <span
+                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${
+                                    totpCountdown <= 3
+                                      ? "bg-destructive/15 text-destructive"
+                                      : "bg-muted text-muted-foreground"
+                                  }`}
+                                  title={`${totpCountdown} 秒后刷新`}
+                                >
+                                  {totpCountdown}
+                                </span>
+                              </>
                             ) : (
                               <span className="text-xs text-destructive">
                                 {qr2fa.error || "获取中..."}
@@ -7586,6 +7770,19 @@ export function BwbrowserCloudAccountsDialog({
                                 <span className="font-mono text-lg font-bold tracking-widest text-primary">
                                   {qrSms.code}
                                 </span>
+                                {/* 短信接收时间：悬停显示完整时间，超 5 分钟变橙提醒可能已过期 */}
+                                {qrSms.time && (
+                                  <span
+                                    className={`text-[10px] ${
+                                      isSmsTimeStale(qrSms.time)
+                                        ? "text-orange-500"
+                                        : "text-muted-foreground"
+                                    }`}
+                                    title={`短信接收时间：${qrSms.time}`}
+                                  >
+                                    {smsTimeShort(qrSms.time)}
+                                  </span>
+                                )}
                               </>
                             ) : (
                               <button
@@ -8490,7 +8687,7 @@ export function BwbrowserCloudAccountsDialog({
                   onChange={(e) =>
                     setAddForm((p) => ({ ...p, bind_phone: e.target.value }))
                   }
-                  placeholder="短信验证手机号"
+                  placeholder="手机号（13938923130）或短信链接"
                   className="h-8 text-xs"
                 />
               </div>

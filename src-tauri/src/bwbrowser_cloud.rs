@@ -7595,10 +7595,7 @@ async fn watch_account_browser_close(
           // Cookie 回传（sync_cookies_to_cloud → tiktok_accounts.cookie）
           // 完全隔离：不同表、不同闸门、互不覆盖。0 条不上传防误清空云端。
           if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
-            match crate::full_cookie_sync::export_full_cookies(
-              &profile,
-              &pm.get_profiles_dir(),
-            ) {
+            match crate::full_cookie_sync::export_full_cookies(&profile, &pm.get_profiles_dir()) {
               Ok(Some(json)) => {
                 match BWBROWSER_AUTH
                   .update_bwbrowser_full_cookies(account_id, &json)
@@ -8508,7 +8505,9 @@ async fn launch_account_impl(
           .bind_phone
           .map(|s| s.trim().to_string())
           .filter(|s| !s.is_empty());
-        if (login_account.is_some() && login_password.is_some()) || bind_phone.is_some() {
+        // 2026-11-29 放宽：逗哥配音等平台只需登录账号（无密码无手机号）。
+        // 旧条件「账号+密码齐全 或 手机号」会把纯账号账号挡在同步之外。
+        if login_account.is_some() || bind_phone.is_some() {
           Some((
             login_account.unwrap_or_default(),
             login_password.unwrap_or_default(),
@@ -8544,17 +8543,27 @@ async fn launch_account_impl(
           },
         ),
       );
-      // 手机号登录平台（逗哥配音等）：账号没有密码——只有 bind_phone 时
-      // 不覆盖 profile 已手动填的 email/password/totp，只补 phone
+      // 2026-11-29 改为按字段独立写入：逗哥等平台可能只有登录账号（无密码
+      // 无手机号），账号+密码齐全才写 email 的旧分支会把 email 永远挡在外面。
+      // 现在各字段有值就覆盖，无值保留 profile 已有值不动。
       let mut new_creds = profile.login_credentials.clone().unwrap_or_default();
-      if !login_email.is_empty() && !login_pwd.is_empty() {
+      if !login_email.is_empty() {
         new_creds.email = login_email.clone();
-        new_creds.password = login_pwd.clone();
-        new_creds.totp_secret = totp_secret.clone();
-        new_creds.phone = bind_phone.clone();
-      } else {
-        new_creds.phone = bind_phone.clone();
       }
+      if !login_pwd.is_empty() {
+        new_creds.password = login_pwd.clone();
+      }
+      if totp_secret.is_some() {
+        new_creds.totp_secret = totp_secret.clone();
+      }
+      // 2026-11-29：bind_phone 兼容两种写法（纯手机号 / 完整短信链接）。
+      // profile.phone 只存纯号码——自动填表 fetch_sms_code 会把它传给
+      // api_phone_sms.php 的 phone 参数，完整 URL 传过去会被服务端
+      // preg_replace('/\D/') 提取出错误数字导致永远匹配不到 SIM 号。
+      new_creds.phone = Some(extract_phone_number_from_bind_phone(
+        bind_phone.as_deref().unwrap_or(""),
+      ))
+      .filter(|s| !s.is_empty());
       match pm.update_profile_login_credentials(
         &app_handle,
         &profile.id.to_string(),
@@ -8865,11 +8874,7 @@ async fn launch_account_impl(
               .unwrap_or_else(|| "[]".to_string());
             let base = BwbrowserAuthManager::read_base_passwords(&profile_data);
 
-            let merged = crate::password_merge::merge(
-              base.as_deref(),
-              &local_json,
-              &cloud_json,
-            );
+            let merged = crate::password_merge::merge(base.as_deref(), &local_json, &cloud_json);
             let merged_json = crate::password_merge::entries_to_json(&merged.entries);
 
             if merged.cloud_shrink_anomaly {
@@ -8926,10 +8931,9 @@ async fn launch_account_impl(
       if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
         match BWBROWSER_AUTH.get_bwbrowser_full_cookies(account_id).await {
           Ok(Some(cloud_json)) if !cloud_json.trim().is_empty() && cloud_json != "null" => {
-            let profiles_dir = crate::profile::manager::ProfileManager::instance()
-              .get_profiles_dir();
-            let local_count =
-              crate::full_cookie_sync::count_local_cookies(&profile, &profiles_dir);
+            let profiles_dir =
+              crate::profile::manager::ProfileManager::instance().get_profiles_dir();
+            let local_count = crate::full_cookie_sync::count_local_cookies(&profile, &profiles_dir);
             if local_count > 0 {
               log_bwbrowser(
                 "launch_account",
@@ -9964,6 +9968,63 @@ pub fn parse_autofill(v: &serde_json::Value) -> Option<AutofillPlan> {
       .and_then(serde_json::Value::as_bool)
       .unwrap_or(false),
   })
+}
+
+/// 从云端账号 bind_phone 提取纯手机号（2026-11-29）。
+///
+/// bind_phone 兼容两种写法：
+/// - 纯手机号（13938923130 / 8613938923130）→ 去掉 86 前缀直接返回
+/// - 完整链接（https://yacm.xin/tk/phone_code.php?...&phone=13938923130）→
+///   取 phone 参数；取不到时回退整个串里的第一个 11 位手机号
+/// - 提取不到 → 空串（调用方 filter 掉，不污染 profile.phone）
+///
+/// 与前端 src/lib/sms-link.ts 的 extract_phone_number 行为对齐。
+pub fn extract_phone_number_from_bind_phone(raw: &str) -> String {
+  let s = raw.trim();
+  if s.is_empty() {
+    return String::new();
+  }
+  // 纯数字串：去 86 前缀
+  let digits_only = |v: &str| -> String {
+    let d: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() > 11 && d.starts_with("86") {
+      d[2..].to_string()
+    } else {
+      d
+    }
+  };
+  if s.chars().all(|c| c.is_ascii_digit()) {
+    return digits_only(s);
+  }
+  if s.starts_with("http://") || s.starts_with("https://") {
+    // 取 phone= 参数
+    for part in s.split(['&', '?']).skip(1) {
+      let Some(v) = part.strip_prefix("phone=") else {
+        continue;
+      };
+      let d = digits_only(v);
+      if !d.is_empty() {
+        return d;
+      }
+    }
+    // 兜底：URL 里第一个 11 位手机号（前后都不是数字，避免从时间戳里截）
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len().saturating_sub(10) {
+      if !bytes[i].is_ascii_digit()
+        && bytes[i] == b'1'
+        && (i == 0 || !bytes[i - 1].is_ascii_digit())
+      {
+        let candidate = &s[i..i + 11];
+        if candidate.chars().all(|c| c.is_ascii_digit())
+          && matches!(candidate.as_bytes()[1], b'3'..=b'9')
+          && (i + 11 >= bytes.len() || !bytes[i + 11].is_ascii_digit())
+        {
+          return candidate.to_string();
+        }
+      }
+    }
+  }
+  String::new()
 }
 
 /// 按手机号拉取最新短信验证码（逗哥配音等「手机号+短信验证码」登录用）。
