@@ -118,6 +118,7 @@ import { useBwbrowserPermissions } from "@/hooks/use-bwbrowser-permissions";
 import { useProxyEvents } from "@/hooks/use-proxy-events";
 import { translateBackendError } from "@/lib/backend-errors";
 import { CLOUD_ROOT } from "@/lib/cloud-config";
+import { textToQrDataUrl } from "@/lib/qrcode";
 import { showErrorToast, showSuccessToast } from "@/lib/toast-utils";
 import { extractSecretFromUrl, generateTOTP } from "@/lib/totp";
 import { cn } from "@/lib/utils";
@@ -1162,12 +1163,106 @@ export function BwbrowserCloudAccountsDialog({
   const [editImportCustom, setEditImportCustom] = useState(false);
   const [editImportBookmarks, setEditImportBookmarks] = useState(true);
   const [editImportPasswords, setEditImportPasswords] = useState(true);
+  const [editImportCookies, setEditImportCookies] = useState(true);
   const [editImporting, setEditImporting] = useState(false);
   const [editImportMsg, setEditImportMsg] = useState("");
   // 「📥 导入本机浏览器数据」折叠开关（默认收起，点标题展开）
   const [editImportFolded, setEditImportFolded] = useState(true);
   // 「👑 母账号」信息折叠开关（默认收起；子账号才显示此块，点标题展开）
   const [editParentFolded, setEditParentFolded] = useState(true);
+  // ===== 编辑账号：📱 扫码到手机（登录账号/密码二维码内联展开 + 2FA/短信自动刷新） =====
+  // 折叠开关（默认收起）
+  const [editQrFolded, setEditQrFolded] = useState(true);
+  // 二维码区展开开关（null = 收起；2026-11-29 改内联展示，不再用弹窗；
+  // 账号+密码合并出码，URL 直接在 img src 里拼，无需单独 state）
+  const [qrField, setQrField] = useState<{
+    label: string;
+    text: string;
+  } | null>(null);
+  // 2FA 验证码（编辑弹窗内自动刷新）
+  const [qr2fa, setQr2fa] = useState<{ code: string; error: string }>({
+    code: "",
+    error: "",
+  });
+  // 短信验证码（展开扫码区时自动获取一次；链接是一次性的，不轮询）
+  const [qrSms, setQrSms] = useState<{ code: string; error: string }>({
+    code: "",
+    error: "",
+  });
+  const [qrSmsLoading, setQrSmsLoading] = useState(false);
+
+  // 从 safe_link 提取 secret 并拉取 2FA 验证码（每 30 秒自动刷新）
+  useEffect(() => {
+    if (editQrFolded || !editAccount) return;
+    let cancelled = false;
+    const safeLink = editDetail?.safe_link || editAccount.safe_link || "";
+    const fetch2fa = async () => {
+      if (cancelled) return;
+      try {
+        const secret = extractSecretFromUrl(safeLink);
+        if (secret) {
+          const code = await generateTOTP(secret);
+          if (!cancelled) setQr2fa({ code, error: "" });
+          return;
+        }
+        // 无 secret 的完整链接：直接 fetch 取 6 位数字
+        const res = await fetch(safeLink);
+        const text = await res.text();
+        const match = text.match(/\b\d{6}\b/);
+        if (!cancelled) {
+          setQr2fa(
+            match
+              ? { code: match[0], error: "" }
+              : { code: "", error: "未取到验证码" },
+          );
+        }
+      } catch {
+        if (!cancelled) setQr2fa({ code: "", error: "获取失败" });
+      }
+    };
+    fetch2fa();
+    // 2026-11-29：30 秒 → 10 秒刷新一次（用户要求；服务端 2fa.php 出码是确定性的，
+    // 同一 30 秒窗口内重复拉取返回同一个码，不会有副作用）
+    const timer = setInterval(fetch2fa, 10_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [editQrFolded, editAccount, editDetail]);
+
+  // 拉短信验证码（2026-11-29 改自动获取：展开折叠区即拉一次；链接通常一次性，不轮询）
+  const fetchQrSms = useCallback(async () => {
+    if (!editAccount) return;
+    const smsUrl = editDetail?.bind_phone || editAccount.bind_phone || "";
+    if (!smsUrl) {
+      setQrSms({ code: "", error: "未配置短信链接" });
+      return;
+    }
+    setQrSmsLoading(true);
+    try {
+      const res = await fetch(smsUrl);
+      const text = await res.text();
+      const match = text.match(/\b\d{4,6}\b/);
+      setQrSms(
+        match
+          ? { code: match[0], error: "" }
+          : { code: "", error: "未取到验证码" },
+      );
+    } catch {
+      setQrSms({ code: "", error: "获取失败" });
+    } finally {
+      setQrSmsLoading(false);
+    }
+  }, [editAccount, editDetail]);
+
+  // 展开扫码区时自动拉短信验证码（每次展开只拉一次）
+  const qrSmsAutoFetchedRef = useRef(false);
+  useEffect(() => {
+    if (editQrFolded || !editAccount) return;
+    if (qrSmsAutoFetchedRef.current) return;
+    qrSmsAutoFetchedRef.current = true;
+    void fetchQrSms();
+  }, [editQrFolded, editAccount, fetchQrSms]);
   // 探测本机常见浏览器默认数据目录（打开编辑弹窗时触发）
   const loadImportDirs = useCallback(async () => {
     try {
@@ -1203,8 +1298,8 @@ export function BwbrowserCloudAccountsDialog({
   // 执行导入（添加式：书签按 URL 去重、密码按 网址+账号 去重，均不覆盖现有数据）
   const handleImportLocalData = useCallback(async () => {
     if (!editAccount) return;
-    if (!editImportBookmarks && !editImportPasswords) {
-      setEditImportMsg("❌ 请至少勾选「书签」或「密码」");
+    if (!editImportBookmarks && !editImportPasswords && !editImportCookies) {
+      setEditImportMsg("❌ 请至少勾选「书签」「密码」或「Cookie」");
       return;
     }
     if (!editImportDirSel) {
@@ -1223,12 +1318,14 @@ export function BwbrowserCloudAccountsDialog({
           source_urls?: number;
         };
         passwords?: { found: boolean; imported: number; skipped: number };
+        cookies?: { found: boolean; imported: number; skipped: number };
       }>("bwbrowser_import_local_browser_data", {
         accountId: editAccount.id,
         accountName: editAccount.account_name ?? "",
         sourceDir: editImportDirSel,
         importBookmarks: editImportBookmarks,
         importPasswords: editImportPasswords,
+        importCookies: editImportCookies,
       });
       const parts: string[] = [];
       if (r.bookmarks) {
@@ -1249,6 +1346,13 @@ export function BwbrowserCloudAccountsDialog({
             : "密码：来源目录未找到 Login Data 数据",
         );
       }
+      if (r.cookies) {
+        parts.push(
+          r.cookies.found
+            ? `Cookie：导入 ${r.cookies.imported} 条（解密失败/空值跳过 ${r.cookies.skipped} 条）`
+            : "Cookie：来源目录未找到 Cookies 数据库",
+        );
+      }
       setEditImportMsg(`✅ ${parts.join("；")}`);
     } catch (e) {
       setEditImportMsg(
@@ -1257,7 +1361,13 @@ export function BwbrowserCloudAccountsDialog({
     } finally {
       setEditImporting(false);
     }
-  }, [editAccount, editImportBookmarks, editImportPasswords, editImportDirSel]);
+  }, [
+    editAccount,
+    editImportBookmarks,
+    editImportPasswords,
+    editImportCookies,
+    editImportDirSel,
+  ]);
   // 拉扩展库 + 绑定关系，算出该账号当前生效的扩展勾选态。
   const loadEditAccountExts = useCallback(
     async (accountId: number, ownerId: number) => {
@@ -1761,6 +1871,11 @@ export function BwbrowserCloudAccountsDialog({
       setEditDetail(null);
       setEditLoading(true);
       setEditDialogOpen(true);
+      // 重置扫码区状态：内联二维码收起、短信自动拉取标记复位、验证码清空
+      setQrField(null);
+      qrSmsAutoFetchedRef.current = false;
+      setQrSms({ code: "", error: "" });
+      setQr2fa({ code: "", error: "" });
       // 重置导入状态并探测本机浏览器默认数据目录
       setEditImportMsg("");
       setEditImportCustom(false);
@@ -6270,6 +6385,7 @@ export function BwbrowserCloudAccountsDialog({
     <Dialog
       open={editDialogOpen}
       onOpenChange={(open) => !open && setEditDialogOpen(false)}
+      nonModal
     >
       <DialogContent className="w-[860px] max-w-[92vw] p-0 overflow-hidden max-h-[85vh] flex flex-col">
         <div className="flex items-center justify-between border-b px-4 py-3 flex-shrink-0">
@@ -6770,7 +6886,10 @@ export function BwbrowserCloudAccountsDialog({
                         <TooltipContent>
                           作为视频下载的 Cookie
                           来源账号。可开启多个，按开启先后作为优先级，前面取不到
-                          Cookie 自动回退到下一个。默认关闭，云端保存、即时生效
+                          Cookie 自动回退到下一个。开启后该浏览器的所有网站
+                          Cookie 会自动备份到云端，换电脑启动时自动恢复登录态
+                          （本地有 Cookie
+                          时以本地为准）。默认关闭，云端保存、即时生效
                         </TooltipContent>
                       </Tooltip>
                     </button>
@@ -6953,8 +7072,8 @@ export function BwbrowserCloudAccountsDialog({
                           />
                         </TooltipTrigger>
                         <TooltipContent>
-                          把本机 Chrome / Edge
-                          等浏览器的书签与密码一键导入该账号（添加式：只新增，不覆盖不删除现有数据）
+                          把本机 Chrome / Edge 等浏览器的书签、密码与 Cookie
+                          一键导入该账号（添加式：只新增，不覆盖不删除现有数据）
                         </TooltipContent>
                       </Tooltip>
                     </button>
@@ -6989,6 +7108,19 @@ export function BwbrowserCloudAccountsDialog({
                               }
                             />
                             <span className="text-xs">密码</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="flex items-center gap-2"
+                            onClick={() => setEditImportCookies((p) => !p)}
+                          >
+                            <Checkbox
+                              checked={editImportCookies}
+                              onCheckedChange={(v) =>
+                                setEditImportCookies(v === true)
+                              }
+                            />
+                            <span className="text-xs">Cookie</span>
                           </button>
                         </div>
                         <div className="space-y-1">
@@ -7068,7 +7200,8 @@ export function BwbrowserCloudAccountsDialog({
                               disabled={
                                 editImporting ||
                                 (!editImportBookmarks &&
-                                  !editImportPasswords) ||
+                                  !editImportPasswords &&
+                                  !editImportCookies) ||
                                 !editImportDirSel
                               }
                               onClick={() => void handleImportLocalData()}
@@ -7393,6 +7526,179 @@ export function BwbrowserCloudAccountsDialog({
                 />
               </div>
 
+              {/* 📱 扫码到手机：文本转二维码 + 验证码自动刷新（默认折叠） */}
+              <div className="space-y-2 pt-2 border-t">
+                <button
+                  type="button"
+                  onClick={() => {
+                    qrDebug(
+                      "点击折叠标题 folded=",
+                      editQrFolded,
+                      "→ 展开",
+                      !editQrFolded,
+                    );
+                    setEditQrFolded((v) => !v);
+                  }}
+                  className="flex w-full items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-foreground"
+                >
+                  {editQrFolded ? (
+                    <LuChevronRight className="h-3.5 w-3.5" />
+                  ) : (
+                    <LuChevronDown className="h-3.5 w-3.5" />
+                  )}
+                  📱 扫码到手机（登录账号 / 密码）
+                </button>
+                {editQrFolded ? null : (
+                  <div className="space-y-2 rounded-md border bg-muted/30 p-2">
+                    {/* 2FA（全英文名）+ 短信验证码：同一行，短信靠右 */}
+                    {(editDetail?.safe_link ||
+                      editAccount?.safe_link ||
+                      editDetail?.bind_phone ||
+                      editAccount?.bind_phone) && (
+                      <div className="flex items-center gap-2 text-xs">
+                        {(editDetail?.safe_link || editAccount?.safe_link) && (
+                          <>
+                            <span
+                              className="shrink-0 text-muted-foreground"
+                              title="10 秒自动刷新"
+                            >
+                              Google Authenticator
+                            </span>
+                            {qr2fa.code ? (
+                              <span className="font-mono text-lg font-bold tracking-widest text-primary">
+                                {qr2fa.code}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-destructive">
+                                {qr2fa.error || "获取中..."}
+                              </span>
+                            )}
+                          </>
+                        )}
+                        {(editDetail?.bind_phone ||
+                          editAccount?.bind_phone) && (
+                          <div className="ml-auto flex items-center gap-2">
+                            {qrSms.code ? (
+                              <>
+                                <span className="text-muted-foreground">
+                                  短信
+                                </span>
+                                <span className="font-mono text-lg font-bold tracking-widest text-primary">
+                                  {qrSms.code}
+                                </span>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={fetchQrSms}
+                                disabled={qrSmsLoading}
+                                className="rounded border px-2 py-0.5 text-[11px] hover:bg-muted disabled:opacity-50"
+                              >
+                                {qrSmsLoading ? "获取中..." : "获取验证码"}
+                              </button>
+                            )}
+                            {qrSms.error && !qrSms.code && (
+                              <span className="text-xs text-destructive">
+                                {qrSms.error}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {/* 生成二维码按钮：登录账号 + 登录密码合并出码，左右并排 */}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="w-full"
+                      disabled={
+                        !(editForm.login_account || editForm.login_password)
+                      }
+                      onClick={() => {
+                        if (qrField) {
+                          setQrField(null); // 已展开 → 收起
+                          return;
+                        }
+                        qrDebug("点击生成二维码按钮");
+                        setQrField({
+                          label: "登录账号/密码",
+                          text: "",
+                        });
+                      }}
+                    >
+                      {qrField ? "收起二维码" : "生成二维码（账号 + 密码）"}
+                    </Button>
+                    {/* 二维码内联展示区：登录账号 / 登录密码 左右并排 */}
+                    {qrField && (
+                      <div className="space-y-2 rounded-md border border-primary/40 bg-background p-3">
+                        <div className="flex justify-center gap-6">
+                          {[
+                            {
+                              label: "登录账号",
+                              value: editForm.login_account || "",
+                            },
+                            {
+                              label: "登录密码",
+                              value: editForm.login_password || "",
+                            },
+                          ].map((f) => (
+                            <div
+                              key={f.label}
+                              className="flex w-1/2 max-w-[220px] flex-col items-center gap-1"
+                            >
+                              <div className="text-xs font-medium">
+                                {f.label}
+                              </div>
+                              {f.value ? (
+                                // biome-ignore lint/performance/noImgElement: 服务器直出 PNG URL，无需 next/image 优化
+                                <img
+                                  src={textToQrDataUrl(f.value)}
+                                  alt={`${f.label}二维码`}
+                                  className="h-40 w-40"
+                                  onLoad={() =>
+                                    qrDebug(f.label, "图片 onLoad 成功")
+                                  }
+                                  onError={(ev) => {
+                                    qrDebug(
+                                      f.label,
+                                      "图片 onError naturalWidth=",
+                                      (ev.target as HTMLImageElement)
+                                        ?.naturalWidth,
+                                    );
+                                  }}
+                                />
+                              ) : (
+                                <div className="flex h-40 w-40 items-center justify-center rounded border border-dashed text-[11px] text-muted-foreground">
+                                  （无{f.label}）
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                className="text-[10px] text-muted-foreground hover:text-foreground"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(f.value);
+                                  showSuccessToast(`已复制${f.label}`);
+                                }}
+                              >
+                                复制
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="text-center text-[10px] text-muted-foreground">
+                          手机分别扫码即得账号 / 密码原文
+                        </div>
+                      </div>
+                    )}
+                    <div className="text-[10px] text-muted-foreground">
+                      点「生成二维码」在下方并排展开账号 /
+                      密码二维码；短信展开时自动获取；2FA 每 10 秒自动刷新
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* 账号数据 */}
               {editDetail && (
                 <div className="space-y-2 pt-2 border-t">
@@ -7701,6 +8007,59 @@ export function BwbrowserCloudAccountsDialog({
       </DialogContent>
     </Dialog>
   );
+
+  // ===== 🔍 QR 诊断日志（2026-11-29 临时，定位「点二维码没反应」用，查完删） =====
+  // tauri_plugin_log 是 Off 级别，console.log 全被吞——改用 UI 浮层直接显示。
+  const [qrDebugLog, setQrDebugLog] = useState<string[]>([]);
+  const qrDebug = useCallback((...parts: unknown[]) => {
+    const line = `[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] ${parts
+      .map((p) => (typeof p === "object" ? JSON.stringify(p) : String(p)))
+      .join(" ")}`;
+    console.log("[QR-DEBUG]", line); // 双保险：万一有控制台出口也能看到
+    setQrDebugLog((prev) => [...prev.slice(-19), line]); // 最多留 20 条
+  }, []);
+
+  // 2026-11-29：二维码改为**内联展开**（点卡片 → 二维码显示在卡片下方）。
+  // 之前用 Dialog 弹窗在此环境不显示（原因待查，诊断浮层也无输出），
+  // 内联渲染不依赖 portal，所见即所得。qrField 复用为「当前展开的字段」。
+  // 弹窗版 qrModal 已删除，内联展示区直接写在折叠区 JSX 里。
+  // qrDataUrl/qrError 声明已移到 qrField 旁（1177 行附近，内联 JSX 在其前使用）。
+
+  // 🔍 诊断浮层：固定右下角，直接在界面上显示日志（临时，查完删）
+  const qrDebugOverlay =
+    qrDebugLog.length > 0 ? (
+      <div
+        style={{
+          position: "fixed",
+          right: 8,
+          bottom: 8,
+          zIndex: 99999,
+          maxWidth: 420,
+          maxHeight: 220,
+          overflowY: "auto",
+          background: "rgba(0,0,0,0.85)",
+          color: "#7fff7f",
+          fontSize: 11,
+          lineHeight: 1.5,
+          padding: "6px 10px",
+          borderRadius: 6,
+          fontFamily: "monospace",
+          pointerEvents: "none",
+        }}
+      >
+        {qrDebugLog.map((l, i) => (
+          <div key={i}>{l}</div>
+        ))}
+      </div>
+    ) : null;
+
+  // 🔍 组件版本探针：挂载即记录，用于确认热更新真的到了这版代码
+  const [qrDebugMounted, setQrDebugMounted] = useState(false);
+  useEffect(() => {
+    if (qrDebugMounted) return;
+    setQrDebugMounted(true);
+    qrDebug("✅ QR 诊断版组件已加载（14:25 版）");
+  }, [qrDebugMounted, qrDebug]);
 
   // 已勾选子账号的对象映射（顶部「已设置的子账号」展示用）：初始已挂 + 本轮新勾选
   const childSelectedAccounts = useMemo(() => {
@@ -8577,6 +8936,7 @@ export function BwbrowserCloudAccountsDialog({
       {boundEnvDialog}
       {codeEditDialog}
       {editAccountDialog}
+      {qrDebugOverlay}
       {childAccountDialog}
       {addAccountDialog}
       {cookieViewDialog}

@@ -132,6 +132,7 @@ fn control_client(total: std::time::Duration) -> reqwest::Client {
   reqwest::Client::builder()
     .connect_timeout(CONTROL_CONNECT_TIMEOUT)
     .timeout(total)
+    .no_proxy()
     .build()
     .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -1065,6 +1066,7 @@ pub(crate) fn stream_client() -> &'static reqwest::Client {
   CLIENT.get_or_init(|| {
     reqwest::Client::builder()
       .connect_timeout(Duration::from_secs(10))
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| reqwest::Client::new())
   })

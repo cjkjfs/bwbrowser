@@ -879,6 +879,7 @@ fn http() -> &'static reqwest::Client {
     reqwest::Client::builder()
       .timeout(REQUEST_TIMEOUT)
       .connect_timeout(CONNECT_TIMEOUT)
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| reqwest::Client::new())
   })

@@ -674,6 +674,18 @@ export default function Home() {
       baowenkuReloginCountRef.current = 0;
       baowenkuGiveUpToastRef.current = false;
     }
+    // 后台暂存/恢复打开中的弹窗（2026-11-28）：nonModal 弹窗点 TAB 会被
+    // Radix outside-click 关掉，用户要求切爆文库回来弹窗还在。做法：切走时
+    // 给 Radix portal（body 直挂的 dialog overlay/content）整体加
+    // .bw-dialog-parked（display:none，组件状态不打断），切回时移除。
+    const portals = document.body.querySelectorAll<HTMLElement>(
+      "[data-slot='dialog-overlay'], [data-slot='dialog-content']",
+    );
+    if (active) {
+      portals.forEach((el) => el.classList.add("bw-dialog-parked"));
+    } else {
+      portals.forEach((el) => el.classList.remove("bw-dialog-parked"));
+    }
     // 点击已激活的「爆文库」TAB 不再强制刷新（2026-11-23 用户反馈：点击就
     // 刷新打断浏览）。掉登录重新登录完全由登录态监测自动处理——后台页面
     // 每 5 秒上报登录态，未登录时自动重拉 auto_login URL 重载 iframe。

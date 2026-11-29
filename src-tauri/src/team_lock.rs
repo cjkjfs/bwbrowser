@@ -95,7 +95,7 @@ impl ProfileLockManager {
   }
 
   pub async fn acquire_lock(&self, profile_id: &str) -> Result<(), String> {
-    let client = Client::new();
+    let client = Client::builder().no_proxy().build().unwrap_or_else(|_| Client::new());
     let access_token = CloudAuthManager::load_access_token()?
       .ok_or_else(|| crate::backend_error("PROFILE_LOCK_UNAVAILABLE"))?;
 
@@ -154,7 +154,7 @@ impl ProfileLockManager {
   }
 
   pub async fn release_lock(&self, profile_id: &str) -> Result<(), String> {
-    let client = Client::new();
+    let client = Client::builder().no_proxy().build().unwrap_or_else(|_| Client::new());
     let access_token =
       CloudAuthManager::load_access_token()?.ok_or_else(|| "Not logged in".to_string())?;
 
@@ -199,7 +199,7 @@ impl ProfileLockManager {
   }
 
   async fn fetch_locks(&self) -> Result<(), String> {
-    let client = Client::new();
+    let client = Client::builder().no_proxy().build().unwrap_or_else(|_| Client::new());
     let access_token =
       CloudAuthManager::load_access_token()?.ok_or_else(|| "Not logged in".to_string())?;
 
@@ -258,7 +258,7 @@ impl ProfileLockManager {
         };
 
         for profile_id in held_locks {
-          let client = Client::new();
+          let client = Client::builder().no_proxy().build().unwrap_or_else(|_| Client::new());
           if let Ok(Some(token)) = CloudAuthManager::load_access_token() {
             let url = format!("{CLOUD_API_URL}/api/profile-locks/{profile_id}/heartbeat");
             let _ = client

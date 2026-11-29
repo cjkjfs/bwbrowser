@@ -414,3 +414,10 @@
 .bwbrowser-cloud-page.cloud-font-large .text-base {
   font-size: 21px;
 }
+
+/* 爆文库 TAB 后台暂存的弹窗（2026-11-28）：切到爆文库时编辑账号等弹窗
+   挂到 body 下继续显示，但整层视觉隐藏（display:none 不打断 Radix 状态，
+   pointer-events 随之失效），切回工作台恢复 class 即回到原位。 */
+.bw-dialog-parked {
+  display: none !important;
+}

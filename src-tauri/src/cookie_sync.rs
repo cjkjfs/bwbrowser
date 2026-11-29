@@ -8,7 +8,7 @@
 //! filtered by platform domain, and injected via CDP `Network.setCookies`
 //! with a per-cookie fallback for robustness.
 
-use crate::cdp_target::{self, CdpError, CdpTarget};
+use crate::cdp_target::{self, CdpConnection, CdpError, CdpTarget};
 use crate::profile::BrowserProfile;
 use serde::Deserialize;
 use serde_json::Value;
@@ -1034,24 +1034,73 @@ pub async fn inject_cookies_via_cdp(
   // Only navigate when a real target URL is provided; avoid navigating to a blank
   // page when none is given (the cookie is written and effective on the current tab).
   if let Some(nav_target) = nav_url {
-    let _ = conn
-      .call(CMD_RELOAD - 1, "Page.enable", serde_json::json!({}))
-      .await;
-    let nav_result = conn
+    // Cookie 刚写完需要一次页面加载才生效。第一个标签页通常已被启动流程
+    // 带到目标 URL：此时只 reload（一次刷新），不再整页 Page.navigate 一遍
+    // （重复加载白白慢一倍）。restore_session 模式下目标页是独立新标签、
+    // 第一个页是恢复的旧标签：全浏览器里若有标签页已停在目标页，只刷新
+    // 那一个；实在没有才把当前页导航过去。
+    // 注意必须用现有连接问 location.href——本连接占用的页面在 /json 里
+    // 没有 webSocketDebuggerUrl，list_local_pages 看不到它。
+    let cur_url = conn
       .call(
-        CMD_RELOAD,
-        "Page.navigate",
-        serde_json::json!({ "url": nav_target }),
+        900u64,
+        "Runtime.evaluate",
+        serde_json::json!({
+          "expression": "location.href",
+          "returnByValue": true,
+        }),
       )
-      .await;
-    match &nav_result {
-      Ok(_) => crate::bwbrowser_cloud::log_bwbrowser(
-        "cookie_sync",
-        &format!("✓ 导航到 {} 使 Cookie 生效", nav_target),
-      ),
-      Err(e) => {
-        crate::bwbrowser_cloud::log_bwbrowser_error("cookie_sync", &format!("✗ 导航失败: {}", e))
+      .await
+      .ok()
+      .and_then(|v| {
+        v.get("result")
+          .and_then(|r| r.get("value"))
+          .and_then(Value::as_str)
+          .map(str::to_string)
+      });
+    let on_target = cur_url
+      .as_deref()
+      .map(|c| same_page_url(c, nav_target))
+      .unwrap_or(false);
+
+    if on_target {
+      let _ = conn
+        .call(901u64, "Page.enable", serde_json::json!({}))
+        .await;
+      let r = conn
+        .call(902u64, "Page.reload", serde_json::json!({}))
+        .await;
+      match &r {
+        Ok(_) => crate::bwbrowser_cloud::log_bwbrowser(
+          "cookie_sync",
+          &format!("✓ 已在 {}，刷新使 Cookie 生效（reload，不重复加载）", nav_target),
+        ),
+        Err(e) => {
+          crate::bwbrowser_cloud::log_bwbrowser_error("cookie_sync", &format!("✗ 刷新失败: {}", e))
+        }
       }
+    } else if let Some(p) = cdp_target::list_local_pages(profile)
+      .await
+      .ok()
+      .and_then(|pages| {
+        pages
+          .into_iter()
+          .find(|p| same_page_url(&p.url, nav_target))
+      })
+    {
+      let _ = reload_page_socket(&p.ws_url, nav_target).await;
+    } else {
+      let _ = conn
+        .call(901u64, "Page.enable", serde_json::json!({}))
+        .await;
+      let r = conn
+        .call(
+          902u64,
+          "Page.navigate",
+          serde_json::json!({ "url": nav_target }),
+        )
+        .await;
+      log_nav_result(&r, nav_target);
     }
   }
 
@@ -1061,6 +1110,53 @@ pub async fn inject_cookies_via_cdp(
 
 /// 仅导航到指定 URL（不注入 Cookie），用于跳过注入时让页面跳转到平台页面
 pub async fn navigate_to_url(profile: &BrowserProfile, url: &str) -> Result<(), CdpError> {
+  ensure_docked_at_url(profile, url).await
+}
+
+/// 已在目标页就不动，不在才导航。
+///
+/// 启动链路里 `wayfern_manager` 已经把第一个标签页带到目标 URL，注入 /
+/// 收尾再来一次 `Page.navigate` 就是重复整页加载（用户实测慢一倍）。这里
+/// 先用 `list_local_pages` 读各标签页的 URL：有任何一个已经停在目标 URL
+/// （host+path 相同，忽略 query/hash/www 前缀）就直接返回；找不到才真正
+/// 导航。远端会话没有本地 `/json` 清单可读，保守起见维持原导航行为。
+async fn ensure_docked_at_url(profile: &BrowserProfile, url: &str) -> Result<(), CdpError> {
+  if let Ok(pages) = cdp_target::list_local_pages(profile).await {
+    if pages.iter().any(|p| same_page_url(&p.url, url)) {
+      crate::bwbrowser_cloud::log_bwbrowser(
+        "cookie_sync",
+        &format!("✓ 已有标签页停在 {}，跳过重复导航", url),
+      );
+      return Ok(());
+    }
+  }
+  navigate_to_url_force(profile, url).await
+}
+
+/// 对一个已知的页面 socket 直接发 `Page.reload`（该页不被本进程其它连接
+/// 占用时才走这里——/json 能给出它的 webSocketDebuggerUrl 就是凭证）。
+async fn reload_page_socket(ws_url: &str, url: &str) -> Result<(), CdpError> {
+  let mut conn = connect_page_socket(ws_url).await?;
+  let _ = conn
+    .call(1u64, "Page.enable", serde_json::json!({}))
+    .await;
+  let result = conn.call(2u64, "Page.reload", serde_json::json!({})).await;
+  let _ = conn.close().await;
+  match &result {
+    Ok(_) => crate::bwbrowser_cloud::log_bwbrowser(
+      "cookie_sync",
+      &format!("✓ 标签页已在 {}，单独刷新使 Cookie 生效", url),
+    ),
+    Err(e) => {
+      crate::bwbrowser_cloud::log_bwbrowser_error("cookie_sync", &format!("✗ 刷新失败: {}", e))
+    }
+  }
+  result.map(|_| ())
+}
+
+/// 不做任何停泊判断、直接解析并导航（远端会话 / 本地清单读不到时的兜底，
+/// 以及 `ensure_docked_at_url` 找不到目标页时的原始语义）。
+async fn navigate_to_url_force(profile: &BrowserProfile, url: &str) -> Result<(), CdpError> {
   let target = cdp_target::resolve(profile)
     .await
     .map_err(|e| CdpError::Unreachable(e.to_string()))?;
@@ -1076,7 +1172,13 @@ pub async fn navigate_to_url(profile: &BrowserProfile, url: &str) -> Result<(), 
       serde_json::json!({ "url": url }),
     )
     .await;
-  match &nav_result {
+  let _ = conn.close().await;
+  log_nav_result(&nav_result, url);
+  nav_result.map(|_| ())
+}
+
+fn log_nav_result(result: &Result<Value, CdpError>, url: &str) {
+  match result {
     Ok(_) => crate::bwbrowser_cloud::log_bwbrowser(
       "cookie_sync",
       &format!("✓ 导航到 {} 使 Cookie 生效", url),
@@ -1085,9 +1187,40 @@ pub async fn navigate_to_url(profile: &BrowserProfile, url: &str) -> Result<(), 
       crate::bwbrowser_cloud::log_bwbrowser_error("cookie_sync", &format!("✗ 导航失败: {}", e))
     }
   }
+}
 
-  conn.close().await;
-  Ok(())
+/// 直连一个页面级 WebSocket socket（本地 /json 给出的 webSocketDebuggerUrl）。
+async fn connect_page_socket(ws_url: &str) -> Result<CdpConnection, CdpError> {
+  CdpTarget::Local {
+    ws_url: ws_url.to_string(),
+  }
+  .connect()
+  .await
+}
+
+/// 判断两个 URL 是否算「同一个页面」：scheme+host+path 一致即可，
+/// 忽略 query 与 fragment（平台常带 ?hl= / #tab 之类的尾参）。
+/// `www.` 前缀差异视作相同（启动页与平台 URL 常在这一点上不一致）。
+fn same_page_url(a: &str, b: &str) -> bool {
+  fn key(u: &str) -> String {
+    let u = u.trim();
+    let mut s = u.split('#').next().unwrap_or("").to_string();
+    if let Some(idx) = s.find('?') {
+      s.truncate(idx);
+    }
+    let mut s = s.trim_end_matches('/').to_lowercase();
+    for prefix in ["https://", "http://"] {
+      if let Some(rest) = s.strip_prefix(prefix) {
+        s = rest.to_string();
+        break;
+      }
+    }
+    if let Some(rest) = s.strip_prefix("www.") {
+      s = rest.to_string();
+    }
+    s
+  }
+  !key(a).is_empty() && key(a) == key(b)
 }
 
 /// Login check selectors fetched from the backend platform config.
@@ -1430,7 +1563,13 @@ fn is_text_selector(s: &str) -> bool {
 /// Returns `None` if the platform has no login_check config or the API is unreachable.
 pub async fn fetch_login_check_config(platform: &str) -> Option<LoginCheckConfig> {
   let url = crate::cloud_domain::PLATFORM_CONFIG_API_URL;
-  let resp = match reqwest::get(url).await {
+  // 云端平台配置强制直连（2026-11-28，同 bwbrowser_cloud）：reqwest::get
+  // 会继承 http_proxy 环境变量，改为显式 no_proxy client
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .build()
+    .ok()?;
+  let resp = match client.get(url).send().await {
     Ok(r) => r,
     Err(e) => {
       log::warn!("fetch_login_check: API request failed: {}", e);

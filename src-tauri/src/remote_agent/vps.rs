@@ -15,6 +15,8 @@ pub struct VpsIdentity {
 pub(crate) fn http_client() -> Result<reqwest::Client, String> {
   reqwest::Client::builder()
     .timeout(std::time::Duration::from_secs(10))
+    // 云端 remote_api.php 强制直连（2026-11-28，同 bwbrowser_cloud）
+    .no_proxy()
     .build()
     .map_err(|e| e.to_string())
 }

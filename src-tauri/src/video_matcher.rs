@@ -10,6 +10,17 @@ pub const DEFAULT_EXTRACTOR: &str = "dinov2_vits14";
 /// 模型下载 CDN 基地址（VPS）
 const MODEL_CDN_BASE: &str = "https://www.baowenku.com/dl/models";
 
+/// 模型下载专用直连 client：不走本机代理，不设总超时（大文件流式下载）。
+/// CDN 与云端 API 同主域名，代理抖动不应连累模型下载。
+fn direct_client() -> reqwest::Client {
+  reqwest::Client::builder()
+    .connect_timeout(std::time::Duration::from_secs(15))
+    .danger_accept_invalid_certs(true)
+    .no_proxy()
+    .build()
+    .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// 可选模型注册表：id -> (onnx 文件名, 下载地址, 特征维度, 显示名, 体积MB, 输入尺寸)
 /// 与 CutMatch MODEL_INFO 对齐（12 个模型全量支持）
 fn model_registry(id: &str) -> Option<(&'static str, String, usize, &'static str, u64, usize)> {
@@ -366,7 +377,8 @@ async fn ensure_model<R: tauri::Runtime>(
     },
   );
 
-  let response = reqwest::get(url)
+  let response = direct_client().get(url)
+    .send()
     .await
     .map_err(|e| format!("模型下载请求失败: {e}"))?;
   if !response.status().is_success() {
@@ -1428,7 +1440,8 @@ pub async fn video_matcher_download_model(
       },
     );
 
-    let response = reqwest::get(&url)
+    let response = direct_client().get(&url)
+      .send()
       .await
       .map_err(|e| format!("下载请求失败: {e}"))?;
     if !response.status().is_success() {

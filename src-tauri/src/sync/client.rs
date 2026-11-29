@@ -36,6 +36,7 @@ impl SyncClient {
       client: Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .no_proxy()
         .build()
         // A builder failure here means the TLS backend did not start. The
         // default client cannot transfer either, so fall back and let the first

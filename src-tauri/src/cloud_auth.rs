@@ -301,6 +301,9 @@ impl CloudAuthManager {
     let client = Client::builder()
       .timeout(std::time::Duration::from_secs(15))
       .connect_timeout(std::time::Duration::from_secs(5))
+      // 云端 API 强制直连（2026-11-28，同 bwbrowser_cloud）：不受本机
+      // http_proxy/https_proxy 影响，代理工具抖动不连累云端认证链路。
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| Client::new());
     Self {
@@ -1221,7 +1224,10 @@ impl CloudAuthManager {
     self
       .api_call_with_retry(|access_token| {
         let url = format!("{CLOUD_API_URL}/api/auth/sync-profile-usage");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+          .no_proxy()
+          .build()
+          .unwrap_or_else(|_| reqwest::Client::new());
         async move {
           let response = client
             .post(&url)
@@ -1656,7 +1662,10 @@ pub async fn cloud_get_proxy_usage() -> Result<Option<CloudProxyUsage>, String> 
   match CLOUD_AUTH
     .api_call_with_retry(|access_token| {
       let url = format!("{CLOUD_API_URL}/api/proxy/usage");
-      let client = reqwest::Client::new();
+      let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
       async move {
         let response = client
           .get(&url)

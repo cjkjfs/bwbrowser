@@ -74,6 +74,7 @@ impl Downloader {
         // transport-level guard; the streaming loop also wraps each read in an
         // explicit tokio timeout as defense-in-depth.
         .read_timeout(STREAM_IDLE_TIMEOUT)
+        .no_proxy()
         .build()
         .unwrap_or_else(|_| Client::new()),
       api_client: ApiClient::instance(),

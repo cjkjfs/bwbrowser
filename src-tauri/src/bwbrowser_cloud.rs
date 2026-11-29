@@ -11,7 +11,7 @@ use lazy_static::lazy_static;
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{Emitter, Runtime};
 
@@ -201,6 +201,11 @@ impl BwbrowserAuthManager {
       .timeout(std::time::Duration::from_secs(15))
       .connect_timeout(std::time::Duration::from_secs(5))
       .danger_accept_invalid_certs(true) // 跳过 SSL 证书验证（调试用）
+      // 云端 API 强制直连（2026-11-28）：本机代理（sandbox-cli 等注入的
+      // http_proxy/https_proxy）抖动时曾导致编辑账号/列表全挂 15 分钟
+      // （error sending request）。自家云端是同公司 VPS，直连稳定且不经
+      // 第三方代理，与代理无关的链路不该被本机代理工具的抖动连累。
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| Client::new());
     Self {
@@ -1271,9 +1276,25 @@ pub async fn bwbrowser_open_vps_login(
   }
 
   if result.is_ok() {
-    spawn_account_browser_close_watcher(app_handle, account.id, account.account_name.clone());
+    spawn_account_browser_close_watcher(
+      app_handle.clone(),
+      account.id,
+      account.account_name.clone(),
+    );
+    // 共享 Cookie 运行期自愈轮询（同 bwbrowser_launch_account 命令，方案 1）
+    if crate::account_flags::account_flag_enabled(
+      crate::account_flags::AccountFlagKey::SharedCookie,
+      account.id,
+    )
+    .await
+    {
+      crate::shared_cookie::spawn_force_sync_poller(
+        app_handle,
+        account.id,
+        account.account_name.clone(),
+      );
+    }
   }
-
   Ok(())
 }
 
@@ -7261,6 +7282,20 @@ pub async fn bwbrowser_launch_account(
 
   if result.is_ok() {
     spawn_account_browser_close_watcher(app_handle.clone(), account_id, account_name.clone());
+    // 共享 Cookie 运行期自愈轮询（方案 1：勾了共享Cookie 开关的账号自动挂，
+    // 未勾选的账号任务内部查询无标记自然空转/退出，开销为零）
+    if crate::account_flags::account_flag_enabled(
+      crate::account_flags::AccountFlagKey::SharedCookie,
+      account_id,
+    )
+    .await
+    {
+      crate::shared_cookie::spawn_force_sync_poller(
+        app_handle.clone(),
+        account_id,
+        account_name.clone(),
+      );
+    }
   }
 
   result
@@ -7493,8 +7528,10 @@ async fn watch_account_browser_close(
             }
           }
           // 账号「密码管理工具」开启：浏览器已退出，把本地密码管理器数据
-          // 上行云端（下行在 launch_account 里做；云端按账号分存，带骤减
-          // 保护和历史快照，空数据不上传防止误覆盖）。
+          // 上行云端（下行在 launch_account 里做三路合并；云端按账号分存，
+          // 空数据不上传防止误覆盖）。上行前做骤减保护：本地条目数比上次
+          // 上行腰斩以上时拒绝覆盖（疑似本地库损坏/解密失败），并保留 base
+          // 不动，下次启动合并时本地为准。
           if crate::account_flags::account_flag_enabled(
             crate::account_flags::AccountFlagKey::PasswordManager,
             account_id,
@@ -7504,21 +7541,42 @@ async fn watch_account_browser_close(
             let profile_data = profile.get_profile_data_path(&pm.get_profiles_dir());
             match crate::password_sync::export_passwords(&profile_data) {
               Ok(Some(json)) => {
-                match BWBROWSER_AUTH
-                  .update_bwbrowser_passwords(account_id, &json)
-                  .await
-                {
-                  Ok(()) => log_bwbrowser(
+                // 骤减保护：与 base（上次上行内容）比较条目数。
+                let prev = BwbrowserAuthManager::read_base_passwords(&profile_data);
+                let prev_count = prev
+                  .as_deref()
+                  .and_then(crate::password_merge::count_entries)
+                  .unwrap_or(0);
+                let now_count = crate::password_merge::count_entries(&json).unwrap_or(0);
+                if prev_count >= 8 && now_count * 2 <= prev_count {
+                  log_bwbrowser(
                     "password_sync",
                     &format!(
-                      "账号 {account_name} 浏览器退出：密码管理器数据已上行云端（{} 字节）",
-                      json.len()
+                      "账号 {account_name} 浏览器退出：⚠️ 本地密码条目骤减（{} → {}），疑似损坏，拒绝上行覆盖云端（本地为准保护）",
+                      prev_count, now_count
                     ),
-                  ),
-                  Err(e) => log_bwbrowser(
-                    "password_sync",
-                    &format!("账号 {account_name} 密码上行失败（忽略）: {e}"),
-                  ),
+                  );
+                } else {
+                  match BWBROWSER_AUTH
+                    .update_bwbrowser_passwords(account_id, &json)
+                    .await
+                  {
+                    Ok(()) => {
+                      log_bwbrowser(
+                        "password_sync",
+                        &format!(
+                          "账号 {account_name} 浏览器退出：密码管理器数据已上行云端（{} 字节）",
+                          json.len()
+                        ),
+                      );
+                      // base = 本次上行内容（下次启动合并的差分基准）
+                      let _ = BwbrowserAuthManager::write_base_passwords(&profile_data, &json);
+                    }
+                    Err(e) => log_bwbrowser(
+                      "password_sync",
+                      &format!("账号 {account_name} 密码上行失败（忽略）: {e}"),
+                    ),
+                  }
                 }
               }
               Ok(None) => log_bwbrowser(
@@ -7528,6 +7586,44 @@ async fn watch_account_browser_close(
               Err(e) => log_bwbrowser(
                 "password_sync",
                 &format!("账号 {account_name} 读取本地密码失败（忽略）: {e}"),
+              ),
+            }
+          }
+          // 全量 Cookie 云备份（2026-11-29，换机恢复登录态）：账号勾了
+          // 「Cookie 来源」时，浏览器退出后把整个 Cookies 库（全部站点，
+          // 解密明文）备份到云端 bwbrowser_full_cookies 表。与下方平台登录
+          // Cookie 回传（sync_cookies_to_cloud → tiktok_accounts.cookie）
+          // 完全隔离：不同表、不同闸门、互不覆盖。0 条不上传防误清空云端。
+          if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
+            match crate::full_cookie_sync::export_full_cookies(
+              &profile,
+              &pm.get_profiles_dir(),
+            ) {
+              Ok(Some(json)) => {
+                match BWBROWSER_AUTH
+                  .update_bwbrowser_full_cookies(account_id, &json)
+                  .await
+                {
+                  Ok(()) => log_bwbrowser(
+                    "full_cookie_sync",
+                    &format!(
+                      "账号 {account_name} 浏览器退出：全量 Cookie 已备份云端（{} 字节）",
+                      json.len()
+                    ),
+                  ),
+                  Err(e) => log_bwbrowser(
+                    "full_cookie_sync",
+                    &format!("账号 {account_name} 全量 Cookie 上行失败（忽略）: {e}"),
+                  ),
+                }
+              }
+              Ok(None) => log_bwbrowser(
+                "full_cookie_sync",
+                &format!("账号 {account_name} 浏览器退出：本地 Cookies 为空，跳过全量备份"),
+              ),
+              Err(e) => log_bwbrowser(
+                "full_cookie_sync",
+                &format!("账号 {account_name} 读取本地全量 Cookie 失败（忽略）: {e}"),
               ),
             }
           }
@@ -7573,8 +7669,15 @@ async fn watch_account_browser_close(
                   && cookie_json.trim() != "{}"
                   && cookie_json.trim() != "null" =>
               {
-                match sync_cookies_to_cloud(&app_handle, account_id, &cookie_json, "", true, force_sync)
-                  .await
+                match sync_cookies_to_cloud(
+                  &app_handle,
+                  account_id,
+                  &cookie_json,
+                  "",
+                  true,
+                  force_sync,
+                )
+                .await
                 {
                   Ok((uploaded, local_total, cloud_total)) => {
                     if uploaded {
@@ -7724,7 +7827,10 @@ fn log_launch_to_server(
         urlencode(&fail_reason),
       );
 
-      let client = reqwest::Client::new();
+      let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
       let _ = client
         .post(BWBROWSER_API_URL)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -8744,36 +8850,64 @@ async fn launch_account_impl(
           ),
         }
       }
-      // 3. 密码管理器云端同步（下行）：密码管理工具开启且本地无保存密码时，
-      //    注入云端数据。上行在 watch_account_browser_close 里做——本地有
-      //    保存密码时以本地为准，退出后上行覆盖云端。
+      // 3. 密码管理器云端同步（下行，2026-11-29 三路合并重做）：服务器是
+      //    主副本，本地手动存的密码也保留。按 (origin_url, username_value)
+      //    逐条比对：云端有本地无 → 注入；两边都有 → date_password_modified
+      //    新的赢；本地有云端无 → base 里有（曾被同步管理）才跟随删除，
+      //    base 缺失/本地手动新增一律保留。上行在 watch_account_browser_close。
       if pwd_mgr_on {
         match BWBROWSER_AUTH.get_bwbrowser_passwords(account_id).await {
           Ok(Some(cloud_json)) if !cloud_json.trim().is_empty() && cloud_json != "null" => {
-            let local_count = crate::password_sync::count_local_logins(&profile_data);
-            if local_count > 0 {
+            // 三路合并：base（上次同步点）+ 本地当前 + 云端当前。
+            let local_json = crate::password_sync::export_for_merge(&profile_data)
+              .ok()
+              .flatten()
+              .unwrap_or_else(|| "[]".to_string());
+            let base = BwbrowserAuthManager::read_base_passwords(&profile_data);
+
+            let merged = crate::password_merge::merge(
+              base.as_deref(),
+              &local_json,
+              &cloud_json,
+            );
+            let merged_json = crate::password_merge::entries_to_json(&merged.entries);
+
+            if merged.cloud_shrink_anomaly {
               log_bwbrowser(
                 "launch_account",
-                &format!(
-                  "  密码管理工具开启：本地已有 {} 条保存密码，跳过下行（以本地为准）",
-                  local_count
-                ),
+                "  ⚠️ 云端密码相对基准骤减（疑似被旧客户端空壳覆盖），已忽略云端删除，本地为准",
               );
-            } else {
-              match crate::password_sync::import_passwords(&profile_data, &cloud_json) {
-                Ok((imported, skipped)) => log_bwbrowser(
-                  "launch_account",
-                  &format!(
-                    "  密码管理工具开启：✓ 云端密码管理器数据已注入 {} 条（本地已存在跳过 {} 条）",
-                    imported, skipped
-                  ),
-                ),
+            }
+
+            // 与本地一致则不写盘（免去无谓的 Login Data 写锁竞争）。
+            if crate::password_merge::entries_to_json(&merged.entries) != local_json {
+              match crate::password_sync::apply_merge_result(&profile_data, &merged_json) {
+                Ok((ins, upd, del)) => {
+                  log_bwbrowser(
+                    "launch_account",
+                    &format!(
+                      "  密码管理工具开启：✓ 三路合并完成 云端+{} ~{} -{} 本地保留{}（{} 条）",
+                      ins,
+                      upd,
+                      del,
+                      merged.local_kept,
+                      merged.entries.len()
+                    ),
+                  );
+                }
                 Err(e) => log_bwbrowser(
                   "launch_account",
-                  &format!("  云端密码注入失败（忽略）: {e}"),
+                  &format!("  密码合并写回失败（忽略，下次启动重试）: {e}"),
                 ),
               }
+            } else {
+              log_bwbrowser(
+                "launch_account",
+                "  密码管理工具开启：本地已与合并结果一致，无需写盘",
+              );
             }
+            // 基准 = 合并结果（下次启动时差分用）。
+            let _ = BwbrowserAuthManager::write_base_passwords(&profile_data, &merged_json);
           }
           Ok(_) => log_bwbrowser(
             "launch_account",
@@ -8782,6 +8916,52 @@ async fn launch_account_impl(
           Err(e) => log_bwbrowser(
             "launch_account",
             &format!("  云端拉取密码失败（忽略）: {e}"),
+          ),
+        }
+      }
+      // 4. 全量 Cookie 云备份下行（2026-11-29，换机恢复登录态）：账号勾了
+      //    「Cookie 来源」且本地 Cookies 库为空（新电脑/新 profile）时，拉
+      //    云端备份注入。本地有 Cookie 一律以本地为准，绝不覆盖（Merge 模式
+      //    也只在本地为空时触发）。与平台登录 Cookie 注入链路完全隔离。
+      if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
+        match BWBROWSER_AUTH.get_bwbrowser_full_cookies(account_id).await {
+          Ok(Some(cloud_json)) if !cloud_json.trim().is_empty() && cloud_json != "null" => {
+            let profiles_dir = crate::profile::manager::ProfileManager::instance()
+              .get_profiles_dir();
+            let local_count =
+              crate::full_cookie_sync::count_local_cookies(&profile, &profiles_dir);
+            if local_count > 0 {
+              log_bwbrowser(
+                "launch_account",
+                &format!(
+                  "  Cookie 来源开启：本地已有 {} 条 Cookie，跳过全量下行（以本地为准）",
+                  local_count
+                ),
+              );
+            } else {
+              match crate::full_cookie_sync::import_full_cookies(&profile, &profiles_dir, &cloud_json)
+              {
+                Ok((imported, added)) => log_bwbrowser(
+                  "launch_account",
+                  &format!(
+                    "  Cookie 来源开启：✓ 云端全量 Cookie 已注入 {} 条（新增 {}，更新 {}），换机登录态已恢复",
+                    imported, added, imported.saturating_sub(added)
+                  ),
+                ),
+                Err(e) => log_bwbrowser(
+                  "launch_account",
+                  &format!("  云端全量 Cookie 注入失败（忽略）: {e}"),
+                ),
+              }
+            }
+          }
+          Ok(_) => log_bwbrowser(
+            "launch_account",
+            "  Cookie 来源开启：云端暂无全量 Cookie 备份，跳过下行",
+          ),
+          Err(e) => log_bwbrowser(
+            "launch_account",
+            &format!("  云端拉取全量 Cookie 失败（忽略）: {e}"),
           ),
         }
       }
@@ -11002,7 +11182,7 @@ async fn wait_for_process_exit(pid: u32) {
 /// `page_verified`：本次会话是刚经过页面级（CDP DOM）复核确认登录的「新鲜确认」，
 /// 此时本地登录态即权威，直接覆盖云端（不再做云端分数比较）；
 /// 退出自动回传等「未经页面复核的快照回传」传 false，仍受云端防覆盖保护。
-async fn sync_cookies_to_cloud(
+pub(crate) async fn sync_cookies_to_cloud(
   _app_handle: &tauri::AppHandle,
   account_id: i64,
   cookie_json: &str,
@@ -11593,6 +11773,71 @@ impl BwbrowserAuthManager {
     Ok(())
   }
 
+  /// 获取当前用户某个浏览器账号的全量 Cookie 云端备份（UnifiedCookie JSON）
+  pub async fn get_bwbrowser_full_cookies(
+    &self,
+    account_id: i64,
+  ) -> Result<Option<String>, String> {
+    let body = self
+      .call_users_api(
+        "get_bwbrowser_full_cookies",
+        &[("account_id", &account_id.to_string())],
+      )
+      .await?;
+    let result: serde_json::Value = parse_body("get_bwbrowser_full_cookies", &body)?;
+    let cookies = result["cookies"].as_str().map(|s| s.to_string());
+    Ok(cookies)
+  }
+
+  /// 保存当前用户某个浏览器账号的全量 Cookie 云端备份
+  pub async fn update_bwbrowser_full_cookies(
+    &self,
+    account_id: i64,
+    cookies: &str,
+  ) -> Result<(), String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let form_data = format!(
+      "action=update_bwbrowser_full_cookies&username={}&password={}&account_id={}&cookies={}",
+      urlencode(&username),
+      urlencode(&password),
+      account_id,
+      urlencode(cookies),
+    );
+
+    let resp = self
+      .client
+      .post(BWBROWSER_USERS_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| {
+        log_bwbrowser_error(
+          "update_bwbrowser_full_cookies",
+          &format!("网络请求失败: {}", e),
+        );
+        format!("网络请求失败: {}", e)
+      })?;
+
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    log_bwbrowser(
+      "update_bwbrowser_full_cookies",
+      &format!("← HTTP {}, {} bytes", status, body.len()),
+    );
+
+    let result: serde_json::Value =
+      serde_json::from_str(&body).map_err(|e| format!("解析响应失败: {}", e))?;
+    if !result["success"].as_bool().unwrap_or(false) {
+      let msg = result["message"].as_str().unwrap_or("保存失败");
+      return Err(msg.to_string());
+    }
+    Ok(())
+  }
+
   /// 从本地 profile 读取 Bookmarks 文件内容
   pub fn read_local_bookmarks(profile_id: &str) -> Result<Option<String>, String> {
     let pm = crate::profile::manager::ProfileManager::instance();
@@ -11680,6 +11925,25 @@ impl BwbrowserAuthManager {
       format!("写入书签基准失败: {}", e)
     })?;
     Ok(())
+  }
+
+  /// 读取密码三路合并的基准快照（base = 上次同步完成时的共同状态）
+  fn read_base_passwords(profile_data: &Path) -> Option<String> {
+    let path = profile_data.join("Default").join("Login Data.bwb_base");
+    let content = std::fs::read_to_string(&path).ok()?;
+    if content.trim().is_empty() {
+      None
+    } else {
+      Some(content)
+    }
+  }
+
+  /// 写入密码三路合并的基准快照
+  fn write_base_passwords(profile_data: &Path, content: &str) -> Result<(), String> {
+    let dir = profile_data.join("Default");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("Login Data.bwb_base"), content)
+      .map_err(|e| format!("写入密码基准失败: {e}"))
   }
 
   /// 添加用户

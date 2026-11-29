@@ -17,6 +17,10 @@ type DialogContextType = {
   isOpen: boolean;
   setIsOpen: DialogProps["onOpenChange"];
   subPage: boolean;
+  /** Radix modal flag (subPage forces false). When false: no overlay, no
+      body pointer-events lock — background UI (e.g. the header tabs) stays
+      clickable and outside clicks dismiss + pass through. */
+  modal: boolean;
   container: HTMLElement | null | undefined;
   motionEnabled: boolean;
 };
@@ -30,12 +34,15 @@ type DialogProps = React.ComponentProps<typeof DialogPrimitive.Root> & {
   /** Portal container target. Required when subPage=true; ignored otherwise. */
   container?: HTMLElement | null;
   motionEnabled?: boolean;
+  /** Non-modal dialog: no overlay, background stays interactive. */
+  nonModal?: boolean;
 };
 
 function Dialog({
   subPage,
   container,
   motionEnabled = true,
+  nonModal = false,
   children,
   ...props
 }: DialogProps) {
@@ -51,6 +58,7 @@ function Dialog({
         isOpen,
         setIsOpen,
         subPage: !!subPage,
+        modal: subPage ? false : !nonModal,
         container: container ?? undefined,
         motionEnabled,
       }}
@@ -63,7 +71,7 @@ function Dialog({
       <DialogPrimitive.Root
         data-slot="dialog"
         {...props}
-        modal={subPage ? false : props.modal}
+        modal={subPage ? false : (props.modal ?? !nonModal)}
         onOpenChange={setIsOpen}
       >
         {children}
@@ -211,7 +219,7 @@ function DialogContent({
   ...props
 }: DialogContentProps) {
   const { t } = useTranslation();
-  const { subPage, motionEnabled } = useDialog();
+  const { subPage, motionEnabled, modal } = useDialog();
   const reduceMotion = useReducedMotion();
   const inputModality = useInputModality();
   const animateEntry =
@@ -223,7 +231,7 @@ function DialogContent({
 
   return (
     <DialogPortal data-slot="dialog-portal">
-      <DialogOverlay key="dialog-overlay" />
+      {!modal && <DialogOverlay key="dialog-overlay" />}
       <DialogPrimitive.Content
         key="dialog-content"
         asChild
@@ -234,9 +242,16 @@ function DialogContent({
           if (!dismissible) event.preventDefault();
           onEscapeKeyDown?.(event);
         }}
-        onPointerDownOutside={onPointerDownOutside}
+        onPointerDownOutside={(event) => {
+          // 非模态弹窗（2026-11-28）：点空白/外部不关闭——编辑账号表单填一半
+          // 误点空白不再丢内容。关闭走 X / ESC / 切 TAB（park 暂存）。
+          if (!modal) event.preventDefault();
+          onPointerDownOutside?.(event);
+        }}
         onInteractOutside={(event) => {
-          if (!dismissible) {
+          // 非模态弹窗一律拦 outside dismiss（含爆文库 TAB 点击——TAB onClick
+          // 里会给 portal 加 .bw-dialog-parked 后台暂存，切回工作台时恢复）。
+          if (!dismissible || !modal) {
             event.preventDefault();
             return;
           }

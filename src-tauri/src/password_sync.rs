@@ -319,6 +319,8 @@ pub fn export_passwords(user_data_dir: &Path) -> Result<Option<String>, String> 
 // ---------- 计数 / 导入（下行） ----------
 
 /// 本地保存密码条数（不含「永不保存」黑名单行）。Login Data 不存在算 0。
+/// 主链路已改三路合并，此函数保留给导入链路与测试使用。
+#[allow(dead_code)]
 pub fn count_local_logins(user_data_dir: &Path) -> usize {
   let Some(conn) = open_login_data(user_data_dir) else {
     return 0;
@@ -334,6 +336,12 @@ pub fn count_local_logins(user_data_dir: &Path) -> usize {
     )
     .unwrap_or(0)
     .max(0) as usize
+}
+
+/// 导出本地密码为明文 JSON（与 export_passwords 相同内容），供三路合并。
+/// Login Data 不存在返回 None。
+pub fn export_for_merge(user_data_dir: &Path) -> Result<Option<String>, String> {
+  export_passwords(user_data_dir)
 }
 
 /// 把云端 JSON 注入本地 Login Data。
@@ -428,6 +436,167 @@ pub fn import_passwords(user_data_dir: &Path, json: &str) -> Result<(usize, usiz
   }
 
   Ok((imported, skipped))
+}
+
+/// 三路合并写回：把合并结果整体落到本地 Login Data。
+/// 策略（保守优先）：
+///   - 合并结果里的 (origin,username)：本地已有 → 原位 UPDATE 密码值/时间戳；
+///     本地没有 → INSERT（复用 import 的封密逻辑）。
+///   - 合并结果里没有、但本地有 → DELETE（服务器删除生效；骤减异常时
+///     merge 不会把这类条目剔除，因此不会走到这里）。
+///
+/// 返回 (插入, 更新, 删除)。
+pub fn apply_merge_result(
+  user_data_dir: &Path,
+  merged_json: &str,
+) -> Result<(usize, usize, usize), String> {
+  let Some(conn) = open_login_data(user_data_dir) else {
+    log::info!("password_sync: Login Data 尚未生成（首次启动前），合并写回跳过");
+    return Ok((0, 0, 0));
+  };
+  if !table_exists(&conn, "logins") {
+    return Ok((0, 0, 0));
+  }
+
+  let merged: Vec<crate::password_merge::MergeKeyEntry> = serde_json::from_str(merged_json)
+    .map_err(|e| format!("解析合并结果失败: {e}"))?;
+  let _ = crate::password_merge::entries_to_typed; // 保留类型化辅助（测试用）
+
+  let Some((key, tag)) = encrypt_key(user_data_dir) else {
+    return Err(
+      "无法确定 os_crypt 密钥（本地内核尚未生成密钥），合并写回跳过".to_string(),
+    );
+  };
+
+  // 本地现有行的 (id, origin, username, date_password_modified)
+  struct LocalRow {
+    id: i64,
+    origin: String,
+    username: String,
+    modified: i64,
+  }
+  let mut local_rows: Vec<LocalRow> = Vec::new();
+  {
+    let mut stmt = conn
+      .prepare(
+        "SELECT id, origin_url, username_value, date_password_modified FROM logins \
+         WHERE blacklisted_by_user = 0",
+      )
+      .map_err(|e| format!("读取本地 logins 失败: {e}"))?;
+    let mapped = stmt
+      .query_map([], |row| {
+        Ok(LocalRow {
+          id: row.get(0)?,
+          origin: opt_string(row, 1),
+          username: opt_string(row, 2),
+          modified: opt_int(row, 3),
+        })
+      })
+      .map_err(|e| format!("读取本地 logins 失败: {e}"))?;
+    for r in mapped {
+      local_rows.push(r.map_err(|e| format!("读取本地 logins 行失败: {e}"))?);
+    }
+  }
+
+  let find_local = |origin: &str, username: &str| -> Option<i64> {
+    local_rows
+      .iter()
+      .find(|r| r.origin == origin && r.username == username)
+      .map(|r| r.id)
+  };
+
+  let mut inserted = 0usize;
+  let mut updated = 0usize;
+  let mut deleted = 0usize;
+  let mut kept_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+  for entry in &merged {
+    let k = (entry.origin_url.clone(), entry.username_value.clone());
+    kept_keys.insert(k.clone());
+    match find_local(&entry.origin_url, &entry.username_value) {
+      Some(id) => {
+        // 本地已有：仅当云端条目更新时原位 UPDATE（密码值 + 各时间戳）。
+        // 找到本地条目的 modified 与合并结果比较。
+        let cloud_modified = entry.date_password_modified;
+        let local_modified = local_rows
+          .iter()
+          .find(|r| r.id == id)
+          .map(|r| r.modified)
+          .unwrap_or(0);
+        if cloud_modified > local_modified {
+          let sealed = seal(&key, tag, entry.password.as_bytes())
+            .ok_or_else(|| "密码加密失败".to_string())?;
+          let result = conn.execute(
+            "UPDATE logins SET password_value=?1, date_password_modified=?2, \
+             action_url=?3, password_element=?4, date_last_used=?5 WHERE id=?6",
+            rusqlite::params![
+              sealed,
+              entry.date_password_modified,
+              entry.action_url,
+              entry.password_element,
+              entry.date_last_used,
+              id,
+            ],
+          );
+          if result.is_ok() {
+            updated += 1;
+          }
+        }
+        // 否则本地同样新：不动。
+      }
+      None => {
+        // 本地没有：插入（服务端新增 / 换机未带）。
+        let sealed = seal(&key, tag, entry.password.as_bytes())
+          .ok_or_else(|| "密码加密失败".to_string())?;
+        let result = conn.execute(
+          "INSERT INTO logins \
+           (origin_url, action_url, username_element, username_value, password_element, \
+            password_value, submit_element, signon_realm, date_created, blacklisted_by_user, \
+            scheme, password_type, times_used, date_last_used, date_password_modified, \
+            display_name, icon_url, federation_url, skip_zero_click) \
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+          rusqlite::params![
+            entry.origin_url,
+            entry.action_url,
+            entry.username_element,
+            entry.username_value,
+            entry.password_element,
+            sealed,
+            entry.submit_element,
+            entry.signon_realm,
+            entry.date_created,
+            entry.scheme,
+            entry.password_type,
+            entry.times_used,
+            entry.date_last_used,
+            entry.date_password_modified,
+            entry.display_name,
+            entry.icon_url,
+            entry.federation_url,
+            entry.skip_zero_click,
+          ],
+        );
+        if result.is_ok() {
+          inserted += 1;
+        }
+      }
+    }
+  }
+
+  // 本地有、合并结果里没有 → 服务器删除生效（骤减异常时 merge 已剔除
+  // 这类键，不会走到这里）。
+  for row in &local_rows {
+    let k = (row.origin.clone(), row.username.clone());
+    if !kept_keys.contains(&k)
+      && conn
+        .execute("DELETE FROM logins WHERE id=?1", [row.id])
+        .is_ok()
+    {
+      deleted += 1;
+    }
+  }
+
+  Ok((inserted, updated, deleted))
 }
 
 #[cfg(test)]

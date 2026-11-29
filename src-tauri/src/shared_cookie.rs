@@ -61,12 +61,15 @@ pub fn platform_from_url(url: &str) -> &'static str {
 
 /// 从 CookieManager 的 JSON 导出里滤出目标平台的 cookie，转 Netscape 文本。
 /// 返回 (netscape 文本, 有效行数)。域白名单外的一律丢弃（不告警不计数）。
-pub fn filter_and_to_netscape(cookie_json: &str, platform: &str) -> Result<(String, usize), String> {
+pub fn filter_and_to_netscape(
+  cookie_json: &str,
+  platform: &str,
+) -> Result<(String, usize), String> {
   if !SUPPORTED_PLATFORMS.contains(&platform) {
     return Err(format!("不支持的平台: {platform}"));
   }
-  let arr: Vec<serde_json::Value> = serde_json::from_str(cookie_json.trim())
-    .map_err(|e| format!("Cookie JSON 解析失败: {e}"))?;
+  let arr: Vec<serde_json::Value> =
+    serde_json::from_str(cookie_json.trim()).map_err(|e| format!("Cookie JSON 解析失败: {e}"))?;
   let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
   for c in &arr {
     let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
@@ -86,7 +89,11 @@ pub fn filter_and_to_netscape(cookie_json: &str, platform: &str) -> Result<(Stri
     if expires < 0 {
       expires = 0;
     }
-    let flag = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+    let flag = if domain.starts_with('.') {
+      "TRUE"
+    } else {
+      "FALSE"
+    };
     let host = if http_only {
       format!("#HttpOnly_{domain}")
     } else {
@@ -141,9 +148,7 @@ pub async fn shared_cookie_upload_from_account(
     .into_iter()
     .find(|p| p.name.to_lowercase() == profile_name.to_lowercase())
     .ok_or_else(|| {
-      format!(
-        "本机没有该账号的浏览器环境（{profile_name}），请先启动一次该账号再提取"
-      )
+      format!("本机没有该账号的浏览器环境（{profile_name}），请先启动一次该账号再提取")
     })?;
   crate::bwbrowser_cloud::log_bwbrowser(
     "shared_cookie_upload",
@@ -184,9 +189,11 @@ pub async fn shared_cookie_upload_from_account(
     .send()
     .await
     .map_err(|e| format!("上传失败: {e}"))?;
-  let body = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
-  let result: serde_json::Value =
-    serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {e}"))?;
+  let result: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
   if !result["success"].as_bool().unwrap_or(false) {
     return Err(
       result["message"]
@@ -238,13 +245,24 @@ pub(crate) async fn register_shared_cookie(
     .send()
     .await
     .map_err(|e| format!("网络请求失败: {e}"))?;
-  let body = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {e}"))?;
   let result: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
   let msg = result["message"].as_str().unwrap_or("").to_string();
   if !result["success"].as_bool().unwrap_or(false) {
-    return Err(if msg.is_empty() { "登记失败".to_string() } else { msg });
+    return Err(if msg.is_empty() {
+      "登记失败".to_string()
+    } else {
+      msg
+    });
   }
-  Ok(if msg.is_empty() { "操作成功".to_string() } else { msg })
+  Ok(if msg.is_empty() {
+    "操作成功".to_string()
+  } else {
+    msg
+  })
 }
 
 /// 登记/移除共享 Cookie（编辑账号弹窗「共享Cookie」开关，前端保存时调用）。
@@ -292,12 +310,182 @@ pub(crate) async fn get_force_sync_flag(account_id: i64, pick: bool) -> Result<b
     .send()
     .await
     .map_err(|e| format!("网络请求失败: {e}"))?;
-  let body = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {e}"))?;
   let result: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
   if !result["success"].as_bool().unwrap_or(false) {
     return Err(result["message"].as_str().unwrap_or("查询失败").to_string());
   }
   Ok(result["force_sync"].as_bool().unwrap_or(false))
+}
+
+/// 共享 Cookie 运行期自愈轮询（2026-11-28，方案 1：不加开关，勾共享Cookie 即生效）。
+///
+/// 背景：强制回传原本只在「关闭浏览器」时触发。账号浏览器长期开着不关时，
+/// 服务端失败标记无人消费，共享池一直禁用。本任务在浏览器运行期间每 5 分钟
+/// 查一次自家 VPS 的标记接口（几百字节请求，不访问 YouTube，占用可忽略）：
+/// 有标记 → 本地健康检查 + 提取 + 强制上传 + 消费标记（服务端自动复活池记录）；
+/// 无标记 → 什么都不做。绝大多数时间只是一次空查询。
+///
+/// 退出条件：浏览器进程消失（profile 不在/不在运行）或轮询总时长超 24h。
+pub(crate) async fn run_force_sync_poller(app_handle: tauri::AppHandle, account_id: i64, account_name: String) {
+  const INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+  const DEADLINE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+  let pm = crate::profile::manager::ProfileManager::instance();
+  let lookup_name = crate::bwbrowser_cloud::account_profile_name(&account_name, account_id);
+  let deadline = std::time::Instant::now() + DEADLINE;
+
+  // 首轮延迟 60s：避开启动瞬间的网络/CDP 高峰，也给「刚启动就关」的短会话留出关闭回传的主通道
+  tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+  loop {
+    if std::time::Instant::now() >= deadline {
+      log::info!("[shared_cookie] 账号 {account_name} 轮询达 24h 上限退出（下次启动重挂）");
+      return;
+    }
+    // 浏览器已关：主通道（关闭回传）接管，本任务退出。
+    // 注意：list_profiles 的 Err 是 Box<dyn StdError>（非 Send），必须用 match
+    // 在 await 前终结，不能让 if-let/match 的临时值跨越下方 .await（编译器强制）。
+    let running = {
+      let found = match pm.list_profiles() {
+        Ok(profiles) => profiles
+          .into_iter()
+          .find(|p| p.name.to_lowercase() == lookup_name.to_lowercase()),
+        Err(_) => None,
+      };
+      match found {
+        Some(profile) => {
+          matches!(
+            pm.check_browser_status(app_handle.clone(), &profile).await,
+            Ok(true)
+          )
+        }
+        None => false,
+      }
+    };
+    if !running {
+      log::info!("[shared_cookie] 账号 {account_name} 浏览器已退出，轮询任务结束");
+      return;
+    }
+
+    // 只问自家服务器，不碰 YouTube
+    match get_force_sync_flag(account_id, false).await {
+      Ok(true) => {
+        log::info!(
+          "[shared_cookie] 账号 {account_name} 轮询发现强制回传标记，开始健康检查+提取上传"
+        );
+        // 有标记才干活：本地健康检查 + 强制覆盖上传。
+        // 复用关闭回传同一条链路：导出本地 Cookie（同步 SQLite 读放 spawn_blocking）
+        // → sync_cookies_to_cloud(page_verified=true 跳过防覆盖闸门强制覆盖)
+        // → 成功后 pick=1 消费标记（服务端复活池记录在 update_account_cookies 落库时自动完成）。
+        // list_profiles 的 Err 非 Send：match 在 await 前终结出 Option，不跨 await
+        let profile_opt = match pm.list_profiles() {
+          Ok(profiles) => profiles
+            .into_iter()
+            .find(|p| p.name.to_lowercase() == lookup_name.to_lowercase()),
+          Err(_) => None,
+        };
+        let Some(profile) = profile_opt else {
+          log::warn!("[shared_cookie] 账号 {account_name} profile 不存在，轮询退出");
+          return;
+        };
+        let profile_id_str = profile.id.to_string();
+        let export = tokio::task::spawn_blocking(move || {
+          crate::cookie_manager::CookieManager::export_cookies(&profile_id_str, "json")
+        })
+        .await;
+        let cookie_json = match export {
+          Ok(Ok(json))
+            if !json.trim().is_empty()
+              && json.trim() != "[]"
+              && json.trim() != "{}"
+              && json.trim() != "null" =>
+          {
+            json
+          }
+          Ok(Ok(_)) => {
+            // 本地为空：不覆盖云端，标记保留，下轮再试
+            log::warn!(
+              "[shared_cookie] 账号 {account_name} 本地无 Cookie，不覆盖；标记保留下轮再试"
+            );
+            tokio::time::sleep(INTERVAL).await;
+            continue;
+          }
+          Ok(Err(e)) => {
+            log::warn!("[shared_cookie] 账号 {account_name} 导出 Cookie 失败（{e}），标记保留下轮再试");
+            tokio::time::sleep(INTERVAL).await;
+            continue;
+          }
+          Err(e) => {
+            log::warn!("[shared_cookie] 账号 {account_name} 导出任务失败（{e}），标记保留下轮再试");
+            tokio::time::sleep(INTERVAL).await;
+            continue;
+          }
+        };
+        match crate::bwbrowser_cloud::sync_cookies_to_cloud(
+          &app_handle,
+          account_id,
+          &cookie_json,
+          "",
+          true, // health_confirmed=true：轮询场景无法弹 CDP 复核，以本地评分闸门为准
+          true, // page_verified=true：有强制标记=云端已确认坏，跳过防覆盖闸门
+        )
+        .await
+        {
+          Ok((true, local_total, _)) => {
+            // 强制覆盖成功 → 消费标记（服务端在快照落库时自动复活池记录）
+            match get_force_sync_flag(account_id, true).await {
+              Ok(_) => log::info!(
+                "[shared_cookie] 账号 {account_name} 运行期强制回传完成（本地 {local_total} 分），标记已消费，池记录自动复活"
+              ),
+              Err(e) => log::warn!(
+                "[shared_cookie] 账号 {account_name} 消费标记失败（无害，下轮再覆盖一次）: {e}"
+              ),
+            }
+          }
+          Ok((false, local_total, _)) => {
+            // 本地未达可用标准：不覆盖、保留标记，下轮再试
+            log::warn!(
+              "[shared_cookie] 账号 {account_name} 本地未达可用标准（{local_total} 分），未覆盖；标记保留下轮再试"
+            );
+          }
+          Err(e) => {
+            log::warn!("[shared_cookie] 账号 {account_name} 强制回传上行失败（{e}），标记保留下轮再试");
+          }
+        }
+      }
+      Ok(false) => {} // 无标记：空转，什么都不做
+      Err(e) => {
+        // 网络/认证失败静默跳过，下轮再查（登录过期时每轮一条 warn 不刷屏）
+        log::info!("[shared_cookie] 账号 {account_name} 轮询查询失败（下轮重试）: {e}");
+      }
+    }
+    tokio::time::sleep(INTERVAL).await;
+  }
+}
+
+/// 挂载运行期轮询任务（浏览器启动成功后调用；同账号去重，防重复启动堆积任务）。
+/// 该账号已有轮询任务时直接返回。轮询内部自检浏览器退出即自行结束。
+pub(crate) fn spawn_force_sync_poller(app_handle: tauri::AppHandle, account_id: i64, account_name: String) {
+  static FORCE_SYNC_POLLERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<i64>>,
+  > = std::sync::OnceLock::new();
+  let set = FORCE_SYNC_POLLERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+  {
+    let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.insert(account_id) {
+      return; // 已有轮询任务在跑
+    }
+  }
+  tauri::async_runtime::spawn(async move {
+    run_force_sync_poller(app_handle, account_id, account_name).await;
+    FORCE_SYNC_POLLERS
+      .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .remove(&account_id);
+  });
 }
 
 /// 从本公司共享池领取一份指定平台的 Cookie（下载降级时调用）。
@@ -339,7 +527,10 @@ pub(crate) async fn lease_shared_cookie(platform: &str) -> Result<LeaseOutcome, 
     .send()
     .await
     .map_err(|e| format!("网络请求失败: {e}"))?;
-  let body = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {e}"))?;
   let result: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
   if !result["success"].as_bool().unwrap_or(false) {
     let msg = result["message"].as_str().unwrap_or("").to_string();
@@ -359,7 +550,10 @@ pub(crate) async fn lease_shared_cookie(platform: &str) -> Result<LeaseOutcome, 
     cookie_id: result["cookie_id"].as_i64().unwrap_or(0),
     cookie: result["cookie"].as_str().unwrap_or("").to_string(),
     source_account_id: result["source_account_id"].as_i64().unwrap_or(0),
-    source_account_name: result["source_account_name"].as_str().unwrap_or("").to_string(),
+    source_account_name: result["source_account_name"]
+      .as_str()
+      .unwrap_or("")
+      .to_string(),
     pool_size: result["pool_size"].as_i64().unwrap_or(0),
   };
   let lines = lease
@@ -395,7 +589,10 @@ pub(crate) async fn report_shared_cookie_result(cookie_id: i64, ok: bool, reason
     crate::bwbrowser_cloud::urlencode(reason),
   );
   let verdict = if ok { "成功✓" } else { "失败✗" };
-  let client = reqwest::Client::new();
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .build()
+    .unwrap_or_else(|_| reqwest::Client::new());
   let resp = client
     .post(crate::cloud_domain::BWBROWSER_API_URL)
     .header("Content-Type", "application/x-www-form-urlencoded")
@@ -424,7 +621,11 @@ pub(crate) async fn report_shared_cookie_result(cookie_id: i64, ok: bool, reason
       "上报{verdict}完成: {}（{}）",
       result["message"].as_str().unwrap_or("ok"),
       // 服务端会返回禁用/复活/清零等处置说明，一并进日志
-      if ok { "计数清零" } else { "累计失败计数" }
+      if ok {
+        "计数清零"
+      } else {
+        "累计失败计数"
+      }
     );
     log::info!("[shared_cookie] {msg}");
     msg
@@ -469,11 +670,23 @@ mod tests {
 
   #[test]
   fn 平台判定与下载器同规则() {
-    assert_eq!(platform_from_url("https://www.youtube.com/watch?v=x"), "youtube");
+    assert_eq!(
+      platform_from_url("https://www.youtube.com/watch?v=x"),
+      "youtube"
+    );
     assert_eq!(platform_from_url("https://youtu.be/x"), "youtube");
-    assert_eq!(platform_from_url("https://www.douyin.com/video/1"), "douyin");
-    assert_eq!(platform_from_url("https://www.tiktok.com/@a/video/1"), "tiktok");
-    assert_eq!(platform_from_url("https://www.bilibili.com/video/BV1"), "bilibili");
+    assert_eq!(
+      platform_from_url("https://www.douyin.com/video/1"),
+      "douyin"
+    );
+    assert_eq!(
+      platform_from_url("https://www.tiktok.com/@a/video/1"),
+      "tiktok"
+    );
+    assert_eq!(
+      platform_from_url("https://www.bilibili.com/video/BV1"),
+      "bilibili"
+    );
     assert_eq!(platform_from_url("https://b23.tv/abc"), "bilibili");
   }
 

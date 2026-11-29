@@ -270,14 +270,17 @@ impl CookieManager {
   /// Windows epoch offset: seconds between 1601-01-01 and 1970-01-01
   const WINDOWS_EPOCH_DIFF: i64 = 11644473600;
 
-  fn get_chrome_encryption_key(profile: &BrowserProfile, profiles_dir: &Path) -> Option<CryptoKey> {
+  pub(crate) fn get_chrome_encryption_key(
+    profile: &BrowserProfile,
+    profiles_dir: &Path,
+  ) -> Option<CryptoKey> {
     let profile_data_path = Self::kernel_data_path(profile, profiles_dir);
     chrome_decrypt::get_encryption_key(&profile_data_path)
   }
 
   /// The standard Chromium kernel keeps its user data in a sibling directory,
   /// not in the Wayfern one the profile metadata points at.
-  fn kernel_data_path(profile: &BrowserProfile, profiles_dir: &Path) -> PathBuf {
+  pub(crate) fn kernel_data_path(profile: &BrowserProfile, profiles_dir: &Path) -> PathBuf {
     if profile.browser == "chromium" {
       crate::ephemeral_dirs::chromium_profile_data_path(profile, profiles_dir)
     } else {
@@ -285,7 +288,7 @@ impl CookieManager {
     }
   }
 
-  fn wayfern_cookie_path(profile_data_path: &Path) -> PathBuf {
+  pub(crate) fn wayfern_cookie_path(profile_data_path: &Path) -> PathBuf {
     let default_dir = profile_data_path.join("Default");
     #[cfg(target_os = "windows")]
     {
@@ -321,7 +324,7 @@ impl CookieManager {
   /// browser-compatible database if it doesn't exist yet. Use this for write
   /// paths (copy / import) so we can populate the cookie store of a profile
   /// that has never been launched.
-  fn ensure_cookie_db_path(
+  pub(crate) fn ensure_cookie_db_path(
     profile: &BrowserProfile,
     profiles_dir: &Path,
   ) -> Result<PathBuf, String> {
@@ -411,7 +414,7 @@ impl CookieManager {
 
   /// Read cookies from a Chrome/Wayfern profile.
   /// Handles encrypted cookies by decrypting encrypted_value using the profile's encryption key.
-  fn read_chrome_cookies(
+  pub(crate) fn read_chrome_cookies(
     db_path: &Path,
     encryption_key: Option<&CryptoKey>,
   ) -> Result<Vec<UnifiedCookie>, String> {
@@ -459,6 +462,21 @@ impl CookieManager {
     read_result
   }
 
+  /// encrypted_value 列的字节安全读取：该列声明为 BLOB，但实际库中可能混有
+  /// TEXT 存储类的行（外部工具写入 / 内核旧版本遗留 / 注入路径写过字符串值）。
+  /// rusqlite 的 `row.get::<Vec<u8>>` 遇到 TEXT 直接报
+  /// `Invalid column type Text`，一行失败就让整库导出中断（2026-11-28
+  /// 全量 Cookie 备份退出上行实测踩到：注入后退出导出报错，当次备份丢失）。
+  /// 这里按 ValueRef 实际存储类取字节：BLOB/TEXT 都返回原始字节，
+  /// INTEGER/REAL/NULL 按空处理（等价于「无密文」，走明文 value 列）。
+  fn column_bytes(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
+    Ok(row
+      .get_ref(index)?
+      .as_bytes()
+      .map(<[u8]>::to_vec)
+      .unwrap_or_default())
+  }
+
   /// 从已打开的 Cookies 连接读取并解密（read_chrome_cookies 的正文抽出，
   /// 便于直连/快照两种打开方式共用 + 统一清理临时文件）。
   fn read_chrome_cookies_from_conn(
@@ -485,7 +503,7 @@ impl CookieManager {
         let samesite: i32 = row.get(7)?;
         let creation_utc: i64 = row.get(8)?;
         let last_access_utc: i64 = row.get(9)?;
-        let encrypted_value: Vec<u8> = row.get(10)?;
+        let encrypted_value = Self::column_bytes(row, 10)?;
 
         // Use plaintext value if available, otherwise decrypt encrypted_value.
         // Decryption needs the host_key (domain) to verify and strip the
@@ -533,7 +551,7 @@ impl CookieManager {
   /// The whole write runs in one transaction, so a row that fails cannot leave
   /// half a paste applied — the half that would matter is the half holding the
   /// login.
-  fn write_chrome_cookies(
+  pub(crate) fn write_chrome_cookies(
     db_path: &Path,
     cookies: &[UnifiedCookie],
     mode: CookieWriteMode,

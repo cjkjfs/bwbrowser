@@ -234,8 +234,14 @@ impl AppAutoUpdater {
 
     log::info!("Checking VPS for updates: {url}");
 
-    let resp = self
-      .client
+    // VPS 更新接口与云端同主域名：强制直连，不受本机代理抖动影响。
+    // （GitHub fallback 仍走 self.client 默认链路，需要代理时能走代理。）
+    let direct = reqwest::Client::builder()
+      .danger_accept_invalid_certs(true)
+      .no_proxy()
+      .build()
+      .unwrap_or_else(|_| reqwest::Client::new());
+    let resp = direct
       .get(&url)
       .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36")
       .send()
@@ -899,8 +905,18 @@ impl AppAutoUpdater {
   ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let file_path = dest_dir.join(filename);
 
-    let response = self
-      .client
+    // 按目标域名选择链路：云端域名强制直连（不受本机代理抖动影响），
+    // 其余（GitHub 等）保留默认链路。
+    let client = if download_url.contains(crate::cloud_domain::CLOUD_DOMAIN) {
+      reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+      self.client.clone()
+    };
+    let response = client
       .get(download_url)
       .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36")
       .send()

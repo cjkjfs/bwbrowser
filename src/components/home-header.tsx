@@ -384,9 +384,13 @@ const HomeHeader = ({
 
       <UserBadge />
 
-      {/* 爆文库 TAB 切换（2026-11-21）：工作台 / 爆文库，点爆文库整个内容区变网页 */}
+      {/* 爆文库 TAB 切换（2026-11-21）：工作台 / 爆文库，点爆文库整个内容区变网页。
+          data-baowenku-tab：nonModal 弹窗识别用——点 TAB 不关闭弹窗，改为后台暂存（page.tsx park） */}
       {baowenkuTab && (
-        <div className="ml-2 flex shrink-0 items-center rounded-md border border-border bg-background p-0.5">
+        <div
+          data-baowenku-tab="true"
+          className="ml-2 flex shrink-0 items-center rounded-md border border-border bg-background p-0.5"
+        >
           <button
             type="button"
             className={cn(

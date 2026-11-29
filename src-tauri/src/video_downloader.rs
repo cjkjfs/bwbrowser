@@ -3038,7 +3038,10 @@ fn log_video_download_to_server(
         urlencode(&title),
       );
 
-      let client = reqwest::Client::new();
+      let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
       let _ = client
         .post(crate::cloud_domain::BWBROWSER_API_URL)
         .header("Content-Type", "application/x-www-form-urlencoded")

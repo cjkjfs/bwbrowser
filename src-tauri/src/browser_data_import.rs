@@ -398,6 +398,156 @@ fn import_bookmarks_into_target(profile_id: &str, src_userdata: &Path) -> Result
 }
 
 // ============================================================
+// Cookie 添加式导入
+// ============================================================
+
+/// 从源 User Data\Default\Network\Cookies 读 Cookie 并解密，返回 UnifiedCookie 列表。
+/// 解密密钥走 recover_source_keys（Windows = Local State DPAPI；
+/// mac = Keychain；linux = secret service / 固定密码兜底）。
+/// 解密失败的行跳过计数，不阻塞其余行；明文 value 列非空的行直接采用。
+fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_manager::UnifiedCookie>, usize), String> {
+  use crate::cookie_manager::UnifiedCookie;
+  use crate::profile_import::os_crypt::{Decrypted, SourceKeyring};
+
+  let db_path = src_userdata
+    .join("Default")
+    .join("Network")
+    .join("Cookies");
+  let db_path = if db_path.is_file() {
+    db_path
+  } else {
+    // 旧版内核 Cookies 直接放 Default 下
+    let legacy = src_userdata.join("Default").join("Cookies");
+    if legacy.is_file() {
+      legacy
+    } else {
+      return Ok((Vec::new(), 0));
+    }
+  };
+
+  let conn = rusqlite::Connection::open_with_flags(
+    &db_path,
+    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+  )
+  .map_err(|e| format!("打开源 Cookies 库失败: {e}"))?;
+  let has_cookies = conn
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cookies'")
+    .ok()
+    .and_then(|mut s| s.exists([]).ok())
+    .unwrap_or(false);
+  if !has_cookies {
+    return Ok((Vec::new(), 0));
+  }
+
+  // 解密密钥：Local State（User Data 层）是 Windows DPAPI 的包裹位置
+  let mut report = crate::profile_import::report::ProfileImportReport::default();
+  let keyring = crate::profile_import::keyring::recover_source_keys(
+    "chromium",
+    &db_path,
+    Some(src_userdata),
+    &mut report,
+  );
+  let empty_ring = SourceKeyring::default();
+  let keyring = if keyring.is_empty() { &empty_ring } else { &keyring };
+
+  let mut stmt = conn
+    .prepare(
+      "SELECT name, value, host_key, path, expires_utc, is_secure,
+              is_httponly, samesite, creation_utc, last_access_utc, encrypted_value
+       FROM cookies",
+    )
+    .map_err(|e| format!("读取源 cookies 表失败: {e}"))?;
+
+  // Windows epoch (1601) 微秒 → Unix 秒
+  let chrome_to_unix = |t: i64| if t == 0 { 0 } else { t / 1_000_000 - 11_644_473_600 };
+
+  let mut cookies = Vec::new();
+  let mut skipped = 0usize;
+  let rows = stmt
+    .query_map([], |row| {
+      Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?,
+        row.get::<_, i64>(4).unwrap_or(0),
+        row.get::<_, i64>(5).unwrap_or(0),
+        row.get::<_, i64>(6).unwrap_or(0),
+        row.get::<_, i64>(7).unwrap_or(-1),
+        row.get::<_, i64>(8).unwrap_or(0),
+        row.get::<_, i64>(9).unwrap_or(0),
+        // encrypted_value 可能是 BLOB 也可能被外部写成 TEXT（见 cookie_manager::column_bytes 注释）
+        row.get_ref(10)
+          .ok()
+          .and_then(|v| v.as_bytes().ok().map(<[u8]>::to_vec))
+          .unwrap_or_default(),
+      ))
+    })
+    .map_err(|e| format!("查询源 cookies 失败: {e}"))?;
+
+  for r in rows.flatten() {
+    let (name, plaintext, domain, path, expires_utc, secure, httponly, samesite, creation, accessed, enc) = r;
+    let value = if !plaintext.is_empty() {
+      plaintext
+    } else if !enc.is_empty() {
+      match keyring.decrypt(&enc) {
+        Decrypted::Value(v) => String::from_utf8_lossy(&v).into_owned(),
+        Decrypted::NotEncrypted => String::from_utf8_lossy(&enc).into_owned(),
+        Decrypted::Unrecoverable => {
+          skipped += 1;
+          continue;
+        }
+      }
+    } else {
+      String::new()
+    };
+    // 值为空的 Cookie 对登录态无用，跳过
+    if value.is_empty() {
+      skipped += 1;
+      continue;
+    }
+    cookies.push(UnifiedCookie {
+      name,
+      value,
+      domain,
+      path,
+      expires: chrome_to_unix(expires_utc),
+      is_secure: secure != 0,
+      is_http_only: httponly != 0,
+      same_site: samesite as i32,
+      creation_time: chrome_to_unix(creation),
+      last_accessed: chrome_to_unix(accessed),
+    });
+  }
+  Ok((cookies, skipped))
+}
+
+/// Cookie 添加式导入：源浏览器 Cookie 解密后并入目标 profile 的 Cookies 库
+/// （Merge 模式：同 host+name+path 更新，其余插入，绝不删除本地已有行）。
+/// 目标库不存在时现场创建空库。返回 {found, imported, skipped, source}。
+fn import_cookies_into_target(
+  profile: &crate::profile::BrowserProfile,
+  profiles_dir: &Path,
+  src_userdata: &Path,
+) -> Result<Value, String> {
+  let (cookies, skipped) = export_cookies_from_source(src_userdata)?;
+  if cookies.is_empty() {
+    return Ok(json!({ "found": false, "imported": 0, "skipped": skipped }));
+  }
+  let db_path = crate::cookie_manager::CookieManager::ensure_cookie_db_path(profile, profiles_dir)?;
+  let counts = crate::cookie_manager::CookieManager::write_chrome_cookies(
+    &db_path,
+    &cookies,
+    crate::cookie_manager::CookieWriteMode::Merge,
+  )?;
+  Ok(json!({
+    "found": true,
+    "imported": counts.added + counts.overwritten,
+    "skipped": skipped,
+  }))
+}
+
+// ============================================================
 // 导入命令
 // ============================================================
 
@@ -411,11 +561,12 @@ pub async fn bwbrowser_import_local_browser_data(
   source_dir: String,
   import_bookmarks: bool,
   import_passwords: bool,
+  import_cookies: bool,
 ) -> Result<Value, String> {
   crate::bwbrowser_cloud::log_bwbrowser(
     "data_import",
     &format!(
-      "▶ 导入请求：账号 {account_name}（{account_id}）来源 {} 书签={import_bookmarks} 密码={import_passwords}",
+      "▶ 导入请求：账号 {account_name}（{account_id}）来源 {} 书签={import_bookmarks} 密码={import_passwords} Cookie={import_cookies}",
       source_dir.trim(),
     ),
   );
@@ -425,6 +576,7 @@ pub async fn bwbrowser_import_local_browser_data(
     &source_dir,
     import_bookmarks,
     import_passwords,
+    import_cookies,
   );
   match &result {
     Ok(v) => crate::bwbrowser_cloud::log_bwbrowser(
@@ -451,9 +603,10 @@ fn import_impl(
   source_dir: &str,
   import_bookmarks: bool,
   import_passwords: bool,
+  import_cookies: bool,
 ) -> Result<Value, String> {
-  if !import_bookmarks && !import_passwords {
-    return Err("请至少勾选一种要导入的数据（书签或密码）".to_string());
+  if !import_bookmarks && !import_passwords && !import_cookies {
+    return Err("请至少勾选一种要导入的数据（书签、密码或 Cookie）".to_string());
   }
 
   // 1. 解析账号对应的本机 profile（account_profile_name 命名约定）
@@ -532,6 +685,12 @@ fn import_impl(
       }
       Err(e) => return Err(format!("读取源密码库失败: {e}")),
     }
+  }
+
+  // 7. Cookie 导入（添加式 Merge：源解密 → 目标 Cookies 库，绝不删除本地已有行）
+  if import_cookies {
+    let ck = import_cookies_into_target(profile, &profiles_dir, &src)?;
+    result.insert("cookies".into(), ck);
   }
 
   Ok(Value::Object(result))

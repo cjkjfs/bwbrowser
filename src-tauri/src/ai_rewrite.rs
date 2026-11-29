@@ -1076,6 +1076,9 @@ impl AiRewriteManager {
     let client = Client::builder()
       .timeout(std::time::Duration::from_secs(60))
       .connect_timeout(std::time::Duration::from_secs(10))
+      // 云端 ai_rewrite_api.php / ai_agent_cron_api.php 强制直连
+      //（2026-11-28，同 bwbrowser_cloud），本机代理抖动不连累计费/密钥链路
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| Client::new());
     let token = Self::load_token();

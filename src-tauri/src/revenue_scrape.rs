@@ -44,7 +44,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 const RENDER_MIN_STATICTEXT: usize = 40;
 
 /// 渲染轮询的总时长上限（每 4 秒抓一次 AXTree 直到渲染充分或超时）。
-const RENDER_WAIT_TOTAL: Duration = Duration::from_secs(60);
+/// 收益页首次加载要拉分析数据（重图表 SPA），慢代理下 60 秒可能不够，
+/// 放宽到 120 秒。
+const RENDER_WAIT_TOTAL: Duration = Duration::from_secs(120);
 
 /// 「疑似未开通收益」的额外重试次数：第一次抓到（渲染充分却）无总额时，
 /// 再重试抓取这么多次，全部无总额才判定未开通并标记 6 小时回查（共 1+N 次抓取）。
@@ -424,14 +426,17 @@ async fn detect_login_channel(ws_url: &str, name: &str) -> Option<String> {
       }
     };
 
-  // 新建探针 tab。
+  // 新建探针 tab。background:true 后台创建——探针只读 /json 的 URL 识别
+  // 频道，不需要前台聚焦；不带的话 tab 会前台弹出又立刻关闭，用户眼看着
+  // 一个 studio 标签页闪现（2026-11-28 用户反馈）。
   let created = match round_trip(
     &mut ws,
     9001,
     None,
     "Target.createTarget",
     json!({
-      "url": "https://studio.youtube.com/"
+      "url": "https://studio.youtube.com/",
+      "background": true
     }),
   )
   .await
@@ -586,7 +591,13 @@ async fn scrape_revenue(
     .await
     .map_err(|e| format!("ws connect failed: {e}"))?;
 
-  // 1. 新建隐形（后台）标签页。
+  // 1. 新建前台标签页。
+  //
+  // 不能用 background:true：收益分析页是重图表 SPA，靠 rAF 驱动渲染，
+  // 后台 tab 的 rAF 被浏览器冻结，页面永远停在加载骨架（StaticText 常年
+  // 25~27 个，60 秒轮询也等不到数据）——必须切到前台才能渲染充分。
+  // 与其让用户手动切 tab 才抓得到（2026-11-29 用户反馈），不如让 tab
+  // 自动前台化；抓完即关，闪现一个 studio 标签页属预期行为。
   let created = round_trip(
     &mut ws,
     1,
@@ -594,7 +605,6 @@ async fn scrape_revenue(
     "Target.createTarget",
     json!({
       "url": "about:blank",
-      "background": true,
     }),
   )
   .await?;

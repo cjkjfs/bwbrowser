@@ -197,7 +197,9 @@ pub async fn set_account_cookie_source(account_id: i64, enabled: bool) -> Result
         "cookie_source",
         &format!("权限拦截：用户 uid={uid} 试图勾选账号 {account_id} 作为 Cookie 来源（归属人≠本人），已拒绝"),
       );
-      return Err("该账号不属于你，不能作为下载 Cookie 来源（只能勾选归属人=自己的账号）".to_string());
+      return Err(
+        "该账号不属于你，不能作为下载 Cookie 来源（只能勾选归属人=自己的账号）".to_string(),
+      );
     }
   }
   update_remote(|s| {
@@ -234,4 +236,12 @@ pub async fn get_cookie_source_accounts() -> CookieSourceState {
   CookieSourceState {
     accounts: load().accounts,
   }
+}
+
+/// 某账号的「Cookie 来源」开关是否开启（先拉云端保证即时生效）。
+/// 供全量 Cookie 云同步的上/下行分支判定用；查询失败按未开启处理。
+/// 不做归属过滤：这里的调用点（退出上行/启动下行）本来就在操作本人账号。
+pub async fn account_cookie_source_enabled(account_id: i64) -> bool {
+  pull_remote().await;
+  load().accounts.iter().any(|&id| id == account_id && id > 0)
 }

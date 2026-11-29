@@ -456,6 +456,14 @@
     "license": "BSD-3-Clause"
   },
   {
+    "name": "ansi-regex",
+    "license": "MIT"
+  },
+  {
+    "name": "ansi-styles",
+    "license": "MIT"
+  },
+  {
     "name": "anstream",
     "license": "Apache-2.0 OR MIT"
   },
@@ -744,6 +752,10 @@
     "license": "MIT"
   },
   {
+    "name": "camelcase",
+    "license": "MIT"
+  },
+  {
     "name": "camino",
     "license": "Apache-2.0 OR MIT"
   },
@@ -842,6 +854,10 @@
   {
     "name": "clipboard-win",
     "license": "BSL-1.0"
+  },
+  {
+    "name": "cliui",
+    "license": "ISC"
   },
   {
     "name": "clsx",
@@ -1088,6 +1104,10 @@
     "license": "MIT"
   },
   {
+    "name": "decamelize",
+    "license": "MIT"
+  },
+  {
     "name": "decimal.js-light",
     "license": "MIT"
   },
@@ -1150,6 +1170,10 @@
   {
     "name": "digest",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "dijkstrajs",
+    "license": "MIT"
   },
   {
     "name": "directories",
@@ -1242,6 +1266,10 @@
   {
     "name": "embed_plist",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "emoji-regex",
+    "license": "MIT"
   },
   {
     "name": "encoding_rs",
@@ -1366,6 +1394,10 @@
   {
     "name": "filetime",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "find-up",
+    "license": "MIT"
   },
   {
     "name": "fixedbitset",
@@ -1498,6 +1530,10 @@
   {
     "name": "generic-array",
     "license": "MIT"
+  },
+  {
+    "name": "get-caller-file",
+    "license": "ISC"
   },
   {
     "name": "get-nonce",
@@ -1816,6 +1852,10 @@
     "license": "MIT"
   },
   {
+    "name": "is-fullwidth-code-point",
+    "license": "MIT"
+  },
+  {
     "name": "is-hexadecimal",
     "license": "MIT"
   },
@@ -1942,6 +1982,10 @@
   {
     "name": "litemap",
     "license": "Unicode-3.0"
+  },
+  {
+    "name": "locate-path",
+    "license": "MIT"
   },
   {
     "name": "lock_api",
@@ -2504,6 +2548,18 @@
     "license": "MIT"
   },
   {
+    "name": "p-limit",
+    "license": "MIT"
+  },
+  {
+    "name": "p-locate",
+    "license": "MIT"
+  },
+  {
+    "name": "p-try",
+    "license": "MIT"
+  },
+  {
     "name": "p256",
     "license": "Apache-2.0 OR MIT"
   },
@@ -2554,6 +2610,10 @@
   {
     "name": "pastey",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "path-exists",
+    "license": "MIT"
   },
   {
     "name": "pbkdf2",
@@ -2634,6 +2694,10 @@
   {
     "name": "png",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "pngjs",
+    "license": "MIT"
   },
   {
     "name": "polling",
@@ -2726,6 +2790,10 @@
   {
     "name": "qoi",
     "license": "Apache-2.0 OR MIT"
+  },
+  {
+    "name": "qrcode",
+    "license": "MIT"
   },
   {
     "name": "quick-error",
@@ -2886,6 +2954,14 @@
   {
     "name": "remark-stringify",
     "license": "MIT"
+  },
+  {
+    "name": "require-directory",
+    "license": "MIT"
+  },
+  {
+    "name": "require-main-filename",
+    "license": "ISC"
   },
   {
     "name": "reqwest",
@@ -3144,6 +3220,10 @@
     "license": "Apache-2.0 OR MIT"
   },
   {
+    "name": "set-blocking",
+    "license": "ISC"
+  },
+  {
     "name": "sha1",
     "license": "Apache-2.0 OR MIT"
   },
@@ -3288,11 +3368,19 @@
     "license": "MIT"
   },
   {
+    "name": "string-width",
+    "license": "MIT"
+  },
+  {
     "name": "string_cache",
     "license": "Apache-2.0 OR MIT"
   },
   {
     "name": "stringify-entities",
+    "license": "MIT"
+  },
+  {
+    "name": "strip-ansi",
     "license": "MIT"
   },
   {
@@ -3848,6 +3936,10 @@
     "license": "Apache-2.0 OR MIT"
   },
   {
+    "name": "which-module",
+    "license": "ISC"
+  },
+  {
     "name": "wide",
     "license": "Zlib OR Apache-2.0 OR MIT"
   },
@@ -3944,6 +4036,10 @@
     "license": "Apache-2.0 OR MIT"
   },
   {
+    "name": "wrap-ansi",
+    "license": "MIT"
+  },
+  {
     "name": "writeable",
     "license": "Unicode-3.0"
   },
@@ -3984,8 +4080,20 @@
     "license": "MPL-2.0"
   },
   {
+    "name": "y18n",
+    "license": "ISC"
+  },
+  {
     "name": "y4m",
     "license": "MIT"
+  },
+  {
+    "name": "yargs",
+    "license": "MIT"
+  },
+  {
+    "name": "yargs-parser",
+    "license": "ISC"
   },
   {
     "name": "yoke",

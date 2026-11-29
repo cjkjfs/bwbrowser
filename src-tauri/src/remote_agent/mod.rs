@@ -213,13 +213,12 @@ pub async fn start_agent(quality: Option<u8>, fps: Option<u8>) -> Result<AgentSt
   // 内核对象随进程退出回收，锁持有期即被控端运行期。
   #[cfg(windows)]
   {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::HSTRING;
-    let _mutex = unsafe {
-      CreateMutexW(None, false, &HSTRING::from("Global\\BwBrowserRemoteAgent"))
-    }
-    .map_err(|e| format!("创建被控端跨进程互斥锁失败: {e}"))?;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let _mutex =
+      unsafe { CreateMutexW(None, false, &HSTRING::from("Global\\BwBrowserRemoteAgent")) }
+        .map_err(|e| format!("创建被控端跨进程互斥锁失败: {e}"))?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
       log_remote("检测到本机已有实例在运行远程被控端，本实例不启动（禁止双开）");
       return Err(

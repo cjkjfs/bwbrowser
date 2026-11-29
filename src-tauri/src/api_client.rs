@@ -119,6 +119,9 @@ impl ApiClient {
   pub fn new() -> Self {
     let client = Client::builder()
       .timeout(std::time::Duration::from_secs(30))
+      // 云端域名强制直连（2026-11-28，同 bwbrowser_cloud）：不受本机
+      // http_proxy/https_proxy 环境变量影响，代理工具抖动不连累云端请求。
+      .no_proxy()
       .build()
       .unwrap_or_else(|_| Client::new());
 
