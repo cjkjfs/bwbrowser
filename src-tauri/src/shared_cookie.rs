@@ -330,7 +330,11 @@ pub(crate) async fn get_force_sync_flag(account_id: i64, pick: bool) -> Result<b
 /// 无标记 → 什么都不做。绝大多数时间只是一次空查询。
 ///
 /// 退出条件：浏览器进程消失（profile 不在/不在运行）或轮询总时长超 24h。
-pub(crate) async fn run_force_sync_poller(app_handle: tauri::AppHandle, account_id: i64, account_name: String) {
+pub(crate) async fn run_force_sync_poller(
+  app_handle: tauri::AppHandle,
+  account_id: i64,
+  account_name: String,
+) {
   const INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
   const DEADLINE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
   let pm = crate::profile::manager::ProfileManager::instance();
@@ -413,7 +417,9 @@ pub(crate) async fn run_force_sync_poller(app_handle: tauri::AppHandle, account_
             continue;
           }
           Ok(Err(e)) => {
-            log::warn!("[shared_cookie] 账号 {account_name} 导出 Cookie 失败（{e}），标记保留下轮再试");
+            log::warn!(
+              "[shared_cookie] 账号 {account_name} 导出 Cookie 失败（{e}），标记保留下轮再试"
+            );
             tokio::time::sleep(INTERVAL).await;
             continue;
           }
@@ -451,7 +457,9 @@ pub(crate) async fn run_force_sync_poller(app_handle: tauri::AppHandle, account_
             );
           }
           Err(e) => {
-            log::warn!("[shared_cookie] 账号 {account_name} 强制回传上行失败（{e}），标记保留下轮再试");
+            log::warn!(
+              "[shared_cookie] 账号 {account_name} 强制回传上行失败（{e}），标记保留下轮再试"
+            );
           }
         }
       }
@@ -467,11 +475,15 @@ pub(crate) async fn run_force_sync_poller(app_handle: tauri::AppHandle, account_
 
 /// 挂载运行期轮询任务（浏览器启动成功后调用；同账号去重，防重复启动堆积任务）。
 /// 该账号已有轮询任务时直接返回。轮询内部自检浏览器退出即自行结束。
-pub(crate) fn spawn_force_sync_poller(app_handle: tauri::AppHandle, account_id: i64, account_name: String) {
-  static FORCE_SYNC_POLLERS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<i64>>,
-  > = std::sync::OnceLock::new();
-  let set = FORCE_SYNC_POLLERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+pub(crate) fn spawn_force_sync_poller(
+  app_handle: tauri::AppHandle,
+  account_id: i64,
+  account_name: String,
+) {
+  static FORCE_SYNC_POLLERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
+    std::sync::OnceLock::new();
+  let set =
+    FORCE_SYNC_POLLERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
   {
     let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if !guard.insert(account_id) {

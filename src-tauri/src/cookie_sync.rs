@@ -1073,7 +1073,10 @@ pub async fn inject_cookies_via_cdp(
       match &r {
         Ok(_) => crate::bwbrowser_cloud::log_bwbrowser(
           "cookie_sync",
-          &format!("✓ 已在 {}，刷新使 Cookie 生效（reload，不重复加载）", nav_target),
+          &format!(
+            "✓ 已在 {}，刷新使 Cookie 生效（reload，不重复加载）",
+            nav_target
+          ),
         ),
         Err(e) => {
           crate::bwbrowser_cloud::log_bwbrowser_error("cookie_sync", &format!("✗ 刷新失败: {}", e))
@@ -1137,9 +1140,7 @@ async fn ensure_docked_at_url(profile: &BrowserProfile, url: &str) -> Result<(),
 /// 占用时才走这里——/json 能给出它的 webSocketDebuggerUrl 就是凭证）。
 async fn reload_page_socket(ws_url: &str, url: &str) -> Result<(), CdpError> {
   let mut conn = connect_page_socket(ws_url).await?;
-  let _ = conn
-    .call(1u64, "Page.enable", serde_json::json!({}))
-    .await;
+  let _ = conn.call(1u64, "Page.enable", serde_json::json!({})).await;
   let result = conn.call(2u64, "Page.reload", serde_json::json!({})).await;
   let _ = conn.close().await;
   match &result {
@@ -1565,10 +1566,7 @@ pub async fn fetch_login_check_config(platform: &str) -> Option<LoginCheckConfig
   let url = crate::cloud_domain::PLATFORM_CONFIG_API_URL;
   // 云端平台配置强制直连（2026-11-28，同 bwbrowser_cloud）：reqwest::get
   // 会继承 http_proxy 环境变量，改为显式 no_proxy client
-  let client = reqwest::Client::builder()
-    .no_proxy()
-    .build()
-    .ok()?;
+  let client = reqwest::Client::builder().no_proxy().build().ok()?;
   let resp = match client.get(url).send().await {
     Ok(r) => r,
     Err(e) => {

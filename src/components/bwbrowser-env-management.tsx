@@ -196,10 +196,10 @@ const FP_PRESETS = [
   },
 ];
 
-/** 读取环境当前声称的操作系统（fingerprint_config 可能是对象或 JSON 字符串） */
+/** 读取环境当前声称的操作系统（fingerprint_config 可能是对象或 JSON 字符串，兼容双层编码） */
 function storedOs(fc: unknown): string {
   let v: unknown = fc;
-  if (typeof v === "string") {
+  for (let i = 0; i < 2 && typeof v === "string"; i++) {
     try {
       v = JSON.parse(v);
     } catch {
@@ -210,10 +210,12 @@ function storedOs(fc: unknown): string {
   return typeof os === "string" && os ? os : "auto";
 }
 
-/** fingerprint_config 统一解析为对象（可能是对象或 JSON 字符串） */
+/** fingerprint_config 统一解析为对象（可能是对象或 JSON 字符串，兼容双层编码） */
 function parseFc(fc: unknown): Record<string, unknown> {
   let v: unknown = fc;
-  if (typeof v === "string") {
+  // 最多解两层：历史数据可能被双层 JSON 编码（字符串里装着 JSON 文本），
+  // 只解一层会得到字符串而非对象，导致编辑保存时以空基底覆盖云端指纹
+  for (let i = 0; i < 2 && typeof v === "string"; i++) {
     try {
       v = JSON.parse(v);
     } catch {

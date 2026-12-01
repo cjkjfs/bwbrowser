@@ -405,14 +405,13 @@ fn import_bookmarks_into_target(profile_id: &str, src_userdata: &Path) -> Result
 /// 解密密钥走 recover_source_keys（Windows = Local State DPAPI；
 /// mac = Keychain；linux = secret service / 固定密码兜底）。
 /// 解密失败的行跳过计数，不阻塞其余行；明文 value 列非空的行直接采用。
-fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_manager::UnifiedCookie>, usize), String> {
+fn export_cookies_from_source(
+  src_userdata: &Path,
+) -> Result<(Vec<crate::cookie_manager::UnifiedCookie>, usize), String> {
   use crate::cookie_manager::UnifiedCookie;
   use crate::profile_import::os_crypt::{Decrypted, SourceKeyring};
 
-  let db_path = src_userdata
-    .join("Default")
-    .join("Network")
-    .join("Cookies");
+  let db_path = src_userdata.join("Default").join("Network").join("Cookies");
   let db_path = if db_path.is_file() {
     db_path
   } else {
@@ -425,11 +424,9 @@ fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_
     }
   };
 
-  let conn = rusqlite::Connection::open_with_flags(
-    &db_path,
-    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-  )
-  .map_err(|e| format!("打开源 Cookies 库失败: {e}"))?;
+  let conn =
+    rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+      .map_err(|e| format!("打开源 Cookies 库失败: {e}"))?;
   let has_cookies = conn
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cookies'")
     .ok()
@@ -448,7 +445,11 @@ fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_
     &mut report,
   );
   let empty_ring = SourceKeyring::default();
-  let keyring = if keyring.is_empty() { &empty_ring } else { &keyring };
+  let keyring = if keyring.is_empty() {
+    &empty_ring
+  } else {
+    &keyring
+  };
 
   let mut stmt = conn
     .prepare(
@@ -459,7 +460,13 @@ fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_
     .map_err(|e| format!("读取源 cookies 表失败: {e}"))?;
 
   // Windows epoch (1601) 微秒 → Unix 秒
-  let chrome_to_unix = |t: i64| if t == 0 { 0 } else { t / 1_000_000 - 11_644_473_600 };
+  let chrome_to_unix = |t: i64| {
+    if t == 0 {
+      0
+    } else {
+      t / 1_000_000 - 11_644_473_600
+    }
+  };
 
   let mut cookies = Vec::new();
   let mut skipped = 0usize;
@@ -477,7 +484,8 @@ fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_
         row.get::<_, i64>(8).unwrap_or(0),
         row.get::<_, i64>(9).unwrap_or(0),
         // encrypted_value 可能是 BLOB 也可能被外部写成 TEXT（见 cookie_manager::column_bytes 注释）
-        row.get_ref(10)
+        row
+          .get_ref(10)
           .ok()
           .and_then(|v| v.as_bytes().ok().map(<[u8]>::to_vec))
           .unwrap_or_default(),
@@ -486,7 +494,19 @@ fn export_cookies_from_source(src_userdata: &Path) -> Result<(Vec<crate::cookie_
     .map_err(|e| format!("查询源 cookies 失败: {e}"))?;
 
   for r in rows.flatten() {
-    let (name, plaintext, domain, path, expires_utc, secure, httponly, samesite, creation, accessed, enc) = r;
+    let (
+      name,
+      plaintext,
+      domain,
+      path,
+      expires_utc,
+      secure,
+      httponly,
+      samesite,
+      creation,
+      accessed,
+      enc,
+    ) = r;
     let value = if !plaintext.is_empty() {
       plaintext
     } else if !enc.is_empty() {

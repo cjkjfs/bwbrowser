@@ -29,6 +29,12 @@ export interface DownloadTask {
   thumbnail: string | null;
   /** 本次下载 Cookie 的实际来源（如「账号 3926（本机 profile「xx」）」） */
   cookie_source: string | null;
+  /** 下载时的播放量（yt-dlp view_count；平台不提供或旧任务为 undefined/null） */
+  view_count?: number | null;
+  /** 下载时的点赞数 */
+  like_count?: number | null;
+  /** 下载时的评论数 */
+  comment_count?: number | null;
 }
 
 export interface DownloadSettings {

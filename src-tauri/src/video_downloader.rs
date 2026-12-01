@@ -52,6 +52,15 @@ pub struct DownloadTask {
   /// 本次下载 Cookie 的实际来源（任务列表展示，如「账号 3926（本机 profile「xx」）」）
   #[serde(default)]
   pub cookie_source: Option<String>,
+  /// 下载时的播放量（yt-dlp view_count；平台不提供或解析失败为 None）
+  #[serde(default)]
+  pub view_count: Option<u64>,
+  /// 下载时的点赞数（yt-dlp like_count）
+  #[serde(default)]
+  pub like_count: Option<u64>,
+  /// 下载时的评论数（yt-dlp comment_count）
+  #[serde(default)]
+  pub comment_count: Option<u64>,
 }
 
 impl DownloadTask {
@@ -74,6 +83,9 @@ impl DownloadTask {
       finished_at: None,
       thumbnail: None,
       cookie_source: None,
+      view_count: None,
+      like_count: None,
+      comment_count: None,
     }
   }
 }
@@ -969,6 +981,28 @@ impl VideoDownloader {
     let mut inner = self.inner.lock().await;
     if let Some(task) = inner.tasks.get_mut(task_id) {
       task.cookie_source = Some(text);
+    }
+  }
+
+  /// 设置下载时的播放/点赞/评论数（yt-dlp info，平台不提供时为 None 不覆盖）
+  async fn set_task_video_stats(
+    &self,
+    task_id: &str,
+    view_count: Option<u64>,
+    like_count: Option<u64>,
+    comment_count: Option<u64>,
+  ) {
+    let mut inner = self.inner.lock().await;
+    if let Some(task) = inner.tasks.get_mut(task_id) {
+      if view_count.is_some() {
+        task.view_count = view_count;
+      }
+      if like_count.is_some() {
+        task.like_count = like_count;
+      }
+      if comment_count.is_some() {
+        task.comment_count = comment_count;
+      }
     }
   }
 
@@ -1891,6 +1925,15 @@ async fn run_single_download_inner<R: Runtime>(
     info_file.to_string_lossy().to_string(),
     "--print-to-file".to_string(),
     "before_dl:BW_INFO_THUMBNAIL:%(thumbnail)s".to_string(),
+    info_file.to_string_lossy().to_string(),
+    "--print-to-file".to_string(),
+    "before_dl:BW_INFO_VIEW_COUNT:%(view_count|NA)s".to_string(),
+    info_file.to_string_lossy().to_string(),
+    "--print-to-file".to_string(),
+    "before_dl:BW_INFO_LIKE_COUNT:%(like_count|NA)s".to_string(),
+    info_file.to_string_lossy().to_string(),
+    "--print-to-file".to_string(),
+    "before_dl:BW_INFO_COMMENT_COUNT:%(comment_count|NA)s".to_string(),
     info_file.to_string_lossy().to_string(),
   ];
 
@@ -2938,9 +2981,15 @@ async fn run_single_download_inner<R: Runtime>(
     // 上报视频下载记录到服务器
     let final_title = task_title.clone().unwrap_or_default();
     let final_resolution = task_resolution.clone().unwrap_or_default();
-    let final_size = {
+    let (final_size, final_view, final_like, final_comment) = {
       let inner = dl.inner.lock().await;
-      inner.tasks.get(task_id).map(|t| t.total).unwrap_or(0)
+      let t = inner.tasks.get(task_id);
+      (
+        t.map(|x| x.total).unwrap_or(0),
+        t.and_then(|x| x.view_count).unwrap_or(0),
+        t.and_then(|x| x.like_count).unwrap_or(0),
+        t.and_then(|x| x.comment_count).unwrap_or(0),
+      )
     };
     log_video_download_to_server(
       url,
@@ -2950,6 +2999,9 @@ async fn run_single_download_inner<R: Runtime>(
       &output_dir.to_string_lossy(),
       "",
       &final_title,
+      final_view,
+      final_like,
+      final_comment,
     );
 
     Ok(())
@@ -2999,6 +3051,9 @@ async fn run_single_download_inner<R: Runtime>(
       &output_dir.to_string_lossy(),
       &error_msg,
       "",
+      0,
+      0,
+      0,
     );
 
     Err(error_msg)
@@ -3014,6 +3069,9 @@ fn log_video_download_to_server(
   output_dir: &str,
   message: &str,
   title: &str,
+  view_count: u64,
+  like_count: u64,
+  comment_count: u64,
 ) {
   // 异步上报，不阻塞下载
   let url = url.to_string();
@@ -3026,7 +3084,7 @@ fn log_video_download_to_server(
   tauri::async_runtime::spawn(async move {
     if let Some((username, password)) = crate::bwbrowser_cloud::BWBROWSER_AUTH.get_credentials() {
       let form_data = format!(
-        "action=log_video_download&username={}&password={}&url={}&result={}&resolution={}&file_size={}&output_dir={}&message={}&title={}",
+        "action=log_video_download&username={}&password={}&url={}&result={}&resolution={}&file_size={}&output_dir={}&message={}&title={}&view_count={}&like_count={}&comment_count={}",
         urlencode(&username),
         urlencode(&password),
         urlencode(&url),
@@ -3036,6 +3094,9 @@ fn log_video_download_to_server(
         urlencode(&output_dir),
         urlencode(&message),
         urlencode(&title),
+        view_count,
+        like_count,
+        comment_count,
       );
 
       let client = reqwest::Client::builder()
@@ -3460,6 +3521,142 @@ pub async fn fetch_native_subtitles<R: Runtime>(
     let _ = std::fs::remove_file(p);
   }
   segs
+}
+
+/// 用 yt-dlp `--dump-json --skip-download` 拉取视频元信息（播放量/点赞/评论/时长/
+/// 分辨率/上传时间/作者/标题等，平台给多少拿多少）。供 AI 洗稿展示在任务条目上。
+/// 失败返回 None（调用方降级不阻塞）。耗时通常 2~8 秒，与下载前的页面解析同级。
+pub async fn fetch_video_meta<R: Runtime>(
+  app: &tauri::AppHandle<R>,
+  url: &str,
+  workdir: &std::path::Path,
+) -> Option<serde_json::Value> {
+  let url = url.trim();
+  if url.is_empty() {
+    return None;
+  }
+  let _ = std::fs::create_dir_all(workdir);
+  let dl = get_downloader();
+  let (saved_path, settings) = {
+    let inner = dl.inner.lock().await;
+    (inner.yt_dlp_path.clone(), inner.settings.clone())
+  };
+  let yt_dlp = saved_path.filter(|p| p.exists()).unwrap_or_else(|| {
+    let local = tools_dir().join(yt_dlp_filename());
+    if local.exists() {
+      local
+    } else {
+      PathBuf::from("yt-dlp")
+    }
+  });
+
+  let mut args: Vec<String> = vec![
+    "--dump-json".to_string(),
+    "--skip-download".to_string(),
+    "--no-warnings".to_string(),
+    "--no-playlist".to_string(),
+    "--socket-timeout".to_string(),
+    "20".to_string(),
+  ];
+  // 代理 / Cookie：与字幕拉取同一套策略（显式代理立即用；跟随模式推迟到 Cookie 后）
+  let is_follow_mode =
+    settings.proxy_id.is_none() || settings.proxy_id.as_deref() == Some("follow");
+  let mut cookie_provider: Option<i64> = None;
+  let resolved_proxy = if is_follow_mode {
+    None
+  } else {
+    effective_proxy_url(&settings, None).await
+  };
+  if let Some(proxy_url) = resolved_proxy {
+    args.push("--proxy".to_string());
+    args.push(proxy_url);
+  }
+  let lower = url.to_lowercase();
+  let is_youtube = lower.contains("youtube.com") || lower.contains("youtu.be");
+  let is_tiktok = lower.contains("tiktok.com");
+  if is_youtube {
+    args.push("--add-header".to_string());
+    args.push("User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string());
+    args.push("--add-header".to_string());
+    args.push("Referer:https://www.youtube.com/".to_string());
+  }
+  if settings.cookie_from_browser && !is_tiktok {
+    match export_vps_cookies_to_file(true, dl, app, Some(url), None).await {
+      Ok(outcome) => {
+        cookie_provider = outcome.provider;
+        args.push("--cookies".to_string());
+        args.push(outcome.path.to_string_lossy().to_string());
+      }
+      Err(e) => log::warn!("[ai_rewrite] 元信息拉取的 Cookie 提取失败，继续尝试: {e}"),
+    }
+  }
+  if is_follow_mode {
+    if let Some(proxy_url) = effective_proxy_url(&settings, cookie_provider).await {
+      args.push("--proxy".to_string());
+      args.push(proxy_url);
+    }
+  }
+
+  // 跑一次 --dump-json 拿全量元信息（JSON 打在 stdout）；TikTok 偶发 403 需
+  // 指纹伪装，失败含 impersonate 回退，最多重试 2 次，全失败返回 None。
+  let mut use_impersonate = true;
+  let mut last_err = String::new();
+  for attempt in 0..2 {
+    if attempt > 0 {
+      tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+      log::info!("[ai_rewrite] 元信息重试第 {attempt} 次（上次：{last_err}）");
+    }
+    let mut run_args = args.clone();
+    if use_impersonate {
+      push_impersonate(&mut run_args);
+    }
+    run_args.push(url.to_string());
+    let mut cmd = tokio::process::Command::new(&yt_dlp);
+    cmd
+      .args(&run_args)
+      .env("PYTHONIOENCODING", "utf-8")
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::piped())
+      .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+      cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = match cmd.spawn() {
+      Ok(c) => c,
+      Err(e) => {
+        last_err = format!("进程启动失败：{e}");
+        continue;
+      }
+    };
+    match child.wait_with_output().await {
+      Ok(out) => {
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        for line in text.lines() {
+          let line = line.trim();
+          if line.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+              return Some(v);
+            }
+          }
+        }
+        last_err = String::from_utf8_lossy(&out.stderr)
+          .lines()
+          .last()
+          .unwrap_or("输出中未找到 JSON")
+          .to_string();
+        if last_err.to_lowercase().contains("impersonate") {
+          use_impersonate = false;
+        }
+      }
+      Err(e) => {
+        last_err = format!("输出读取失败：{e}");
+      }
+    }
+  }
+  log::info!("[ai_rewrite] 视频元信息拉取失败（不影响洗稿）：{last_err}");
+  None
 }
 
 /// 解析 VTT/SRT 文本为逐段时间轴（秒）；去掉内嵌标签，合并自动字幕的滚动重复行。
@@ -4627,6 +4824,36 @@ async fn read_info_from_file<R: Runtime>(
           let _ = app.emit("video-download:task-updated", task_id);
         }
       }
+    }
+
+    // 播放/点赞/评论数（数值字段允许缺失，NA 或解析失败跳过）
+    let mut stats: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+    for line in content.lines() {
+      let line = line.trim();
+      let parse_count = |s: &str| -> Option<u64> {
+        let s = s.trim();
+        if s.is_empty() || s == "NA" {
+          return None;
+        }
+        // yt-dlp 数值可能带千分位或小数（如 "123456.0"），归一后解析
+        let cleaned: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        if cleaned.is_empty() {
+          None
+        } else {
+          cleaned.parse::<u64>().ok()
+        }
+      };
+      if let Some(v) = line.strip_prefix("BW_INFO_VIEW_COUNT:") {
+        stats.0 = parse_count(v);
+      } else if let Some(v) = line.strip_prefix("BW_INFO_LIKE_COUNT:") {
+        stats.1 = parse_count(v);
+      } else if let Some(v) = line.strip_prefix("BW_INFO_COMMENT_COUNT:") {
+        stats.2 = parse_count(v);
+      }
+    }
+    if stats.0.is_some() || stats.1.is_some() || stats.2.is_some() {
+      dl.set_task_video_stats(task_id, stats.0, stats.1, stats.2)
+        .await;
     }
   }
 }

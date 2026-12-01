@@ -114,6 +114,7 @@ import {
 import { useBwbrowserAuth } from "@/hooks/use-bwbrowser-auth";
 import { useBwbrowserCompany } from "@/hooks/use-bwbrowser-company";
 import type { BwbrowserEnvironment } from "@/hooks/use-bwbrowser-environments";
+import { BWBROWSER_ENV_DELETED_EVENT } from "@/hooks/use-bwbrowser-environments";
 import { useBwbrowserPermissions } from "@/hooks/use-bwbrowser-permissions";
 import { useProxyEvents } from "@/hooks/use-proxy-events";
 import { translateBackendError } from "@/lib/backend-errors";
@@ -497,6 +498,20 @@ function getPlatformLabel(platform: string): string {
 // 平台按显示名的拼音排序（Intl 中文排序即拼音序，WebView 原生支持）
 const zhCollator = new Intl.Collator("zh-Hans-CN");
 
+// 展开母账号的家族高亮色（2026-12-01）：母账号展开后其行与子账号行同色，
+// 页内多个展开的母账号按展开顺序依次取色（互不重复，超过 8 个循环）。
+// 浅色模式用 100 系淡底、深色模式用 400 系低透明度，保证两种主题都可读。
+const FAMILY_EXPAND_COLORS = [
+  "bg-sky-100/80 dark:bg-sky-400/15",
+  "bg-rose-100/80 dark:bg-rose-400/15",
+  "bg-violet-100/80 dark:bg-violet-400/15",
+  "bg-teal-100/80 dark:bg-teal-400/15",
+  "bg-orange-100/80 dark:bg-orange-400/15",
+  "bg-lime-100/80 dark:bg-lime-400/15",
+  "bg-fuchsia-100/80 dark:bg-fuchsia-400/15",
+  "bg-cyan-100/80 dark:bg-cyan-400/15",
+];
+
 function _formatNumber(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -698,6 +713,14 @@ export function BwbrowserCloudAccountsDialog({
   const CLOUD_COLUMNS_PREF_KEY = "ui_cloud_columns";
   const CLOUD_COLUMNS_CACHE_KEY = "bwbrowser_cloud_columns_cache";
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({
+    device_id: true,
+    followers: true,
+    account_name: true,
+    login_account: true,
+    login_password: true,
+    safe_link: true,
+    bind_phone: true,
+    pay_info: true,
     platform: true,
     owner_name: true,
     env_uuid: true,
@@ -969,6 +992,7 @@ export function BwbrowserCloudAccountsDialog({
     usersLoading,
     refresh,
     refreshSummary,
+    patchAccountLocal,
     fetchPage,
     setPlatformFilter,
     setOwnerFilter,
@@ -1000,6 +1024,17 @@ export function BwbrowserCloudAccountsDialog({
       })
       .catch(() => {});
   }, []);
+
+  // 环境管理页删除环境后同步刷新账号列表：服务端 delete_env 已清空
+  // tiktok_accounts.env_uuid，这里重拉让环境列「已绑定」及时变成「设置」
+  useEffect(() => {
+    const handler = () => {
+      void refresh();
+    };
+    window.addEventListener(BWBROWSER_ENV_DELETED_EVENT, handler);
+    return () =>
+      window.removeEventListener(BWBROWSER_ENV_DELETED_EVENT, handler);
+  }, [refresh]);
 
   // 权限判断：根据 users.php 的 allow_2fa 和 allow_sms_management 字段
   const canView2FACode = canView2FA || isManager || isSuperAdmin;
@@ -1216,6 +1251,10 @@ export function BwbrowserCloudAccountsDialog({
     bind_phone: "",
     safe_link: "",
     backup_email: "",
+    // 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，空串 = 清空
+    adsense_email: "",
+    adsense_pub_id: "",
+    paypal_email: "",
     // 账户余额（PayPal）：自动抓取入库，也可在此手动覆盖；空串 = 清零
     balance: "",
     channel_id: "",
@@ -1247,7 +1286,7 @@ export function BwbrowserCloudAccountsDialog({
     [],
   );
   const [editExtsLoading, setEditExtsLoading] = useState(false);
-  // ===== 编辑账号：一键导入本机浏览器数据（书签/密码，添加式合并不覆盖） =====
+  // ===== 编辑账号：📥 数据迁移与备份（本机浏览器数据导入 + 全量 Cookie 云端上传/拉取） =====
   type ImportDirCandidate = {
     label: string;
     path: string;
@@ -1264,7 +1303,10 @@ export function BwbrowserCloudAccountsDialog({
   const [editImportCookies, setEditImportCookies] = useState(true);
   const [editImporting, setEditImporting] = useState(false);
   const [editImportMsg, setEditImportMsg] = useState("");
-  // 「📥 导入本机浏览器数据」折叠开关（默认收起，点标题展开）
+  // 全量 Cookie 云备份（手动上传服务器 / 从服务器拉取导入本地）
+  const [fullCookieBusy, setFullCookieBusy] = useState<"" | "up" | "down">("");
+  const [fullCookieMsg, setFullCookieMsg] = useState("");
+  // 「📥 数据迁移与备份」折叠开关（默认收起，点标题展开）
   const [editImportFolded, setEditImportFolded] = useState(true);
   // 「👑 母账号」信息折叠开关（默认收起；子账号才显示此块，点标题展开）
   const [editParentFolded, setEditParentFolded] = useState(true);
@@ -1487,6 +1529,66 @@ export function BwbrowserCloudAccountsDialog({
     editImportCookies,
     editImportDirSel,
   ]);
+  // 全量 Cookie：手动上传服务器（导出该账号本地全量 Cookie → 云端保存）
+  const handleFullCookieUpload = useCallback(async () => {
+    if (!editAccount) return;
+    setFullCookieBusy("up");
+    setFullCookieMsg("");
+    try {
+      const r = await invoke<{
+        uploaded: boolean;
+        count?: number;
+        bytes?: number;
+        message?: string;
+      }>("bwbrowser_upload_full_cookies", {
+        accountId: editAccount.id,
+        accountName: editAccount.account_name ?? "",
+      });
+      if (r.uploaded) {
+        setFullCookieMsg(
+          `✅ 已上传 ${r.count ?? 0} 条 Cookie（${((r.bytes ?? 0) / 1024).toFixed(1)} KB）到服务器`,
+        );
+      } else {
+        setFullCookieMsg(`ℹ️ ${r.message ?? "没有可上传的内容"}`);
+      }
+    } catch (e) {
+      setFullCookieMsg(
+        `❌ 上传失败: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    } finally {
+      setFullCookieBusy("");
+    }
+  }, [editAccount]);
+  // 全量 Cookie：从服务器拉取并 Merge 注入本地该账号 Cookies 库
+  const handleFullCookieDownload = useCallback(async () => {
+    if (!editAccount) return;
+    setFullCookieBusy("down");
+    setFullCookieMsg("");
+    try {
+      const r = await invoke<{
+        downloaded: boolean;
+        imported?: number;
+        added?: number;
+        message?: string;
+      }>("bwbrowser_download_full_cookies", {
+        accountId: editAccount.id,
+        accountName: editAccount.account_name ?? "",
+      });
+      if (r.downloaded) {
+        setFullCookieMsg(
+          `✅ 已从服务器拉取并注入 ${r.imported ?? 0} 条 Cookie（新增/更新 ${r.added ?? 0} 条）`,
+        );
+      } else {
+        setFullCookieMsg(`ℹ️ ${r.message ?? "云端没有该账号的备份"}`);
+      }
+    } catch (e) {
+      setFullCookieMsg(
+        `❌ 拉取失败: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    } finally {
+      setFullCookieBusy("");
+    }
+  }, [editAccount]);
   // 拉扩展库 + 绑定关系，算出该账号当前生效的扩展勾选态。
   const loadEditAccountExts = useCallback(
     async (accountId: number, ownerId: number) => {
@@ -2054,6 +2156,13 @@ export function BwbrowserCloudAccountsDialog({
             : "",
         safe_link: account.safe_link ?? "",
         backup_email: account.backup_email ?? "",
+        adsense_email:
+          (account as BwbrowserAccount & { adsense_email?: string })
+            .adsense_email ?? "",
+        adsense_pub_id:
+          (account as BwbrowserAccount & { adsense_pub_id?: string })
+            .adsense_pub_id ?? "",
+        paypal_email: account.paypal_email ?? "",
         channel_id:
           (account as BwbrowserAccount & { channel_id?: string }).channel_id ??
           "",
@@ -2125,6 +2234,9 @@ export function BwbrowserCloudAccountsDialog({
           bind_phone: detail.bind_phone ?? prev.bind_phone,
           safe_link: detail.safe_link ?? prev.safe_link,
           backup_email: detail.backup_email ?? prev.backup_email,
+          adsense_email: detail.adsense_email ?? prev.adsense_email,
+          adsense_pub_id: detail.adsense_pub_id ?? prev.adsense_pub_id,
+          paypal_email: detail.paypal_email ?? prev.paypal_email,
           balance:
             detail.balance !== undefined && detail.balance !== null
               ? String(detail.balance)
@@ -2764,6 +2876,11 @@ export function BwbrowserCloudAccountsDialog({
               companyId: selectedCompanyId ?? null,
             })) as BwbrowserUpdateProxyResult | null;
             ok += 1;
+            // 就地更新当前列表行（2026-12-01）：设置代理后节点IP列立即生效，
+            // 不依赖 refresh 重拉——筛选/时序可能让重拉数据与当前视图不一致
+            patchAccountLocal(target.id, {
+              proxy_node: proxyNode || undefined,
+            });
             if (result?.geo_pending) {
               geoPending += 1;
               setGeoPendingIds((prev) => new Set(prev).add(target.id));
@@ -2871,6 +2988,7 @@ export function BwbrowserCloudAccountsDialog({
     cloudProxyOptions,
     selectedCompanyId,
     refresh,
+    patchAccountLocal,
   ]);
 
   // 编辑云端节点：修改后把绑定旧节点的账号自动切换到新节点
@@ -3863,6 +3981,20 @@ export function BwbrowserCloudAccountsDialog({
       return next;
     });
   }, []);
+  // 展开母账号 → 家族高亮色映射（2026-12-01）：按展开顺序取色保证页内
+  // 不同展开母账号颜色互不重复；只给确有子账号的母账号分配颜色。
+  // Set 迭代序 = 插入序，收起再展开会重新排队，视觉上直观。
+  const familyColorById = useMemo(() => {
+    const map = new Map<number, string>();
+    let i = 0;
+    for (const pid of expandedAccountIds) {
+      if (childAccountsByParent.has(pid)) {
+        map.set(pid, FAMILY_EXPAND_COLORS[i % FAMILY_EXPAND_COLORS.length]);
+        i += 1;
+      }
+    }
+    return map;
+  }, [expandedAccountIds, childAccountsByParent]);
   // 当前结果集里存在的账号 id：折叠的前提是母账号可见。母账号被人员/平台
   // 筛选掉（如子账号归属人与母账号不同）或分页跨页切开时，子账号再折叠
   // 就会"总数有、列表空"——此时直接平铺显示。
@@ -4391,6 +4523,38 @@ export function BwbrowserCloudAccountsDialog({
             },
           ]
         : []),
+      {
+        // 支付信息列（2026-12-01）：AdSense/贝宝/支付宝，位于平台列前；
+        // 显隐走列设置（key=pay_info），选择随列设置一起存云端用户 KV
+        accessorKey: "pay_info",
+        header: "AdSense/贝宝/支付宝",
+        cell: ({ row }: { row: { original: BwbrowserAccount } }) => {
+          const a = row.original;
+          // 收款信息通常只填一个：直接显示值本身，不带 AdSense/贝宝/支付宝 前缀
+          const values = [
+            a.adsense_email?.trim(),
+            a.paypal_email?.trim(),
+            a.alipay_id?.trim(),
+          ].filter(Boolean) as string[];
+          if (values.length === 0) {
+            return <span className="text-[11px] text-muted-foreground">-</span>;
+          }
+          return (
+            <div className="flex flex-col gap-0.5">
+              {values.map((value) => (
+                <span
+                  key={value}
+                  className="max-w-[150px] truncate text-[11px] text-muted-foreground"
+                  title={value}
+                >
+                  {value}
+                </span>
+              ))}
+            </div>
+          );
+        },
+        size: 150,
+      },
       {
         accessorKey: "platform",
         header: "平台",
@@ -5183,6 +5347,14 @@ export function BwbrowserCloudAccountsDialog({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-48">
               {[
+                ["device_id", "手机编号"],
+                ["followers", "粉丝量"],
+                ["account_name", "账号名称"],
+                ["login_account", "登录账号"],
+                ["login_password", "登录密码"],
+                ["safe_link", "2FA"],
+                ["bind_phone", "短信验证"],
+                ["pay_info", "支付信息"],
                 ["platform", "平台"],
                 ["owner_name", "归属"],
                 ["env_uuid", "环境"],
@@ -5309,7 +5481,13 @@ export function BwbrowserCloudAccountsDialog({
                 // 时也平铺显示——否则子账号会凭空消失（总数有、列表空）；
                 // 搜索时不过滤（keyword 命中家族任一成员会返回整个家族，直接平铺展示，方便搜到子账号）；
                 // 置顶行始终显示（置顶本身就是为了无视筛选把它钉在顶部）
-                if (isChildRow && !isPinned(acc.id)) {
+                if (
+                  isChildRow &&
+                  !(isPinned(acc.id) && acc.virtual_parent == null)
+                ) {
+                  // 置顶豁免只针对真实行（virtual_parent 为空）：VP 附加行是
+                  // 挂在各母账号展开区的「重复行」，须跟随对应母账号的展开状态，
+                  // 否则置顶子账号会在收起的母账号下凭空常驻一行
                   if (
                     !keyword.trim() &&
                     !showChildrenFlat &&
@@ -5319,7 +5497,33 @@ export function BwbrowserCloudAccountsDialog({
                   ) {
                     return [];
                   }
+                  // 归属人筛选（2026-12-01 用户拍板）：跨归属子账号只在展开区内显示。
+                  // 母账号不在当前视图（被归属人筛选掉）时，真实子行不再平铺到顶层，
+                  // 否则筛选「路家慧」顶层会出现中转站/bjz 挂载子号。VP 行只为页内
+                  // 母账号生成、跟随展开区，不受此规则影响；搜索与「子账号平铺」开关
+                  // 仍按原逻辑 bypass（查找场景宁可多显示）。
+                  if (
+                    ownerFilter != null &&
+                    !keyword.trim() &&
+                    !showChildrenFlat &&
+                    acc.virtual_parent == null &&
+                    parentKey != null &&
+                    !accountIdsInPage.has(parentKey) &&
+                    acc.owner_id != null &&
+                    acc.owner_id !== ownerFilter
+                  ) {
+                    return [];
+                  }
                 }
+                // 展开家族高亮（2026-12-01）：子账号行随其母账号取色；
+                // 已展开且确有子账号的母账号行自身也取同色，展开区一眼成组
+                const famColor = isChildRow
+                  ? parentKey != null
+                    ? familyColorById.get(parentKey)
+                    : undefined
+                  : expandedAccountIds.has(acc.id)
+                    ? familyColorById.get(acc.id)
+                    : undefined;
                 return [
                   <TableRow
                     key={`${row.id}-${acc.virtual_parent ?? "x"}`}
@@ -5329,7 +5533,9 @@ export function BwbrowserCloudAccountsDialog({
                       "group",
                       row.original.status === 1 &&
                         "text-emerald-600 dark:text-emerald-400",
-                      isChildRow && "bg-muted/30",
+                      isChildRow && (famColor ?? "bg-muted/30"),
+                      // 展开母账号家族高亮：母账号与子账号同色，不同母账号不同色
+                      famColor,
                       // 置顶行：明显金色底色 + 左侧金色竖条（2026-11-20 用户要求加深对比）
                       isPinned(acc.id) &&
                         "border-l-4 border-amber-500 bg-amber-400/25 dark:bg-amber-400/15",
@@ -7218,7 +7424,7 @@ export function BwbrowserCloudAccountsDialog({
                     </div>
                   )}
                 </div>
-                {/* 📥 一键导入本机浏览器数据（开启「用户数据」后才可见；默认折叠，点标题展开） */}
+                {/* 📥 数据迁移与备份（本机浏览器数据导入 + 全量 Cookie 云端上传/拉取；开启「用户数据」后才可见；默认折叠，点标题展开） */}
                 {(editForm.password_manager || editForm.bookmark_sync) && (
                   <div className="space-y-2 rounded-md border border-dashed p-2.5">
                     <button
@@ -7233,7 +7439,7 @@ export function BwbrowserCloudAccountsDialog({
                         )}
                       />
                       <span className="text-xs font-medium">
-                        📥 导入本机浏览器数据
+                        📥 数据迁移与备份
                       </span>
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -7243,13 +7449,56 @@ export function BwbrowserCloudAccountsDialog({
                           />
                         </TooltipTrigger>
                         <TooltipContent>
-                          把本机 Chrome / Edge 等浏览器的书签、密码与 Cookie
-                          一键导入该账号（添加式：只新增，不覆盖不删除现有数据）
+                          导入本机 Chrome / Edge 等浏览器的书签、密码与 Cookie
+                          （添加式：只新增，不覆盖不删除现有数据）；或将本账号
+                          浏览器全量 Cookie 备份到服务器 / 从服务器拉取恢复
                         </TooltipContent>
                       </Tooltip>
                     </button>
                     {!editImportFolded && (
                       <>
+                        {/* 全量 Cookie 云备份：手动上传/拉取 */}
+                        <div className="space-y-1 rounded border border-dashed border-primary/30 bg-primary/5 p-2">
+                          <div className="text-[11px] font-medium text-muted-foreground">
+                            ☁️ 全量 Cookie 云备份（换机恢复登录态用，手动操作）
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={fullCookieBusy !== ""}
+                              onClick={() => void handleFullCookieUpload()}
+                            >
+                              {fullCookieBusy === "up"
+                                ? "上传中…"
+                                : "⤴️ 全量 Cookie 上传服务器"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={fullCookieBusy !== ""}
+                              onClick={() => void handleFullCookieDownload()}
+                            >
+                              {fullCookieBusy === "down"
+                                ? "拉取中…"
+                                : "⤵️ 从服务器拉取导入本地"}
+                            </Button>
+                            {fullCookieMsg && (
+                              <span
+                                className={cn(
+                                  "text-[11px] break-all",
+                                  fullCookieMsg.startsWith("❌")
+                                    ? "text-red-500"
+                                    : fullCookieMsg.startsWith("✅")
+                                      ? "text-emerald-600 dark:text-emerald-400"
+                                      : "text-muted-foreground",
+                                )}
+                              >
+                                {fullCookieMsg}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                         <div className="text-[11px] text-amber-600 dark:text-amber-400">
                           ⚠️ 导入前请先关闭该账号的浏览器窗口
                         </div>
@@ -7540,7 +7789,7 @@ export function BwbrowserCloudAccountsDialog({
                             bind_phone: e.target.value,
                           }))
                         }
-                        placeholder="手机号（13938923130）或短信链接"
+                        placeholder="手机号（13800000000）或短信链接"
                         className={cn(
                           !editPerms.canEditAll && "bg-muted opacity-70",
                         )}
@@ -7560,6 +7809,57 @@ export function BwbrowserCloudAccountsDialog({
                         placeholder="备用邮箱地址"
                       />
                     </div>
+                  </div>
+                )}
+                {/* 💳 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，清空保存 = 删除 */}
+                {editPerms.canEditAll && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium">
+                        💳 支付宝/AdSense 邮箱
+                      </div>
+                      <Input
+                        type="email"
+                        value={editForm.adsense_email}
+                        onChange={(e) =>
+                          setEditForm((p) => ({
+                            ...p,
+                            adsense_email: e.target.value,
+                          }))
+                        }
+                        placeholder="用于结算的 AdSense 邮箱（清空 = 删除）"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium">
+                        💳 AdSense Publisher ID
+                      </div>
+                      <Input
+                        value={editForm.adsense_pub_id}
+                        onChange={(e) =>
+                          setEditForm((p) => ({
+                            ...p,
+                            adsense_pub_id: e.target.value,
+                          }))
+                        }
+                        placeholder="格式: pub-0000000000000000（清空 = 删除）"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium">💳 绑定的贝宝</div>
+                      <Input
+                        type="email"
+                        value={editForm.paypal_email}
+                        onChange={(e) =>
+                          setEditForm((p) => ({
+                            ...p,
+                            paypal_email: e.target.value,
+                          }))
+                        }
+                        placeholder="PayPal 邮箱（清空 = 删除）"
+                      />
+                    </div>
+                    <div />
                   </div>
                 )}
                 {editPerms.canEditAll && editForm.platform === "paypal" && (
@@ -8039,29 +8339,45 @@ export function BwbrowserCloudAccountsDialog({
                   await invoke("bwbrowser_update_account_info", {
                     accountId: editAccount.id,
                     accountName: editForm.account_name.trim() || null,
+                    // 登录账号：唯一不可添空的字段（服务端身份键推导链）
                     loginAccount: editForm.login_account.trim() || null,
-                    loginPassword: editForm.login_password.trim() || null,
-                    // 备注/标签：空串也要发送（清空=覆盖服务器），|| null 会把空值吞掉导致不更新
+                    // 2026-12-01 添空支持：除登录账号外，其余字段空串也要发送
+                    // （清空=覆盖服务器），|| null 会把空值吞成 null 导致不更新。
+                    // 服务端 sync.php update_account_info 已是 isset 语义：
+                    // 显式传参（含空串）就落库，未传参（null→不 POST）才保持原值。
+                    loginPassword: editForm.login_password.trim(),
+                    // 备注/标签：空串也要发送（清空=覆盖服务器）
                     remark: editForm.remark ?? "",
                     tags: tagsStr,
-                    category: editForm.category.trim() || null,
+                    category: editForm.category.trim(),
+                    // 平台用户名是唯一键，不支持清空：空值仍转 null（不动）
                     pureUsername: editForm.pure_username.trim() || null,
                     phoneId: editPerms.canEditAll
                       ? editForm.device_id.trim()
                       : null,
                     bindPhone: editPerms.canEditAll
-                      ? editForm.bind_phone.trim() || null
+                      ? editForm.bind_phone.trim()
                       : null,
                     safeLink: editPerms.canEditAll
-                      ? editForm.safe_link.trim() || null
+                      ? editForm.safe_link.trim()
                       : null,
                     backupEmail: editPerms.canEditAll
-                      ? editForm.backup_email.trim() || null
+                      ? editForm.backup_email.trim()
+                      : null,
+                    // 支付信息（2026-12-01）：管理员可改；空串也发送 = 清空删除
+                    adsenseEmail: editPerms.canEditAll
+                      ? editForm.adsense_email.trim()
+                      : null,
+                    adsensePubId: editPerms.canEditAll
+                      ? editForm.adsense_pub_id.trim()
+                      : null,
+                    paypalEmail: editPerms.canEditAll
+                      ? editForm.paypal_email.trim()
                       : null,
                     ownerId: editPerms.canEditAll
                       ? editForm.owner_id || null
                       : null,
-                    channelId: editForm.channel_id.trim() || null,
+                    channelId: editForm.channel_id.trim(),
                     // 启动网址：始终发送（JSON，编辑账号维护），空 urls 数组 = 清除
                     startUrls: JSON.stringify({
                       include_platform: editStartUrls.includePlatform,
@@ -8687,7 +9003,7 @@ export function BwbrowserCloudAccountsDialog({
                   onChange={(e) =>
                     setAddForm((p) => ({ ...p, bind_phone: e.target.value }))
                   }
-                  placeholder="手机号（13938923130）或短信链接"
+                  placeholder="手机号（13800000000）或短信链接"
                   className="h-8 text-xs"
                 />
               </div>

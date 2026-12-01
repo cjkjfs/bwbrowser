@@ -88,7 +88,6 @@ mod extraction;
 mod fingerprint_consistency;
 mod fingerprint_db;
 mod fs_secure;
-mod full_cookie_sync;
 mod geoip_downloader;
 mod geolocation;
 mod group_bookmarks;
@@ -145,6 +144,7 @@ mod cookie_paste;
 mod cookie_source_accounts;
 mod cookie_sync;
 pub mod events;
+mod full_cookie_sync;
 mod login_autofill;
 #[cfg(all(target_os = "macos", feature = "coreml"))]
 mod macos_link_stub;
@@ -4155,6 +4155,8 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_push_local_account_cookie,
       browser_data_import::bwbrowser_detect_import_dirs,
       browser_data_import::bwbrowser_import_local_browser_data,
+      full_cookie_sync::bwbrowser_upload_full_cookies,
+      full_cookie_sync::bwbrowser_download_full_cookies,
       bwbrowser_cloud::bwbrowser_delete_cloud_cookies,
       bwbrowser_cloud::bwbrowser_delete_local_cookies,
       bwbrowser_cloud::bwbrowser_get_permissions,

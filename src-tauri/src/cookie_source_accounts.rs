@@ -238,10 +238,5 @@ pub async fn get_cookie_source_accounts() -> CookieSourceState {
   }
 }
 
-/// 某账号的「Cookie 来源」开关是否开启（先拉云端保证即时生效）。
-/// 供全量 Cookie 云同步的上/下行分支判定用；查询失败按未开启处理。
-/// 不做归属过滤：这里的调用点（退出上行/启动下行）本来就在操作本人账号。
-pub async fn account_cookie_source_enabled(account_id: i64) -> bool {
-  pull_remote().await;
-  load().accounts.iter().any(|&id| id == account_id && id > 0)
-}
+// 「Cookie 来源」账号清单的判定入口已随全量 Cookie 功能移除（2026-12-01）。
+// 本清单现只服务视频下载 Cookie 源链路（first_cookie_account / cookie_source_account_ids）。

@@ -109,3 +109,36 @@ fn empty_or_missing_login_data_exports_none() {
   // 注入到不存在的 Login Data：跳过不报错。
   assert_eq!(import_passwords(&root, "[]").unwrap(), (0, 0));
 }
+
+/// 首启预引导（2026-12-01）：空目录 → bootstrap_fresh_profile →
+/// 密钥与 Login Data 均被造出 → apply_merge_result 能直接写入。
+/// 防止 FRESH_LOGIN_DATA_SCHEMA 与内核真实 schema 漂移后没人发现。
+#[test]
+fn bootstrap_fresh_profile_enables_first_launch_merge() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let root = dir.path().to_path_buf();
+
+  // 首次引导：两个文件都没有 → Ok(true)。
+  assert!(super::bootstrap_fresh_profile(&root).unwrap());
+  assert!(root.join(crate::profile_import::os_crypt::KEY_FILE_NAME).is_file());
+  assert!(login_data_path(&root).is_file());
+
+  // 引导后再调一次：文件已齐 → Ok(false)（幂等）。
+  assert!(!super::bootstrap_fresh_profile(&root).unwrap());
+
+  // 预建库上直接走三路合并写回（首启注入路径），应成功插入。
+  let merged = r#"[{"origin_url":"https://a.com","action_url":"https://a.com",
+    "username_element":"","username_value":"u@a.com","password_element":"",
+    "password":"hunter2","submit_element":"","signon_realm":"https://a.com",
+    "date_created":1,"blacklisted_by_user":0,"scheme":0,"password_type":0,
+    "times_used":1,"date_last_used":0,"date_password_modified":1,
+    "display_name":"","icon_url":"","federation_url":"","skip_zero_click":0}]"#;
+  let (ins, upd, del) = super::apply_merge_result(&root, merged).unwrap();
+  assert_eq!((ins, upd, del), (1, 0, 0));
+
+  // 导出应还原明文（预建密钥封的密文，本密钥可解）。
+  let json = export_passwords(&root).unwrap().unwrap();
+  let entries: Vec<PasswordEntry> = serde_json::from_str(&json).unwrap();
+  assert_eq!(entries.len(), 1);
+  assert_eq!(entries[0].password, "hunter2");
+}

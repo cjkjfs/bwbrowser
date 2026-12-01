@@ -7589,41 +7589,9 @@ async fn watch_account_browser_close(
               ),
             }
           }
-          // 全量 Cookie 云备份（2026-11-29，换机恢复登录态）：账号勾了
-          // 「Cookie 来源」时，浏览器退出后把整个 Cookies 库（全部站点，
-          // 解密明文）备份到云端 bwbrowser_full_cookies 表。与下方平台登录
-          // Cookie 回传（sync_cookies_to_cloud → tiktok_accounts.cookie）
-          // 完全隔离：不同表、不同闸门、互不覆盖。0 条不上传防误清空云端。
-          if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
-            match crate::full_cookie_sync::export_full_cookies(&profile, &pm.get_profiles_dir()) {
-              Ok(Some(json)) => {
-                match BWBROWSER_AUTH
-                  .update_bwbrowser_full_cookies(account_id, &json)
-                  .await
-                {
-                  Ok(()) => log_bwbrowser(
-                    "full_cookie_sync",
-                    &format!(
-                      "账号 {account_name} 浏览器退出：全量 Cookie 已备份云端（{} 字节）",
-                      json.len()
-                    ),
-                  ),
-                  Err(e) => log_bwbrowser(
-                    "full_cookie_sync",
-                    &format!("账号 {account_name} 全量 Cookie 上行失败（忽略）: {e}"),
-                  ),
-                }
-              }
-              Ok(None) => log_bwbrowser(
-                "full_cookie_sync",
-                &format!("账号 {account_name} 浏览器退出：本地 Cookies 为空，跳过全量备份"),
-              ),
-              Err(e) => log_bwbrowser(
-                "full_cookie_sync",
-                &format!("账号 {account_name} 读取本地全量 Cookie 失败（忽略）: {e}"),
-              ),
-            }
-          }
+          // 全量 Cookie 云备份已改为手动模式（2026-12-01）：编辑账号弹窗
+          // 「数据迁移与备份」模块的「全量 Cookie 上传服务器」按钮负责上行，
+          // 不再浏览器退出自动上传。
           // 账号 Cookie 自动回传：浏览器退出时本地即最新登录态快照。
           // 与书签/密码同模式；sync_cookies_to_cloud 内部带可用性闸门
           // （本地 usable 才传）。page_verified=false：退出快照未经页面复核，
@@ -8865,6 +8833,24 @@ async fn launch_account_impl(
       //    新的赢；本地有云端无 → base 里有（曾被同步管理）才跟随删除，
       //    base 缺失/本地手动新增一律保留。上行在 watch_account_browser_close。
       if pwd_mgr_on {
+        // 首启预引导（2026-12-01）：删除本地数据后第一次启动，Login Data 与
+        // os_crypt_key 都不存在，密码下行三路合并被双门槛静默跳过（「下次启动
+        // 重试」），第一次看不到密码。这里先按 Wayfern 内核真实 schema 预建空库
+        // + 落盘密钥。仅默认 Wayfern 便携内核（标准 Chromium 内核的 DPAPI 密钥
+        // 不能替内核造，故 kernel_override 为 Some(chromium) 时跳过）。
+        if kernel_override.is_none() {
+          match crate::password_sync::bootstrap_fresh_profile(&profile_data) {
+            Ok(true) => log_bwbrowser(
+              "launch_account",
+              "  密码首启预引导：已预建 Login Data 与 os_crypt_key",
+            ),
+            Ok(false) => {}
+            Err(e) => log_bwbrowser(
+              "launch_account",
+              &format!("  密码首启预引导失败（忽略）: {e}"),
+            ),
+          }
+        }
         match BWBROWSER_AUTH.get_bwbrowser_passwords(account_id).await {
           Ok(Some(cloud_json)) if !cloud_json.trim().is_empty() && cloud_json != "null" => {
             // 三路合并：base（上次同步点）+ 本地当前 + 云端当前。
@@ -8924,51 +8910,9 @@ async fn launch_account_impl(
           ),
         }
       }
-      // 4. 全量 Cookie 云备份下行（2026-11-29，换机恢复登录态）：账号勾了
-      //    「Cookie 来源」且本地 Cookies 库为空（新电脑/新 profile）时，拉
-      //    云端备份注入。本地有 Cookie 一律以本地为准，绝不覆盖（Merge 模式
-      //    也只在本地为空时触发）。与平台登录 Cookie 注入链路完全隔离。
-      if crate::cookie_source_accounts::account_cookie_source_enabled(account_id).await {
-        match BWBROWSER_AUTH.get_bwbrowser_full_cookies(account_id).await {
-          Ok(Some(cloud_json)) if !cloud_json.trim().is_empty() && cloud_json != "null" => {
-            let profiles_dir =
-              crate::profile::manager::ProfileManager::instance().get_profiles_dir();
-            let local_count = crate::full_cookie_sync::count_local_cookies(&profile, &profiles_dir);
-            if local_count > 0 {
-              log_bwbrowser(
-                "launch_account",
-                &format!(
-                  "  Cookie 来源开启：本地已有 {} 条 Cookie，跳过全量下行（以本地为准）",
-                  local_count
-                ),
-              );
-            } else {
-              match crate::full_cookie_sync::import_full_cookies(&profile, &profiles_dir, &cloud_json)
-              {
-                Ok((imported, added)) => log_bwbrowser(
-                  "launch_account",
-                  &format!(
-                    "  Cookie 来源开启：✓ 云端全量 Cookie 已注入 {} 条（新增 {}，更新 {}），换机登录态已恢复",
-                    imported, added, imported.saturating_sub(added)
-                  ),
-                ),
-                Err(e) => log_bwbrowser(
-                  "launch_account",
-                  &format!("  云端全量 Cookie 注入失败（忽略）: {e}"),
-                ),
-              }
-            }
-          }
-          Ok(_) => log_bwbrowser(
-            "launch_account",
-            "  Cookie 来源开启：云端暂无全量 Cookie 备份，跳过下行",
-          ),
-          Err(e) => log_bwbrowser(
-            "launch_account",
-            &format!("  云端拉取全量 Cookie 失败（忽略）: {e}"),
-          ),
-        }
-      }
+      // 全量 Cookie 云备份已改为手动模式（2026-12-01）：编辑账号弹窗
+      // 「数据迁移与备份」模块的「从服务器拉取导入本地」按钮负责下行，
+      // 不再启动账号时自动注入。
     }
     // 首次启动（本地无指纹）时，浏览器内核启动内部要现场生成指纹 + 探测
     // 代理地理位置，会卡在 75% 十几秒。把这两个子阶段的进度回传给前端，

@@ -470,11 +470,13 @@ impl CookieManager {
   /// 这里按 ValueRef 实际存储类取字节：BLOB/TEXT 都返回原始字节，
   /// INTEGER/REAL/NULL 按空处理（等价于「无密文」，走明文 value 列）。
   fn column_bytes(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
-    Ok(row
-      .get_ref(index)?
-      .as_bytes()
-      .map(<[u8]>::to_vec)
-      .unwrap_or_default())
+    Ok(
+      row
+        .get_ref(index)?
+        .as_bytes()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default(),
+    )
   }
 
   /// 从已打开的 Cookies 连接读取并解密（read_chrome_cookies 的正文抽出，

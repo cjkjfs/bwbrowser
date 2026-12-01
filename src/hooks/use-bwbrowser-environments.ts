@@ -40,6 +40,9 @@ export interface CreateEnvData {
   status?: string;
 }
 
+/** 环境被删除后广播的事件名：账号列表监听它同步环境列绑定状态 */
+export const BWBROWSER_ENV_DELETED_EVENT = "bwbrowser-env-deleted";
+
 /**
  * Bwbrowser 云端环境 Hook
  * 云优先模式：所有环境数据来自云端
@@ -120,6 +123,15 @@ export function useBwbrowserEnvironments(
     async (envUuid: string): Promise<void> => {
       await invoke("bwbrowser_delete_env", { envUuid });
       await loadEnvironments();
+      // 广播删除事件：服务端 delete_env 已把绑定该环境的账号 env_uuid 清空，
+      // 账号列表等监听方据此刷新，避免环境列残留「已绑定」
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(BWBROWSER_ENV_DELETED_EVENT, {
+            detail: { envUuid },
+          }),
+        );
+      }
     },
     [loadEnvironments],
   );

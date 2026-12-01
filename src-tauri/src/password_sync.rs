@@ -438,6 +438,65 @@ pub fn import_passwords(user_data_dir: &Path, json: &str) -> Result<(usize, usiz
   Ok((imported, skipped))
 }
 
+/// 全新 Login Data 预建模板：按本机 Wayfern 内核真实生成的 schema 逐字复刻
+/// （2026-12-01 从 D:/bian/cache/bwbrowser/profiles 实测 dump，meta version=43、
+/// last_compatible_version=40），内核打开时版本匹配、不触发迁移。
+/// sqlite_sequence 由 AUTOINCREMENT 自动产生，无需手建。
+const FRESH_LOGIN_DATA_SCHEMA: &str = r#"
+CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+INSERT INTO meta VALUES('mmap_status','-1');
+INSERT INTO meta VALUES('version','43');
+INSERT INTO meta VALUES('last_compatible_version','40');
+CREATE TABLE logins (origin_url VARCHAR NOT NULL, action_url VARCHAR, username_element VARCHAR, username_value VARCHAR, password_element VARCHAR, password_value BLOB, submit_element VARCHAR, signon_realm VARCHAR NOT NULL, date_created INTEGER NOT NULL, blacklisted_by_user INTEGER NOT NULL, scheme INTEGER NOT NULL, password_type INTEGER, times_used INTEGER, form_data BLOB, display_name VARCHAR, icon_url VARCHAR, federation_url VARCHAR, skip_zero_click INTEGER, generation_upload_status INTEGER, possible_username_pairs BLOB, id INTEGER PRIMARY KEY AUTOINCREMENT, date_last_used INTEGER NOT NULL DEFAULT 0, moving_blocked_for BLOB, date_password_modified INTEGER NOT NULL DEFAULT 0, sender_email VARCHAR, sender_name VARCHAR, date_received INTEGER, sharing_notification_displayed INTEGER NOT NULL DEFAULT 0, keychain_identifier BLOB, sender_profile_image_url VARCHAR, date_last_filled INTEGER NOT NULL DEFAULT 0, actor_login_approved INTEGER NOT NULL DEFAULT 0, UNIQUE (origin_url, username_element, username_value, password_element, signon_realm));
+CREATE TABLE insecure_credentials (parent_id INTEGER REFERENCES logins ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED, insecurity_type INTEGER NOT NULL, create_time INTEGER NOT NULL, is_muted INTEGER NOT NULL DEFAULT 0, trigger_notification_from_backend INTEGER NOT NULL DEFAULT 0, UNIQUE (parent_id, insecurity_type));
+CREATE TABLE password_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER NOT NULL REFERENCES logins ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED, key VARCHAR NOT NULL, value BLOB, date_created INTEGER NOT NULL, confidential INTEGER, UNIQUE (parent_id, key));
+CREATE TABLE stats (origin_domain VARCHAR NOT NULL, username_value VARCHAR, dismissal_count INTEGER, update_time INTEGER NOT NULL, UNIQUE(origin_domain, username_value));
+CREATE TABLE sync_entities_metadata (storage_key INTEGER PRIMARY KEY AUTOINCREMENT, metadata VARCHAR NOT NULL);
+CREATE TABLE sync_model_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, model_metadata VARCHAR NOT NULL);
+CREATE INDEX foreign_key_index ON insecure_credentials (parent_id);
+CREATE INDEX foreign_key_index_notes ON password_notes (parent_id);
+CREATE INDEX logins_signon ON logins (signon_realm);
+CREATE INDEX stats_origin ON stats(origin_domain);
+"#;
+
+/// 首启预引导（2026-12-01，仅 Wayfern 便携内核；调用方须用 kernel_override 判定，
+/// 标准 Chromium 内核的 DPAPI 密钥不能替内核造）。
+///
+/// 背景：删除本地数据后第一次启动，Login Data 与 os_crypt_key 都不存在，
+/// 密码下行三路合并被双门槛静默跳过（「下次启动重试」），第一次看不到密码。
+/// 这里像书签同步那样在启动前把盘写好：
+///   1. os_crypt_key：TargetKey::ensure（有则读、无则 mint 落盘并回读校验，
+///      Windows 为 32 字节 AES-256 密钥，内核启动后直接认）；
+///   2. Login Data：缺失则按 FRESH_LOGIN_DATA_SCHEMA 预建空库。
+///
+/// 返回是否实际执行了预引导（密钥与库都已存在时返回 false）。
+pub fn bootstrap_fresh_profile(user_data_dir: &Path) -> Result<bool, String> {
+  let key_file = user_data_dir.join(crate::profile_import::os_crypt::KEY_FILE_NAME);
+  let db_file = login_data_path(user_data_dir);
+  if key_file.is_file() && db_file.is_file() {
+    return Ok(false); // 旧 profile 文件齐全，无需引导
+  }
+
+  crate::profile_import::os_crypt::TargetKey::ensure(user_data_dir)
+    .map_err(|e| format!("mint os_crypt_key 失败: {e}"))?;
+
+  if !db_file.is_file() {
+    if let Some(parent) = db_file.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建 Default 目录失败: {e}"))?;
+    }
+    let conn = Connection::open_with_flags(
+      &db_file,
+      OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .map_err(|e| format!("创建 Login Data 失败: {e}"))?;
+    conn
+      .execute_batch(FRESH_LOGIN_DATA_SCHEMA)
+      .map_err(|e| format!("预建 logins schema 失败: {e}"))?;
+  }
+
+  Ok(true)
+}
+
 /// 三路合并写回：把合并结果整体落到本地 Login Data。
 /// 策略（保守优先）：
 ///   - 合并结果里的 (origin,username)：本地已有 → 原位 UPDATE 密码值/时间戳；
@@ -458,14 +517,12 @@ pub fn apply_merge_result(
     return Ok((0, 0, 0));
   }
 
-  let merged: Vec<crate::password_merge::MergeKeyEntry> = serde_json::from_str(merged_json)
-    .map_err(|e| format!("解析合并结果失败: {e}"))?;
+  let merged: Vec<crate::password_merge::MergeKeyEntry> =
+    serde_json::from_str(merged_json).map_err(|e| format!("解析合并结果失败: {e}"))?;
   let _ = crate::password_merge::entries_to_typed; // 保留类型化辅助（测试用）
 
   let Some((key, tag)) = encrypt_key(user_data_dir) else {
-    return Err(
-      "无法确定 os_crypt 密钥（本地内核尚未生成密钥），合并写回跳过".to_string(),
-    );
+    return Err("无法确定 os_crypt 密钥（本地内核尚未生成密钥），合并写回跳过".to_string());
   };
 
   // 本地现有行的 (id, origin, username, date_password_modified)
@@ -524,8 +581,8 @@ pub fn apply_merge_result(
           .map(|r| r.modified)
           .unwrap_or(0);
         if cloud_modified > local_modified {
-          let sealed = seal(&key, tag, entry.password.as_bytes())
-            .ok_or_else(|| "密码加密失败".to_string())?;
+          let sealed =
+            seal(&key, tag, entry.password.as_bytes()).ok_or_else(|| "密码加密失败".to_string())?;
           let result = conn.execute(
             "UPDATE logins SET password_value=?1, date_password_modified=?2, \
              action_url=?3, password_element=?4, date_last_used=?5 WHERE id=?6",
@@ -546,8 +603,8 @@ pub fn apply_merge_result(
       }
       None => {
         // 本地没有：插入（服务端新增 / 换机未带）。
-        let sealed = seal(&key, tag, entry.password.as_bytes())
-          .ok_or_else(|| "密码加密失败".to_string())?;
+        let sealed =
+          seal(&key, tag, entry.password.as_bytes()).ok_or_else(|| "密码加密失败".to_string())?;
         let result = conn.execute(
           "INSERT INTO logins \
            (origin_url, action_url, username_element, username_value, password_element, \

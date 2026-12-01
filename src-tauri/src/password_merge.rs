@@ -83,7 +83,10 @@ pub struct MergeOutcome {
 /// 条目身份键：origin_url + username_value
 fn key_of(v: &Value) -> String {
   let o = v.get("origin_url").and_then(Value::as_str).unwrap_or("");
-  let u = v.get("username_value").and_then(Value::as_str).unwrap_or("");
+  let u = v
+    .get("username_value")
+    .and_then(Value::as_str)
+    .unwrap_or("");
   format!("{o}\u{1}{u}")
 }
 
@@ -104,16 +107,8 @@ pub fn merge(base: Option<&str>, local: &str, cloud: &str) -> MergeOutcome {
   let local_arr = parse_array(local).unwrap_or_default();
   let cloud_arr = parse_array(cloud).unwrap_or_default();
 
-  let lmap: HashMap<String, Value> = local_arr
-    .iter()
-    .cloned()
-    .map(|e| (key_of(&e), e))
-    .collect();
-  let cmap: HashMap<String, Value> = cloud_arr
-    .iter()
-    .cloned()
-    .map(|e| (key_of(&e), e))
-    .collect();
+  let lmap: HashMap<String, Value> = local_arr.iter().cloned().map(|e| (key_of(&e), e)).collect();
+  let cmap: HashMap<String, Value> = cloud_arr.iter().cloned().map(|e| (key_of(&e), e)).collect();
   let bset: std::collections::HashSet<String> = base
     .and_then(parse_array)
     .unwrap_or_default()

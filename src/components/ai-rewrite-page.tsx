@@ -33,6 +33,7 @@ import {
   LuFolderOpen,
   LuHistory,
   LuLoader,
+  LuNotebookPen,
   LuPaperclip,
   LuRefreshCw,
   LuRotateCcw,
@@ -41,6 +42,8 @@ import {
   LuSquare,
   LuTrash2,
 } from "react-icons/lu";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 import { AiAssistantPage } from "@/components/ai-assistant-page";
 import { AiRewriteSettingsDialog } from "@/components/ai-rewrite-settings-dialog";
@@ -107,6 +110,8 @@ interface RunResult {
   reused?: boolean;
   success: boolean;
   error?: string;
+  /** yt-dlp 元信息（播放量/点赞/评论/时长/分辨率/上传时间/作者） */
+  video_meta?: Record<string, unknown>;
 }
 
 type TaskStage =
@@ -151,6 +156,10 @@ interface TaskItem {
   scoreJson?: unknown;
   /** 是否从本地持久化文件加载（历史已完成任务） */
   persisted?: boolean;
+  /** 纯文案洗稿模式：任务由用户粘贴的文案发起（重试/重新洗稿需回传原文） */
+  providedText?: string;
+  /** yt-dlp 元信息（播放量/点赞/评论/时长/分辨率/上传时间/作者），展示在链接下方 */
+  videoMeta?: Record<string, unknown>;
 }
 
 /** 爆点库各层参考明细（给用户看，与注入提示词的文本同源） */
@@ -180,7 +189,8 @@ interface ContentPayload {
     | "analyze"
     | "rewrite_ref"
     | "rewrite"
-    | "score";
+    | "score"
+    | "video_meta";
   value: unknown;
 }
 
@@ -221,12 +231,30 @@ const PIPELINE_STAGES: { key: TaskStage; label: string }[] = [
   { key: "score", label: "打分" },
 ];
 
+/** 纯文案洗稿任务的步骤条（无下载步骤，转写=接收文案） */
+const PIPELINE_STAGES_TEXT: { key: TaskStage; label: string }[] = [
+  { key: "asr", label: "文案" },
+  { key: "analyze", label: "分析" },
+  { key: "rewrite", label: "洗稿" },
+  { key: "score", label: "打分" },
+];
+
 function stageOrder(stage: TaskStage): number {
   if (stage === "pending") return -1;
   if (stage === "start") return 0;
   if (stage === "done") return PIPELINE_STAGES.length;
   if (stage === "error") return -1;
   const i = PIPELINE_STAGES.findIndex((s) => s.key === stage);
+  return i < 0 ? 0 : i;
+}
+
+/** 文案洗稿任务的阶段序号（基于 PIPELINE_STAGES_TEXT；文案无下载步） */
+function stageOrderText(stage: TaskStage): number {
+  if (stage === "pending") return -1;
+  if (stage === "start") return 0;
+  if (stage === "done") return PIPELINE_STAGES_TEXT.length;
+  if (stage === "error") return -1;
+  const i = PIPELINE_STAGES_TEXT.findIndex((s) => s.key === stage);
   return i < 0 ? 0 : i;
 }
 
@@ -237,11 +265,41 @@ const PLATFORM_LABEL: Record<string, string> = {
   tiktok: "TikTok",
   youtube: "YouTube",
   douyin: "抖音",
+  local: "本地",
+  manual: "文案",
 };
 
 function platformLabel(p?: string): string {
   if (!p) return "—";
   return PLATFORM_LABEL[p] ?? p;
+}
+
+/** 把粘贴框内容按 --- 分隔符拆成多篇文案（空篇丢弃） */
+function splitProvidedTexts(raw: string): string[] {
+  return raw
+    .split(/^\s*-{3,}\s*$/m)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/** 字符串 hash（32bit，用于生成稳定任务 id） */
+function strHash32(s: string): string {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(16);
+}
+
+/** 从文案内容生成默认任务标题（取首行非空行截断） */
+function textTaskTitle(text: string): string {
+  const first = text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => s.length > 0);
+  if (!first) return "文案洗稿";
+  const compact = first.replace(/\s+/g, " ");
+  return compact.length > 24 ? `${compact.slice(0, 24)}…` : compact;
 }
 
 function formatCount(n?: number): string {
@@ -285,7 +343,41 @@ function scoreColor(score?: number | null): string {
 /** 取洗稿文案的完整纯文本（钩子 + 正文 + 结尾引导）。 */
 function rewriteFullText(rewrite: unknown): string {
   const w = (rewrite ?? {}) as Record<string, unknown>;
-  return [w.hook, ...bodyParas(w.body), w.cta].filter(Boolean).join("\n");
+  return composeScriptText(w, bodyParas(w.body));
+}
+
+/**
+ * 拼装可朗读整段文案（与后端 ai_rw_compose_script_text 同规则）：
+ * 提示词可能要求 hook=body 首段，模型常把 hook 写成首段开头——
+ * 完全相同 / hook 是首段前缀 / 首段是 hook 前缀 → 只保留一份，避免开头念两遍。
+ */
+function composeScriptText(
+  rewrite: Record<string, unknown>,
+  body: string[],
+): string {
+  const norm = (s: string) => s.replace(/\s+/g, "");
+  const hook = String(rewrite.hook ?? "").trim();
+  const hookN = norm(hook);
+  const parts: string[] = [];
+  if (hook) parts.push(hook);
+  body.forEach((raw, idx) => {
+    const p = raw.trim();
+    if (!p) return;
+    const pN = norm(p);
+    if (idx === 0 && hookN) {
+      if (pN === hookN) return; // 首段=hook：只留 hook
+      if (pN.startsWith(hookN)) {
+        parts.length = 0;
+        parts.push(p); // hook 是首段前缀：只留首段
+        return;
+      }
+      if (hookN.startsWith(pN)) return; // 首段是 hook 前缀：只留 hook
+    }
+    parts.push(p);
+  });
+  const cta = String(rewrite.cta ?? "").trim();
+  if (cta) parts.push(cta);
+  return parts.join("\n");
 }
 
 /** 跨页面「查看」请求 key：视频下载页写入，本页挂载时消费（与 video-download-page 一致）。 */
@@ -429,6 +521,8 @@ export function AiRewritePage({
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [customLinks, setCustomLinks] = useState("");
+  /** 纯文案洗稿：用户粘贴的现成文案（跳过下载与转写），多篇用 --- 分隔 */
+  const [customTexts, setCustomTexts] = useState("");
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [summary, setSummary] = useState<{
     total: number;
@@ -751,6 +845,8 @@ export function AiRewritePage({
           patch.rewriteRef = c.value as { label?: string; points?: RefPoints };
         else if (c.field === "rewrite") patch.rewrite = c.value;
         else if (c.field === "score") patch.scoreJson = c.value;
+        else if (c.field === "video_meta")
+          patch.videoMeta = (c.value ?? {}) as Record<string, unknown>;
         next[at] = { ...cur, ...patch };
         schedulePersist(next);
         return next;
@@ -773,7 +869,13 @@ export function AiRewritePage({
     () => customLinks.split(/\r?\n/).filter((s) => s.trim()).length,
     [customLinks],
   );
-  const totalCount = customCount;
+
+  /** 纯文案洗稿：非空篇数（空行/纯分隔符行不算） */
+  const textCount = useMemo(
+    () => splitProvidedTexts(customTexts).length,
+    [customTexts],
+  );
+  const totalCount = customCount + textCount;
 
   const runningCount = useMemo(
     () =>
@@ -946,7 +1048,7 @@ export function AiRewritePage({
         if (mode) item.mode = mode;
         items.push(item);
         initTasks.push({
-          key: url,
+          key: String(item.video_id ?? url),
           title: title || url,
           url,
           platform,
@@ -956,6 +1058,10 @@ export function AiRewritePage({
           speedText: "",
           logs: [],
           status: "pending",
+          providedText:
+            typeof item.provided_text === "string"
+              ? item.provided_text
+              : undefined,
         });
       };
       for (const line of customLinks.split(/\r?\n/)) {
@@ -972,8 +1078,27 @@ export function AiRewritePage({
                 : "";
         push({ source_url: u, title: u, platform: pf }, u, pf || undefined);
       }
+      // 纯文案洗稿：跳过下载与转写，直接分析 → 洗稿 → 打分。
+      // video_id=text-<hash> 让 Rust 端 task_key 稳定可复用；text:// 是占位链接
+      //（run_links 归一化要求 source_url 非空才收条目）。
+      // 「提取文案」模式对文案条目无意义（文案本身就是转写稿），跳过。
+      for (const text of splitProvidedTexts(customTexts)) {
+        if (mode === "transcript") continue;
+        const id = `text-${strHash32(text)}`;
+        push(
+          {
+            video_id: id,
+            source_url: `text://${id}`,
+            title: textTaskTitle(text),
+            platform: "manual",
+            provided_text: text,
+          },
+          textTaskTitle(text),
+          "manual",
+        );
+      }
       if (items.length === 0) {
-        toast.info("请先粘贴链接或本地视频路径");
+        toast.info("请先粘贴链接、本地视频路径或文案");
         return;
       }
       // 保留已有任务（含已落盘的历史任务），追加本次新任务
@@ -1003,6 +1128,7 @@ export function AiRewritePage({
     },
     [
       customLinks,
+      customTexts,
       refreshStatus,
       applyRunResults,
       runKick,
@@ -1035,13 +1161,23 @@ export function AiRewritePage({
         ),
       );
       try {
+        // 文案洗稿任务：回传原文（无 provided_text 会被当作链接任务走下载/转写）
+        const item: Record<string, unknown> = task.providedText
+          ? {
+              video_id: task.key,
+              source_url: task.url,
+              title: task.title,
+              platform: "manual",
+              provided_text: task.providedText,
+            }
+          : { source_url: task.url };
         const res = await invoke<{
           total: number;
           done: number;
           failed: number;
           results: RunResult[];
         }>("ai_rewrite_run_links", {
-          items: [{ source_url: task.url }],
+          items: [item],
           concurrency: 1,
         });
         applyRunResults(res.results);
@@ -1105,13 +1241,24 @@ export function AiRewritePage({
         ),
       );
       try {
+        // 文案洗稿任务：同样回传原文重跑（force_rerun 对文案模式同样生效）
+        const item: Record<string, unknown> = task.providedText
+          ? {
+              video_id: task.key,
+              source_url: task.url,
+              title: task.title,
+              platform: "manual",
+              provided_text: task.providedText,
+              force_rerun: true,
+            }
+          : { source_url: task.url, force_rerun: true };
         const res = await invoke<{
           total: number;
           done: number;
           failed: number;
           results: RunResult[];
         }>("ai_rewrite_run_links", {
-          items: [{ source_url: task.url, force_rerun: true }],
+          items: [item],
           concurrency: 1,
         });
         applyRunResults(res.results, true);
@@ -1157,7 +1304,7 @@ export function AiRewritePage({
           <LuSparkles className="size-5 text-primary" />
           <h1 className="text-lg font-semibold">AI 洗稿</h1>
           <span className="text-xs text-muted-foreground">
-            本地下载转写，服务器只管密钥与计费
+            接口密钥由云端统一下发；设置里可切换本地/云端转写
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -1168,7 +1315,7 @@ export function AiRewritePage({
             onClick={() => setSettingsOpen(true)}
           >
             <LuSettings2 className="size-3.5" />
-            接口设置
+            转写设置
           </Button>
           <Button
             variant="outline"
@@ -1289,13 +1436,13 @@ export function AiRewritePage({
             transition={{ duration: reduceMotion ? 0 : 0.18 }}
             className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden"
           >
-            <ScrollArea className="min-h-0 flex-1">
-              <div className="space-y-3 pr-2">
-                {/* 粘贴链接 / 本地视频 */}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="grid h-full grid-cols-2 gap-3 pr-2">
+                {/* 粘贴链接 / 本地视频（左列） */}
                 <div
                   ref={dropZoneRef}
                   className={cn(
-                    "rounded-lg border bg-card p-4 transition-colors",
+                    "flex min-h-0 flex-col rounded-lg border bg-card p-4 transition-colors",
                     dragOver &&
                       "border-primary bg-primary/5 ring-1 ring-primary/40",
                   )}
@@ -1329,15 +1476,39 @@ export function AiRewritePage({
                     placeholder={
                       "每行一个：视频链接、本地视频文件路径或文件夹，例如：\nhttps://www.tiktok.com/@xxx/video/123\nD:\\videos\\movie.mp4\nD:\\videos  （文件夹自动展开其中全部视频）\n也可直接把视频文件拖进这个输入框"
                     }
-                    className="min-h-[440px] resize-y text-sm"
+                    className="min-h-[300px] flex-1 resize-y text-sm"
                   />
                   <div className="mt-1.5 text-xs text-muted-foreground">
                     已粘贴 {customCount} 条；本地文件不调下载与数据接口，仅转写
                     + 洗稿；支持把视频拖进上方输入框
                   </div>
                 </div>
+
+                {/* 纯文案洗稿：粘贴现成文案，跳过下载与转写（右列） */}
+                <div className="flex min-h-0 flex-col rounded-lg border bg-card p-4">
+                  <div className="mb-3 flex items-center gap-2 text-sm font-medium">
+                    <StepNo n={2} />
+                    <LuNotebookPen className="size-4 text-primary" />
+                    粘贴文案直接洗稿
+                    <span className="text-xs font-normal text-muted-foreground">
+                      （可选）已有现成文案时用：跳过下载与转写
+                    </span>
+                  </div>
+                  <Textarea
+                    value={customTexts}
+                    onChange={(e) => setCustomTexts(e.target.value)}
+                    placeholder={
+                      "粘贴现成文案（如剪映识别出的字幕）。多篇文案之间用单独一行 --- 分隔，例如：\n\n第一篇文案的内容……\n\n---\n\n第二篇文案的内容……\n\n每篇文案会各自生成一个洗稿任务，直接进入分析 → 洗稿 → 打分。"
+                    }
+                    className="min-h-[300px] flex-1 resize-y text-sm"
+                  />
+                  <div className="mt-1.5 text-xs text-muted-foreground">
+                    已粘贴 {textCount} 篇文案；文案任务不下载视频、不做转写，
+                    也不查平台数据
+                  </div>
+                </div>
               </div>
-            </ScrollArea>
+            </div>
 
             {/* 底部操作条 */}
             <div className="flex shrink-0 items-center gap-3 rounded-lg border bg-card px-4 py-3">
@@ -1363,7 +1534,9 @@ export function AiRewritePage({
                 提取文案
               </Button>
               <span className="text-xs text-muted-foreground">
-                本次将分析 {totalCount} 条；任务将加入「任务列表」
+                本次将处理 {totalCount} 条
+                {textCount > 0 ? `（含 ${textCount} 篇文案洗稿）` : ""}
+                ；任务将加入「任务列表」
               </span>
             </div>
           </motion.div>
@@ -1505,6 +1678,28 @@ export function AiRewritePage({
 
 /* ============ 任务卡片（阶段步骤条 + 进度/速度 + 日志 + 结果） ============ */
 
+/** 播放/点赞/评论数缩写（12345 → 1.2万；≥1亿 → 亿）。 */
+function fmtMetaCount(n: number): string {
+  if (n >= 100000000)
+    return `${(n / 100000000).toFixed(1).replace(/\.0$/, "")}亿`;
+  if (n >= 10000) return `${(n / 10000).toFixed(1).replace(/\.0$/, "")}万`;
+  return n.toLocaleString("en-US");
+}
+
+/** 秒数 → 可读时长（65 → 1分05秒）。 */
+function fmtMetaDuration(sec: number): string {
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    return `${h}时${String(m).padStart(2, "0")}分${String(s).padStart(2, "0")}秒`;
+  }
+  if (sec >= 60) {
+    return `${Math.floor(sec / 60)}分${String(Math.floor(sec % 60)).padStart(2, "0")}秒`;
+  }
+  return `${Math.floor(sec)}秒`;
+}
+
 function TaskCard({
   task,
   onDelete,
@@ -1530,7 +1725,11 @@ function TaskCard({
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
     if (nearBottom) el.scrollTop = el.scrollHeight;
   }, [task.logs.length, showLogs, logsExpanded]);
-  const order = stageOrder(task.stage);
+  const order = task.providedText
+    ? stageOrderText(task.stage)
+    : stageOrder(task.stage);
+  // 当前任务的步骤条数组（文案任务没有下载步）
+  const stages = task.providedText ? PIPELINE_STAGES_TEXT : PIPELINE_STAGES;
   const isDone = task.status === "done";
   const isError = task.status === "error";
   const isInterrupted = task.status === "interrupted";
@@ -1559,6 +1758,37 @@ function TaskCard({
     rewrite: task.rewrite ?? task.result?.rewrite,
     score: task.scoreJson ?? task.result?.score_json,
   };
+  // yt-dlp 元信息：实时 content 事件或历史 result 里都可能有
+  const videoMeta = (task.videoMeta ??
+    (task.result?.video_meta as Record<string, unknown> | undefined)) as
+    | Record<string, unknown>
+    | undefined;
+  const metaCount = (k: string): number | null => {
+    const v = videoMeta?.[k];
+    const n =
+      typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const metaStr = (k: string): string | null => {
+    const v = videoMeta?.[k];
+    const s = typeof v === "string" ? v.trim() : "";
+    return s && s !== "NA" && s !== "unknown" ? s : null;
+  };
+  const metaView = metaCount("view_count");
+  const metaLike = metaCount("like_count");
+  const metaComment = metaCount("comment_count");
+  const metaDuration = metaCount("duration");
+  const metaRes = metaStr("resolution");
+  const metaDate = metaStr("upload_date");
+  const metaUploader = metaStr("uploader");
+  const metaHasAny =
+    metaView ||
+    metaLike ||
+    metaComment ||
+    metaDuration ||
+    metaRes ||
+    metaDate ||
+    metaUploader;
   const hasDetail =
     task.transcript !== undefined ||
     task.analyze !== undefined ||
@@ -1663,9 +1893,37 @@ function TaskCard({
         )}
       </div>
 
+      {/* 视频信息行：播放/点赞/评论/时长/分辨率/上传时间/作者（拉到才显示） */}
+      {metaHasAny && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+          {metaView && <span title="播放量">▶ {fmtMetaCount(metaView)}</span>}
+          {metaLike && <span title="点赞数">👍 {fmtMetaCount(metaLike)}</span>}
+          {metaComment && (
+            <span title="评论数">💬 {fmtMetaCount(metaComment)}</span>
+          )}
+          {metaDuration && (
+            <span title="视频时长">⏱ {fmtMetaDuration(metaDuration)}</span>
+          )}
+          {metaRes && <span title="分辨率">🖥 {metaRes}</span>}
+          {metaDate && (
+            <span title="上传时间">
+              📅{" "}
+              {/^\d{8}$/.test(metaDate)
+                ? `${metaDate.slice(0, 4)}-${metaDate.slice(4, 6)}-${metaDate.slice(6, 8)}`
+                : metaDate}
+            </span>
+          )}
+          {metaUploader && (
+            <span className="max-w-40 truncate" title={`作者：${metaUploader}`}>
+              👤 {metaUploader}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* 步骤条 */}
       <div className="mt-3 flex items-center">
-        {PIPELINE_STAGES.map((s, i) => {
+        {stages.map((s, i) => {
           const stepDone = order > i;
           const active = order === i && !isDone && !isError;
           const failedHere = isError && task.stage === s.key;
@@ -1704,7 +1962,7 @@ function TaskCard({
                   {s.label}
                 </div>
               )}
-              {i < PIPELINE_STAGES.length - 1 && (
+              {i < stages.length - 1 && (
                 <div
                   className={cn(
                     "mx-1 h-px flex-1",
@@ -1839,9 +2097,9 @@ function DetailView({
   const scoreVal =
     typeof score.score === "number" ? (score.score as number) : undefined;
 
-  const fullText = [rewrite.hook, ...body, rewrite.cta]
-    .filter(Boolean)
-    .join("\n");
+  const fullText = composeScriptText(rewrite, body);
+  const reportMd =
+    typeof rewrite.report_markdown === "string" ? rewrite.report_markdown : "";
 
   return (
     <details open={defaultOpen} className="group space-y-3">
@@ -1877,283 +2135,238 @@ function DetailView({
         {/* 原始信息 */}
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           {data.created_at && <span>分析时间：{data.created_at}</span>}
-          {data.source_url && (
-            <button
-              type="button"
-              className="flex items-center gap-1 text-primary hover:underline"
-              onClick={() => void openUrl(data.source_url as string)}
-            >
-              <LuExternalLink className="size-3" />
-              原视频链接
-            </button>
-          )}
+          {data.source_url &&
+            !String(data.source_url).startsWith("text://") && (
+              <button
+                type="button"
+                className="flex items-center gap-1 text-primary hover:underline"
+                onClick={() => void openUrl(data.source_url as string)}
+              >
+                <LuExternalLink className="size-3" />
+                原视频链接
+              </button>
+            )}
         </div>
 
-        {/* 数据链路：每个环节的输入来自哪里 */}
-        <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-          <div className="mb-0.5 font-medium text-foreground">数据链路</div>
-          <div>
-            ① 转写文案 ← 平台原生字幕（时间轴对齐）/ 语音识别； ② 爆点分析 ←
-            转写文案 + 播放量/发布时间（库内缺失时实时拉取，按次计费）； ③ 洗稿
-            ← 爆点分析 + 转写文案 + 爆款参考；④ 评分 ← 洗稿文案。
-          </div>
-        </div>
-
-        <Section title="① 转写文案" tone="slate">
-          {data.transcript ? (
-            <div className="space-y-2">
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 text-[11px]"
-                  onClick={() =>
-                    void exportSrt({
-                      lang: "en",
-                      transcript: data.transcript,
-                      segments: data.transcriptSegments,
-                      title: data.title,
-                      forceTranscript: true,
-                    })
-                  }
-                >
-                  <LuFileDown className="size-3.5" />
-                  导出原文时间轴字幕(SRT)
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 text-[11px]"
-                  onClick={() =>
-                    void exportSrt({
-                      lang: "zh",
-                      transcript: data.transcript,
-                      segments: data.transcriptSegments,
-                      title: data.title,
-                      forceTranscript: true,
-                    })
-                  }
-                >
-                  <LuFileDown className="size-3.5" />
-                  导出中文时间轴字幕(SRT)
-                </Button>
-              </div>
-              <p className="whitespace-pre-wrap text-xs leading-relaxed">
-                {data.transcript}
-              </p>
-              {/* 中文原文跳过翻译时 zh 与原文相同，不重复展示 */}
-              {data.transcriptZh && data.transcriptZh !== data.transcript && (
-                <div>
-                  <button
-                    type="button"
-                    className="text-[11px] text-primary hover:underline"
-                    onClick={() => setShowZh((v) => !v)}
-                  >
-                    {showZh ? "收起中文翻译" : "展开中文翻译"}
-                  </button>
-                  {showZh && (
-                    <div className="mt-1.5 rounded-md bg-muted/50 px-2.5 py-2">
-                      <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
-                        {data.transcriptZh}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
+        {/* ═══ 分组一：原稿区（这个视频原来讲什么）═══ */}
+        <div className="overflow-hidden rounded-lg border border-slate-300/70 dark:border-slate-600/70">
+          <div className="border-b border-slate-300/70 bg-slate-100/80 px-3 py-2 dark:border-slate-600/70 dark:bg-slate-800/80">
+            <div className="flex items-center gap-1.5 text-sm font-bold text-foreground">
+              <LuFileText className="size-4 text-slate-500" />
+              原稿（原视频讲了什么）
             </div>
-          ) : (
-            <Empty />
-          )}
-        </Section>
-
-        <Section title="② 爆点分析" tone="violet">
-          <div className="space-y-2 text-xs">
-            <KV k="作品" v={analyze.work} />
-            <KV
-              k="集数"
-              v={
-                typeof analyze.episode === "number" && analyze.episode > 0
-                  ? `第 ${analyze.episode} 集`
-                  : ""
-              }
-            />
-            <KV k="赛道" v={analyze.category} />
-            <KV k="开头钩子" v={analyze.hook} />
-            <KV k="主导情绪" v={analyze.emotion} />
-            <KV k="可复用套路" v={analyze.reusable} />
-            <KV k="一句话总结" v={analyze.summary} />
-            {typeof authorship?.verdict === "string" && (
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-muted-foreground">
-                    原稿来源倾向（仅供参考）：
-                  </span>
-                  <span
-                    className={cn(
-                      "font-medium",
-                      authorship.verdict === "ai"
-                        ? "text-warning"
-                        : authorship.verdict === "human"
-                          ? "text-success"
-                          : "text-muted-foreground",
+          </div>
+          <div className="space-y-3 bg-background/60 p-3">
+            <Section title="原稿字幕（转写文案）" tone="slate">
+              {data.transcript ? (
+                <div className="space-y-2">
+                  <div className="flex gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 text-[11px]"
+                      onClick={() =>
+                        void exportSrt({
+                          lang: "en",
+                          transcript: data.transcript,
+                          segments: data.transcriptSegments,
+                          title: data.title,
+                          forceTranscript: true,
+                        })
+                      }
+                    >
+                      <LuFileDown className="size-3.5" />
+                      导出原文时间轴字幕(SRT)
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 text-[11px]"
+                      onClick={() =>
+                        void exportSrt({
+                          lang: "zh",
+                          transcript: data.transcript,
+                          segments: data.transcriptSegments,
+                          title: data.title,
+                          forceTranscript: true,
+                        })
+                      }
+                    >
+                      <LuFileDown className="size-3.5" />
+                      导出中文时间轴字幕(SRT)
+                    </Button>
+                  </div>
+                  <p className="whitespace-pre-wrap text-xs leading-relaxed">
+                    {data.transcript}
+                  </p>
+                  {/* 中文原文跳过翻译时 zh 与原文相同，不重复展示 */}
+                  {data.transcriptZh &&
+                    data.transcriptZh !== data.transcript && (
+                      <div>
+                        <button
+                          type="button"
+                          className="text-[11px] text-primary hover:underline"
+                          onClick={() => setShowZh((v) => !v)}
+                        >
+                          {showZh ? "收起中文翻译" : "展开中文翻译"}
+                        </button>
+                        {showZh && (
+                          <div className="mt-1.5 rounded-md bg-muted/50 px-2.5 py-2">
+                            <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
+                              {data.transcriptZh}
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     )}
-                  >
-                    {authorship.verdict === "ai"
-                      ? "AI 痕迹偏重"
-                      : authorship.verdict === "human"
-                        ? "人工痕迹偏重"
-                        : "无法判断"}
-                  </span>
                 </div>
-                {authorshipReasons.length > 0 && (
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                    {authorshipReasons.map((r, i) => (
-                      <li key={i}>{String(r)}</li>
+              ) : (
+                <Empty />
+              )}
+            </Section>
+
+            <Section title="AI 拆解：这个视频为什么爆" tone="violet">
+              <div className="space-y-2 text-xs">
+                <KV k="作品" v={analyze.work} />
+                <KV
+                  k="集数"
+                  v={
+                    typeof analyze.episode === "number" && analyze.episode > 0
+                      ? `第 ${analyze.episode} 集`
+                      : ""
+                  }
+                />
+                <KV k="赛道" v={analyze.category} />
+                <KV k="开头钩子" v={analyze.hook} />
+                <KV k="主导情绪" v={analyze.emotion} />
+                <KV k="可复用套路" v={analyze.reusable} />
+                <KV k="一句话总结" v={analyze.summary} />
+                {typeof authorship?.verdict === "string" && (
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-muted-foreground">
+                        原稿来源倾向（仅供参考）：
+                      </span>
+                      <span
+                        className={cn(
+                          "font-medium",
+                          authorship.verdict === "ai"
+                            ? "text-warning"
+                            : authorship.verdict === "human"
+                              ? "text-success"
+                              : "text-muted-foreground",
+                        )}
+                      >
+                        {authorship.verdict === "ai"
+                          ? "AI 痕迹偏重"
+                          : authorship.verdict === "human"
+                            ? "人工痕迹偏重"
+                            : "无法判断"}
+                      </span>
+                    </div>
+                    {authorshipReasons.length > 0 && (
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                        {authorshipReasons.map((r, i) => (
+                          <li key={i}>{String(r)}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+                {keywords.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">关键词：</span>
+                    {keywords.map((k, i) => (
+                      <span
+                        key={i}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
+                      >
+                        {k}
+                      </span>
                     ))}
-                  </ul>
+                  </div>
+                )}
+                {structure.length > 0 && (
+                  <div>
+                    <div className="mb-1 text-muted-foreground">结构拆解：</div>
+                    <ol className="space-y-1">
+                      {structure.map((s, i) => (
+                        <li key={i} className="flex gap-2">
+                          <span className="shrink-0 font-medium text-primary">
+                            {String(s.stage ?? "")}
+                          </span>
+                          <span>{String(s.desc ?? "")}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+                {points.length > 0 && (
+                  <div>
+                    <div className="mb-1 text-muted-foreground">爆点清单：</div>
+                    <ul className="list-disc space-y-1 pl-4">
+                      {points.map((p, i) => (
+                        <li key={i}>{p}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
-            )}
-            {keywords.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-muted-foreground">关键词：</span>
-                {keywords.map((k, i) => (
-                  <span
-                    key={i}
-                    className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
-                  >
-                    {k}
-                  </span>
-                ))}
-              </div>
-            )}
-            {structure.length > 0 && (
-              <div>
-                <div className="mb-1 text-muted-foreground">结构拆解：</div>
-                <ol className="space-y-1">
-                  {structure.map((s, i) => (
-                    <li key={i} className="flex gap-2">
-                      <span className="shrink-0 font-medium text-primary">
-                        {String(s.stage ?? "")}
-                      </span>
-                      <span>{String(s.desc ?? "")}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            )}
-            {points.length > 0 && (
-              <div>
-                <div className="mb-1 text-muted-foreground">爆点清单：</div>
-                <ul className="list-disc space-y-1 pl-4">
-                  {points.map((p, i) => (
-                    <li key={i}>{p}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+            </Section>
           </div>
-        </Section>
+        </div>
 
-        <Section title="③ 洗稿文案" tone="blue">
-          <div className="space-y-2 text-xs">
-            {data.rewriteRef?.label || data.rewriteRef?.points ? (
-              <div className="rounded bg-blue-500/10 px-2 py-1.5 text-[11px] text-foreground">
-                <div>
-                  本次参考网感（公司爆点库）：
-                  {data.rewriteRef.label || "已注入"}
-                  —— 爆点库随每次分析/评分自动积累
-                </div>
-                {(() => {
-                  const pts = data.rewriteRef.points ?? {};
-                  const layers = (
-                    Object.keys(REF_LAYER_LABEL) as (keyof RefPoints)[]
-                  ).filter((k) => (pts[k] ?? []).length > 0);
-                  if (layers.length === 0) return null;
-                  return (
-                    <details className="mt-1">
-                      <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">
-                        查看参考的爆点库内容
-                      </summary>
-                      <div className="mt-1 space-y-1.5">
-                        {layers.map((k) => (
-                          <div key={k}>
-                            <div className="font-medium text-muted-foreground">
-                              {REF_LAYER_LABEL[k]}
-                            </div>
-                            <ul className="list-disc space-y-0.5 pl-4">
-                              {(pts[k] ?? []).map((line, i) => (
-                                <li key={i}>{line}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  );
-                })()}
+        {/* ═══ 分组二：AI 洗稿成果（可以直接用的新稿）═══ */}
+        <div className="overflow-hidden rounded-lg border-2 border-blue-400/70 dark:border-blue-500/60">
+          <div className="border-b border-blue-400/70 bg-blue-50 px-3 py-2 dark:border-blue-500/60 dark:bg-blue-950/60">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-sm font-bold text-foreground">
+                <LuSparkles className="size-4 text-blue-500" />
+                AI 洗稿成果（可以直接用的新稿）
               </div>
-            ) : (
-              <div className="text-[11px] text-muted-foreground">
-                本次未注入参考爆点（爆点库为空或拉取失败）
-              </div>
-            )}
-            {borrowed.length > 0 && (
-              <div>
-                <div className="mb-1 text-muted-foreground">
-                  本文借鉴的网感点：
-                </div>
-                <ul className="list-disc space-y-0.5 pl-4">
-                  {borrowed.map((b, i) => (
-                    <li key={i}>{b}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            <KV k="标题" v={rewrite.title} />
-            <KV k="前3秒钩子" v={rewrite.hook} />
-            {body.length > 0 && (
-              <div>
-                <div className="mb-1 text-muted-foreground">正文：</div>
-                <div className="space-y-1.5">
-                  {body.map((p, i) => (
-                    <p key={i} className="whitespace-pre-wrap leading-relaxed">
-                      {p}
-                    </p>
-                  ))}
-                </div>
-              </div>
-            )}
-            <KV k="结尾引导" v={rewrite.cta} />
-            {kept.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-muted-foreground">保留爆点：</span>
-                {kept.map((k, i) => (
-                  <span
-                    key={i}
-                    className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
-                  >
-                    {k}
+              {scoreVal !== undefined && (
+                <span
+                  className={cn(
+                    "shrink-0 text-sm font-bold",
+                    scoreColor(scoreVal),
+                  )}
+                >
+                  {scoreVal} 分
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="space-y-3 bg-background/60 p-3">
+            {/* 洗稿成果报告（汇报式排版：标题+小字+重点+表格） */}
+            {reportMd && (
+              <div className="rounded-md border border-blue-300/70 bg-blue-50/60 px-3 py-2.5 dark:border-blue-500/50 dark:bg-blue-950/40">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    📊 洗稿成果报告
                   </span>
-                ))}
-              </div>
-            )}
-            {tags.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-muted-foreground">标签：</span>
-                {tags.map((t, i) => (
-                  <span
-                    key={i}
-                    className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1.5 text-[11px]"
+                    onClick={() => void copyRewrite(reportMd, "成果报告")}
                   >
-                    {t}
-                  </span>
-                ))}
+                    <LuCopy className="size-3.5" />
+                    复制报告
+                  </Button>
+                </div>
+                <div className="max-h-[28rem] overflow-y-auto rounded bg-background/80 px-3 py-2">
+                  <ReportMarkdown content={reportMd} />
+                </div>
               </div>
             )}
-            {(fullText || data.transcript) && (
-              <div className="mt-1 flex flex-wrap gap-2">
-                {fullText && (
+
+            {/* 成品文稿（可直接复制使用） */}
+            {fullText && (
+              <div className="rounded-md border border-blue-300/70 bg-blue-50/60 px-3 py-2.5 dark:border-blue-500/50 dark:bg-blue-950/40">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    📄 成品文稿（复制即用）
+                  </span>
                   <Button
                     variant="outline"
                     size="sm"
@@ -2161,123 +2374,345 @@ function DetailView({
                     onClick={() => void copyRewrite(fullText)}
                   >
                     <LuCopy className="size-3.5" />
-                    复制洗稿文稿
+                    复制全文
                   </Button>
-                )}
-                {data.transcript && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 gap-1.5 text-[11px]"
-                    onClick={() => {
-                      const transcript = data.transcript;
-                      if (transcript) void copyRewrite(transcript, "转写文案");
-                    }}
-                  >
-                    <LuCopy className="size-3.5" />
-                    复制转写文案
-                  </Button>
-                )}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 text-[11px]"
-                  onClick={() =>
-                    void exportSrt({
-                      lang: "en",
-                      rewrite: data.rewrite,
-                      transcript: data.transcript,
-                      segments: data.transcriptSegments,
-                      title: data.title,
-                    })
-                  }
-                >
-                  <LuFileDown className="size-3.5" />
-                  导出英文字幕(SRT)
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 text-[11px]"
-                  onClick={() =>
-                    void exportSrt({
-                      lang: "zh",
-                      rewrite: data.rewrite,
-                      transcript: data.transcript,
-                      segments: data.transcriptSegments,
-                      title: data.title,
-                    })
-                  }
-                >
-                  <LuFileDown className="size-3.5" />
-                  导出中文字幕(SRT)
-                </Button>
+                </div>
+                <p className="max-h-56 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed">
+                  {fullText}
+                </p>
               </div>
             )}
-          </div>
-        </Section>
 
-        <Section title="④ 文案打分" tone="amber">
-          {scoreVal === undefined && dimensions.length === 0 ? (
-            <Empty />
-          ) : (
-            <div className="space-y-3 text-xs">
-              <div className="flex items-center gap-3">
-                <span
-                  className={cn("text-2xl font-bold", scoreColor(scoreVal))}
-                >
-                  {scoreVal ?? "—"}
-                </span>
-                {typeof score.level === "string" && (
-                  <Badge variant="secondary" className="text-[10px]">
-                    {score.level}
-                  </Badge>
+            <Section title="本次参考的爆点库" tone="blue">
+              <div className="space-y-2 text-xs">
+                {data.rewriteRef?.label || data.rewriteRef?.points ? (
+                  <div className="rounded bg-blue-500/10 px-2 py-1.5 text-[11px] text-foreground">
+                    <div>
+                      参考网感（公司爆点库）：
+                      {data.rewriteRef.label || "已注入"}
+                      —— 爆点库随每次分析/评分自动积累
+                    </div>
+                    {(() => {
+                      const pts = data.rewriteRef.points ?? {};
+                      const layers = (
+                        Object.keys(REF_LAYER_LABEL) as (keyof RefPoints)[]
+                      ).filter((k) => (pts[k] ?? []).length > 0);
+                      if (layers.length === 0) return null;
+                      return (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">
+                            查看参考的爆点库内容
+                          </summary>
+                          <div className="mt-1 space-y-1.5">
+                            {layers.map((k) => (
+                              <div key={k}>
+                                <div className="font-medium text-muted-foreground">
+                                  {REF_LAYER_LABEL[k]}
+                                </div>
+                                <ul className="list-disc space-y-0.5 pl-4">
+                                  {(pts[k] ?? []).map((line, i) => (
+                                    <li key={i}>{line}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-muted-foreground">
+                    本次未注入参考爆点（爆点库为空或拉取失败）
+                  </div>
+                )}
+                {borrowed.length > 0 && (
+                  <div>
+                    <div className="mb-1 text-muted-foreground">
+                      本文借鉴的网感点：
+                    </div>
+                    <ul className="list-disc space-y-0.5 pl-4">
+                      {borrowed.map((b, i) => (
+                        <li key={i}>{b}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
-              {typeof score.summary === "string" && score.summary !== "" && (
-                <p className="text-muted-foreground">{score.summary}</p>
-              )}
-              {dimensions.length > 0 && (
-                <div className="space-y-2">
-                  {dimensions.map((d, i) => {
-                    const ds =
-                      typeof d.score === "number" ? (d.score as number) : 0;
-                    return (
-                      <div key={i} className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span>{String(d.name ?? "")}</span>
-                          <span className={cn("font-medium", scoreColor(ds))}>
-                            {ds}
-                          </span>
-                        </div>
-                        <Progress value={ds} className="h-1.5" />
-                        {typeof d.comment === "string" && d.comment !== "" && (
-                          <div className="text-[10px] text-muted-foreground">
-                            {d.comment}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              {suggestions.length > 0 && (
-                <div>
-                  <div className="mb-1 text-muted-foreground">改进建议：</div>
-                  <ul className="list-disc space-y-1 pl-4">
-                    {suggestions.map((s, i) => (
-                      <li key={i}>{s}</li>
+            </Section>
+
+            <Section title="分段细看（钩子 / 正文 / 结尾）" tone="blue">
+              <div className="space-y-2 text-xs">
+                <KV k="标题" v={rewrite.title} />
+                <KV k="前3秒钩子" v={rewrite.hook} />
+                {body.length > 0 && (
+                  <div>
+                    <div className="mb-1 text-muted-foreground">正文：</div>
+                    <div className="space-y-1.5">
+                      {body.map((p, i) => (
+                        <p
+                          key={i}
+                          className="whitespace-pre-wrap leading-relaxed"
+                        >
+                          {p}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <KV k="结尾引导" v={rewrite.cta} />
+                {kept.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">保留爆点：</span>
+                    {kept.map((k, i) => (
+                      <span
+                        key={i}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
+                      >
+                        {k}
+                      </span>
                     ))}
-                  </ul>
+                  </div>
+                )}
+                {tags.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">标签：</span>
+                    {tags.map((t, i) => (
+                      <span
+                        key={i}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[10px]"
+                      >
+                        {t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {data.transcript && (
+                  <div className="mt-1 flex flex-wrap gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 text-[11px]"
+                      onClick={() => {
+                        const transcript = data.transcript;
+                        if (transcript)
+                          void copyRewrite(transcript, "转写文案");
+                      }}
+                    >
+                      <LuCopy className="size-3.5" />
+                      复制转写文案
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 text-[11px]"
+                      onClick={() =>
+                        void exportSrt({
+                          lang: "en",
+                          rewrite: data.rewrite,
+                          transcript: data.transcript,
+                          segments: data.transcriptSegments,
+                          title: data.title,
+                        })
+                      }
+                    >
+                      <LuFileDown className="size-3.5" />
+                      导出英文字幕(SRT)
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 text-[11px]"
+                      onClick={() =>
+                        void exportSrt({
+                          lang: "zh",
+                          rewrite: data.rewrite,
+                          transcript: data.transcript,
+                          segments: data.transcriptSegments,
+                          title: data.title,
+                        })
+                      }
+                    >
+                      <LuFileDown className="size-3.5" />
+                      导出中文字幕(SRT)
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </Section>
+
+            <Section title="AI 打分与改进建议" tone="amber">
+              {scoreVal === undefined && dimensions.length === 0 ? (
+                <Empty />
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={cn("text-2xl font-bold", scoreColor(scoreVal))}
+                    >
+                      {scoreVal ?? "—"}
+                    </span>
+                    {typeof score.level === "string" && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        {score.level}
+                      </Badge>
+                    )}
+                  </div>
+                  {typeof score.summary === "string" &&
+                    score.summary !== "" && (
+                      <p className="text-muted-foreground">{score.summary}</p>
+                    )}
+                  {dimensions.length > 0 && (
+                    <div className="space-y-2">
+                      {dimensions.map((d, i) => {
+                        const ds =
+                          typeof d.score === "number" ? (d.score as number) : 0;
+                        return (
+                          <div key={i} className="space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span>{String(d.name ?? "")}</span>
+                              <span
+                                className={cn("font-medium", scoreColor(ds))}
+                              >
+                                {ds}
+                              </span>
+                            </div>
+                            <Progress value={ds} className="h-1.5" />
+                            {typeof d.comment === "string" &&
+                              d.comment !== "" && (
+                                <div className="text-[10px] text-muted-foreground">
+                                  {d.comment}
+                                </div>
+                              )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {suggestions.length > 0 && (
+                    <div>
+                      <div className="mb-1 text-muted-foreground">
+                        改进建议：
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4">
+                        {suggestions.map((s, i) => (
+                          <li key={i}>{s}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          )}
-        </Section>
+            </Section>
+          </div>
+        </div>
       </div>
     </details>
   );
 }
+/** 洗稿成果报告 Markdown 渲染：标题层级分明、表格带边框、加粗重点高亮。 */
+function ReportMarkdown({ content }: { content: string }) {
+  return (
+    <div className="break-words text-xs">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          p: ({ children }) => (
+            <p className="my-1.5 leading-relaxed first:mt-0 last:mb-0">
+              {children}
+            </p>
+          ),
+          strong: ({ children }) => (
+            <strong className="rounded-sm bg-amber-100 px-0.5 font-semibold text-foreground dark:bg-amber-500/20">
+              {children}
+            </strong>
+          ),
+          ul: ({ children }) => (
+            <ul className="my-1.5 list-disc space-y-1 pl-4">{children}</ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="my-1.5 list-decimal space-y-1 pl-4">{children}</ol>
+          ),
+          li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+          h1: ({ children }) => (
+            <h1 className="mt-1 mb-2 border-b border-border pb-1.5 text-base font-bold tracking-wide first:mt-0">
+              {children}
+            </h1>
+          ),
+          h2: ({ children }) => (
+            <h2 className="mt-3 mb-1.5 flex items-center gap-1.5 text-sm font-bold text-primary first:mt-0">
+              <span className="inline-block h-3.5 w-1 rounded bg-primary" />
+              {children}
+            </h2>
+          ),
+          h3: ({ children }) => (
+            <h3 className="mt-2 mb-1 text-xs font-semibold">{children}</h3>
+          ),
+          h4: ({ children }) => (
+            <h4 className="mt-2 mb-1 text-xs font-semibold text-muted-foreground">
+              {children}
+            </h4>
+          ),
+          table: ({ children }) => (
+            <div className="my-2 overflow-x-auto">
+              <table className="w-full border-collapse text-[11px]">
+                {children}
+              </table>
+            </div>
+          ),
+          thead: ({ children }) => (
+            <thead className="bg-muted/60">{children}</thead>
+          ),
+          th: ({ children }) => (
+            <th className="border border-border px-2 py-1 text-left font-semibold">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="border border-border px-2 py-1 align-top leading-relaxed">
+              {children}
+            </td>
+          ),
+          tr: ({ children }) => (
+            <tr className="even:bg-muted/20">{children}</tr>
+          ),
+          code: ({ className, children }) =>
+            className ? (
+              <code className={className}>{children}</code>
+            ) : (
+              <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                {children}
+              </code>
+            ),
+          pre: ({ children }) => (
+            <pre className="my-1.5 overflow-x-auto rounded-md bg-muted/60 p-2 text-[11px] [&_code]:bg-transparent [&_code]:p-0">
+              {children}
+            </pre>
+          ),
+          a: ({ children, href }) => (
+            <a
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              className="text-primary break-all underline"
+            >
+              {children}
+            </a>
+          ),
+          blockquote: ({ children }) => (
+            <blockquote className="my-2 border-l-2 border-primary/50 bg-muted/30 py-1 pl-2.5 text-muted-foreground">
+              {children}
+            </blockquote>
+          ),
+          hr: () => <hr className="my-2.5 border-border" />,
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
 function Section({
   title,
   tone,

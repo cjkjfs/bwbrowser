@@ -2264,6 +2264,15 @@ const TaskRow = memo(function TaskRow({
     return `${Math.floor(seconds / 3600)} 时 ${Math.floor((seconds % 3600) / 60)} 分`;
   };
 
+  /** 播放/点赞/评论数缩写显示（12345 → 1.2万）。 */
+  const formatCountShort = (n: number | null | undefined) => {
+    if (n === null || n === undefined || n <= 0) return null;
+    if (n >= 100000000)
+      return `${(n / 100000000).toFixed(1).replace(/\.0$/, "")}亿`;
+    if (n >= 10000) return `${(n / 10000).toFixed(1).replace(/\.0$/, "")}万`;
+    return n.toLocaleString("en-US");
+  };
+
   const remaining =
     task.total > task.downloaded ? task.total - task.downloaded : 0;
 
@@ -2354,6 +2363,24 @@ const TaskRow = memo(function TaskRow({
                 <StatusIcon className="w-3 h-3 mr-0.5" />
                 {config.label}
               </Badge>
+              {task.status === "completed" && task.url && (
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 flex items-center gap-1 text-left text-xs text-muted-foreground hover:text-primary transition-colors"
+                  title={`打开视频链接：${task.url}（点击复制）`}
+                  onClick={() => {
+                    void navigator.clipboard
+                      .writeText(task.url)
+                      .then(() => toast.success("视频链接已复制"))
+                      .catch(() => {
+                        window.open(task.url, "_blank");
+                      });
+                  }}
+                >
+                  <LuLink className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{task.url}</span>
+                </button>
+              )}
               {task.speed_text && task.status === "downloading" && (
                 <span className="text-xs text-muted-foreground shrink-0">
                   {task.speed_text}
@@ -2462,6 +2489,21 @@ const TaskRow = memo(function TaskRow({
             <div className="flex items-center gap-4 text-xs text-muted-foreground">
               {task.total > 0 && <span>{formatSize(task.total)}</span>}
               {task.resolution && <span>{task.resolution}</span>}
+              {formatCountShort(task.view_count) && (
+                <span title="下载时的播放量">
+                  ▶ {formatCountShort(task.view_count)}
+                </span>
+              )}
+              {formatCountShort(task.like_count) && (
+                <span title="下载时的点赞数">
+                  👍 {formatCountShort(task.like_count)}
+                </span>
+              )}
+              {formatCountShort(task.comment_count) && (
+                <span title="下载时的评论数">
+                  💬 {formatCountShort(task.comment_count)}
+                </span>
+              )}
               {task.peak_speed_text && <span>峰值 {task.peak_speed_text}</span>}
               {task.started_at && task.finished_at && (
                 <span>

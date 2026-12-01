@@ -377,7 +377,8 @@ async fn ensure_model<R: tauri::Runtime>(
     },
   );
 
-  let response = direct_client().get(url)
+  let response = direct_client()
+    .get(url)
     .send()
     .await
     .map_err(|e| format!("模型下载请求失败: {e}"))?;
@@ -1440,7 +1441,8 @@ pub async fn video_matcher_download_model(
       },
     );
 
-    let response = direct_client().get(&url)
+    let response = direct_client()
+      .get(&url)
       .send()
       .await
       .map_err(|e| format!("下载请求失败: {e}"))?;

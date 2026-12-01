@@ -133,3 +133,6 @@ test-output.txt
 /_*.tgz
 /_pull/
 /__pycache__/
+
+# Windows reserved device-name file accidentally created (cannot delete via normal APIs)
+/nul

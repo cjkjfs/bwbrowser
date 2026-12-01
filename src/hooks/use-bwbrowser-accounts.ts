@@ -20,6 +20,12 @@ export interface BwbrowserAccount {
   platform?: string;
   /** YouTube 频道 ID（UC 开头），编辑账号可修改 */
   channel_id?: string;
+  /** 支付信息（2026-12-01，网页后台编辑详情同款）：detail 接口下发，编辑账号维护 */
+  adsense_email?: string;
+  adsense_pub_id?: string;
+  paypal_email?: string;
+  /** 支付宝 ID（API 调用标识）；列表接口与 detail 均下发，列表「支付信息」列显示 */
+  alipay_id?: string;
   tags?: string;
   tags_list?: string[];
   category?: string;
@@ -619,7 +625,18 @@ export function useBwbrowserAccounts(
       .map((id) => detailById.get(id))
       .filter((a): a is BwbrowserAccount => Boolean(a));
     const pinnedSet = new Set(pinnedIds);
-    return [...pinnedRows, ...accounts.filter((a) => !pinnedSet.has(a.id))];
+    return [
+      ...pinnedRows,
+      // 多母 VP 附加行不参与置顶 id 去重（2026-12-01）：按 id 一刀切会把置顶
+      // 子账号挂在第 2/3 个母账号展开区的附加行也吃掉，造成「子账号显示不全」
+      // （如置顶 sqyacmyxgs 在 Callingdavitmungro / c0636403510 展开区都应可见）。
+      // VP 行带 virtual_parent 标记，只在母账号展开区内渲染，不会与顶部置顶行重复。
+      ...accounts.filter(
+        (a) =>
+          !pinnedSet.has(a.id) ||
+          (a.virtual_parent != null && a.virtual_parent > 0),
+      ),
+    ];
   }, [accounts, pinnedAccounts, pinnedIds]);
 
   return {

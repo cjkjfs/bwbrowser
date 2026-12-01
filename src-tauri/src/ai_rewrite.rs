@@ -72,6 +72,18 @@ pub struct AiCredentials {
   pub translate: AiEndpointConfig,
   #[serde(default)]
   pub prompts: AiPrompts,
+  /// 本地优先转写（公司级云端开关：enabled + 模型档位）
+  #[serde(default)]
+  pub local_asr: LocalAsrCloudCfg,
+}
+
+/// 云端同步的本地转写偏好（公司级开关与模型档位；语言等机器细节仍在本地文件）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalAsrCloudCfg {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_local_asr_model")]
+  pub model: String,
 }
 
 /// 可编辑的接口配置（与服务器后台「AI 接口配置」同一份数据，双向同步）。
@@ -84,6 +96,8 @@ pub struct AiApiConfig {
   pub llm: AiEndpointConfig,
   #[serde(default)]
   pub translate: AiEndpointConfig,
+  #[serde(default)]
+  pub local_asr: LocalAsrCloudCfg,
 }
 
 // ============================================================
@@ -206,7 +220,8 @@ pub fn ai_rewrite_stop() -> Result<Value, String> {
 }
 
 // ============================================================
-// 本地 ASR（faster-whisper）配置：机器级偏好，存本地不上云
+// 本地 ASR（faster-whisper）：仅 AI 助手视频分析旁白转写仍在用；
+// 洗稿流水线已统一走云端 ASR。配置机器级，存本地不上云。
 // ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,21 +331,6 @@ pub(crate) fn local_python_path() -> String {
     .unwrap_or_else(|| "python".to_string())
 }
 
-/// 模型缓存探测脚本：local_files_only 快照探测，缓存不全即视为未下载，不触发网络。
-const LOCAL_MODEL_CHECK_PY: &str = r#"import sys, json
-
-def out(obj):
-    print(json.dumps(obj, ensure_ascii=False), flush=True)
-
-model = sys.argv[1]
-try:
-    from huggingface_hub import snapshot_download
-    snapshot_download("Systran/faster-whisper-" + model, local_files_only=True)
-    out({"cached": True})
-except Exception:
-    out({"cached": False})
-"#;
-
 /// 模型预下载脚本：与转录脚本同一套 tqdm 钩子思路，把 HF 下载进度
 /// （百分比/字节/平滑速度）按 JSON 行打到 stdout，下载本体走 download_model。
 const LOCAL_MODEL_DOWNLOAD_PY: &str = r#"import sys, json, time
@@ -408,40 +408,65 @@ out({"type": "done", "path": str(path)})
 "#;
 
 /// 检查本地模型是否已下载到 HF 缓存（结果供设置页展示「已下载/下载」按钮态）。
+/// 纯 Rust 文件级探测，不 spawn Python：snapshots 目录存在 + model.bin 已就位 +
+/// blobs 无 .incomplete 残片即视为完整。不依赖 huggingface_hub 的快照完整性
+/// 判定（新版会把缺 .gitattributes/README 等无关推理的元数据也判为不完整，
+/// 导致权重明明已下载却永远显示「未下载」）。
+fn hf_hub_cache_dir() -> Option<PathBuf> {
+  if let Ok(v) = std::env::var("HF_HUB_CACHE") {
+    if !v.trim().is_empty() {
+      return Some(PathBuf::from(v));
+    }
+  }
+  if let Ok(v) = std::env::var("HF_HOME") {
+    if !v.trim().is_empty() {
+      return Some(PathBuf::from(v).join("hub"));
+    }
+  }
+  dirs::home_dir().map(|h| h.join(".cache").join("huggingface").join("hub"))
+}
+
+fn local_model_cached(model: &str) -> bool {
+  if !LOCAL_ASR_MODEL_IDS.contains(&model) {
+    return false;
+  }
+  let Some(cache) = hf_hub_cache_dir() else {
+    return false;
+  };
+  let repo = cache.join(format!("models--Systran--faster-whisper-{model}"));
+  let snapshots = repo.join("snapshots");
+  let Ok(entries) = std::fs::read_dir(&snapshots) else {
+    return false;
+  };
+  for entry in entries.flatten() {
+    let snap = entry.path();
+    if !snap.join("model.bin").exists() {
+      continue;
+    }
+    // blobs 里还有 .incomplete 残片 = 权重没下完整
+    let blobs = repo.join("blobs");
+    if let Ok(files) = std::fs::read_dir(&blobs) {
+      let has_incomplete = files.flatten().any(|f| {
+        f.file_name().to_string_lossy().ends_with(".incomplete")
+      });
+      if has_incomplete {
+        continue;
+      }
+    }
+    return true;
+  }
+  false
+}
+
 #[tauri::command]
 pub async fn ai_rewrite_check_local_model(model: String) -> Result<Value, String> {
   if !LOCAL_ASR_MODEL_IDS.contains(&model.as_str()) {
     return Err(format!("不支持的模型：{model}"));
   }
-  use tokio::io::AsyncWriteExt;
-
-  let python = local_python_path();
-  let mut cmd = tokio::process::Command::new(&python);
-  cmd
-    .arg("-")
-    .arg(&model)
-    .env("PYTHONIOENCODING", "utf-8")
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-  let mut child = cmd
-    .spawn()
-    .map_err(|e| format!("启动 Python（{python}）失败：{e}；请在设置里填写正确的 Python 路径"))?;
-  if let Some(mut stdin) = child.stdin.take() {
-    let _ = stdin.write_all(LOCAL_MODEL_CHECK_PY.as_bytes()).await;
-  }
-  let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+  let cached = tokio::task::spawn_blocking(move || local_model_cached(&model))
     .await
-    .map_err(|_| "检查模型缓存超时".to_string())?
-    .map_err(|e| format!("检查模型缓存失败：{e}"))?;
-  for line in String::from_utf8_lossy(&output.stdout).lines().rev() {
-    if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-      if v.get("cached").is_some() {
-        return Ok(v);
-      }
-    }
-  }
-  Ok(json!({ "cached": false }))
+    .unwrap_or(false);
+  Ok(json!({ "cached": cached }))
 }
 
 /// 模型预下载：spawn 后台任务拉全量模型文件，命令立即返回；
@@ -1071,6 +1096,10 @@ pub(crate) async fn resolve_proxy_url(p: &AiProxyConfig) -> Result<Option<String
   }
 }
 
+// ============================================================
+// 管理器
+// ============================================================
+
 impl AiRewriteManager {
   pub fn new() -> Self {
     let client = Client::builder()
@@ -1252,6 +1281,7 @@ impl AiRewriteManager {
                 "asr": cfg.asr,
                 "llm": cfg.llm,
                 "translate": cfg.translate,
+                "local_asr": cfg.local_asr,
             }
         }),
       )
@@ -1365,6 +1395,31 @@ fn extract_json(text: &str) -> Option<Value> {
     }
   }
   None
+}
+
+/// 洗稿结果结构校验：必须是对象且 hook 或 body 非空。
+/// 拦截模型偶发的 [0]、[] 等垃圾输出（合法 JSON 但毫无意义），避免假成功。
+fn validate_rewrite_json(v: &Value) -> Result<(), String> {
+  if !v.is_object() {
+    return Err(format!(
+      "洗稿结果不是有效的文案对象（模型异常输出）：{}",
+      truncate(&serde_json::to_string(v).unwrap_or_default(), 120)
+    ));
+  }
+  let hook = v.get("hook").and_then(|x| x.as_str()).unwrap_or("").trim();
+  let body_len = match v.get("body") {
+    Some(Value::Array(a)) => a
+      .iter()
+      .filter_map(|x| x.as_str())
+      .map(|s| s.trim().chars().count())
+      .sum::<usize>(),
+    Some(Value::String(s)) => s.trim().chars().count(),
+    _ => 0,
+  };
+  if hook.is_empty() && body_len == 0 {
+    return Err("洗稿结果缺少 hook 与 body（模型异常输出），请重试".to_string());
+  }
+  Ok(())
 }
 
 /// 严格解析，只接受对象或数组（拒绝裸字符串/数字）。
@@ -1548,6 +1603,51 @@ fn url_task_key(url: &str) -> String {
 }
 
 /// 从链接推断平台（youtube / tiktok / douyin）；识别不出返回空串。
+/// 平台展示名（提示词用）。
+fn platform_display_name(platform: &str) -> &'static str {
+  match platform {
+    "tiktok" | "douyin" => "抖音/TikTok",
+    "youtube" => "YouTube",
+    "local" => "本地视频",
+    "manual" => "粘贴文案",
+    _ => "未指定平台",
+  }
+}
+
+/// 平台差异化爆点判定标准（分析步骤用）：不同平台流量分发逻辑不同，爆点标准必须区别开。
+fn platform_analysis_note(platform: &str) -> String {
+  let criteria = match platform {
+    "tiktok" | "douyin" => "黄金前3秒钩子是生死线（信息流刷到即划走）；完播率/重播率权重最高；爆点=强情绪冲击、即时反转、争议话题（驱动评论区讨论）、视觉奇观、强身份代入；节奏必须快，铺垫超过10秒即大量流失；结尾需引导互动。",
+    "youtube" => "前30秒留存钩子与完整叙事结构并重；观众预期更长内容、铺垫容忍度高，可章节式推进、悬念跨段维持；爆点=信息增量、深度拆解、独家视角；标题决定点击率。",
+    _ => "平台未知，按通用短视频网感标准判定：前3秒钩子、情绪张力、反转密度、口语节奏。",
+  };
+  format!(
+    "【平台爆点判定标准】本视频来自平台「{}」。{} 分析时请严格按该平台的流量逻辑判定爆点与结构，points 中需说明「为什么在这个平台能爆」。",
+    platform_display_name(platform),
+    criteria
+  )
+}
+
+/// 平台风格一句话（洗稿/打分上下文用）；未知平台返回空串（不注入）。
+fn platform_style_note(platform: &str) -> String {
+  match platform {
+    "tiktok" | "douyin" => "抖音/TikTok：黄金3秒强钩子、快节奏、完播率导向、强情绪冲击、结尾引导互动".to_string(),
+    "youtube" => "YouTube：30秒内留住人、完整叙事、信息增量、章节式悬念推进".to_string(),
+    _ => String::new(),
+  }
+}
+
+/// 打分 8 维病毒框架追加段（与服务端 lib 保持一致；客户端路径此前缺失）。
+fn score_eight_dim_note() -> String {
+  "\n\n【补充评分要求（最高优先级）】\n在按提示词评分维度输出的同时，dimensions 数组必须额外并列加入以下 8 个病毒传播维度，逐项打分（0-100）：\n1. hook 钩子强度：前3秒能否让人停止滑动（悬念/冲突/反常识开场）\n2. emotion 情绪峰值：是否激发强烈情绪（愤怒/意难平/爽/好奇/共鸣）且持续有起伏\n3. conflict 观点冲突：是否包含争议性观点、立场对撞或「多数人不知道」的信息差\n4. twist 反转揭示：是否有预期违背、信息后置的揭示时刻，出现位置是否合理\n5. quote 金句密度：是否存在可截取传播、可直接引用的记忆点句子\n6. climax 故事高潮：叙事张力是否有明确爬升与顶点，收尾是否接住\n7. utility 实用价值：观众能否获得可转述的谈资/知识/情绪价值\n8. originality 原创度：与常见同类文案的差异化程度，是否摆脱模板腔\ndimensions 数组最终 = 提示词要求的全部维度 + 上述 8 维，一个都不能少。总分由你综合权衡，但任一维度低于 40 分时总分不得高于 69。".to_string()
+}
+
+/// 洗稿输出追加段：要求模型额外产出一份 Markdown 汇报文档（report_markdown 字段），
+/// 前端详情页按「报告」样式渲染（大标题带小字、加粗重点、表格）。不改动用户自定义提示词。
+fn rewrite_report_note() -> String {
+  "\n\n【输出要求补充：汇报文档（最高优先级，除 JSON 外必须额外给出）】\n除按提示词要求输出 JSON 结构外，JSON 内必须额外包含一个字段 \"report_markdown\"（字符串，内容为 Markdown 文档）。该文档是给运营人员看的「洗稿成果汇报」，像工作汇报一样分区块呈现，要求：\n1. 开头一级标题：# 洗稿成果报告，随后一行小字引用（> 开头）说明本次洗稿策略一句话。\n2. 用二级标题（##）分区块，至少包含：## 新稿速览、## 爆点拆解、## 结构对照、## 发布建议。\n3. 「新稿速览」：新标题加粗呈现，hook/正文要点用列表，重点词句用 **加粗** 标出（画重点）。\n4. 「爆点拆解」：表格呈现——列头为 | 爆点 | 类型 | 原稿依据 | 用在哪 |，每行一个爆点；类型取 悬念/反转/情绪/信息差/爽点。\n5. 「结构对照」：表格呈现——列头为 | 段落 | 原稿结构 | 新稿结构 | 变化 |，覆盖开头/铺垫/反转/高潮/收尾。\n6. 「发布建议」：建议发布平台与时长、标签（tags 原样列出）、注意事项，用列表。\n7. Markdown 语法必须严格正确：表格用 | 分隔且含表头分隔行（|---|），加粗用成对 **，禁止使用 HTML 标签。\n8. 汇报中所有内容必须来自 JSON 各字段与原稿事实，禁止编造；语言与文案一致（原文英语则报告用英语，中文则中文）。".to_string()
+}
+
 /// 粘贴链接等来源不带 platform 字段，补拉实时数据前用它兜底。
 fn infer_platform_from_url(url: &str) -> String {
   let lower = url.to_lowercase();
@@ -1695,7 +1795,7 @@ fn format_api_error(label: &str, v: &Value, raw: &str, http_status: u16) -> Stri
     };
   }
   format!(
-    "{label} 未返回内容（HTTP {http_status}）：{}",
+    "{label} 未返回内容（HTTP {http_status}）——模型把结果写进了思考区但没给出正文，或输出被限长截断；可尝试换非推理模型或调大 max_tokens。响应片段：{}",
     truncate(raw, 200)
   )
 }
@@ -1716,7 +1816,8 @@ async fn asr_transcribe(
     format!("{base}/audio/transcriptions")
   };
 
-  let mut builder = Client::builder().timeout(std::time::Duration::from_secs(300));
+  // ASR 长音频（10 分钟+）转写也可能超 5 分钟，与 LLM 同步放宽
+  let mut builder = Client::builder().timeout(std::time::Duration::from_secs(900));
   if let Some(px) = resolve_proxy_url(&cfg.proxy).await? {
     builder = builder.proxy(reqwest::Proxy::all(&px).map_err(|e| format!("代理配置无效：{e}"))?);
   } else {
@@ -2177,7 +2278,9 @@ async fn llm_chat(
     );
   }
 
-  let mut builder = Client::builder().timeout(std::time::Duration::from_secs(300));
+  // 900 秒：group/group 随机池会路由到推理模型（Doubao-Seed-2.1-Pro 等），
+  // 思考 + 生成 10 分钟长文案的非流式请求实测可超 5 分钟，300s 必超时
+  let mut builder = Client::builder().timeout(std::time::Duration::from_secs(900));
   if let Some(px) = resolve_proxy_url(&cfg.proxy).await? {
     builder = builder.proxy(reqwest::Proxy::all(&px).map_err(|e| format!("代理配置无效：{e}"))?);
   } else {
@@ -2197,7 +2300,8 @@ async fn llm_chat(
       };
       let body = json!({
           "model": cfg.model,
-          "max_tokens": 8192,
+          // 16384：推理模型思考消耗计入输出预算，8192 会在洗稿长 JSON 中途截断
+          "max_tokens": 16384,
           "temperature": 0.7,
           "system": system_prompt,
           "messages": [{ "role": "user", "content": user_content }],
@@ -2219,7 +2323,7 @@ async fn llm_chat(
       let body = json!({
           "system_instruction": { "parts": [{ "text": system_prompt }] },
           "contents": [{ "role": "user", "parts": [{ "text": user_content }] }],
-          "generationConfig": { "temperature": 0.7, "maxOutputTokens": 8192 },
+          "generationConfig": { "temperature": 0.7, "maxOutputTokens": 16384 },
       });
       client.post(&url).json(&body).send().await
     }
@@ -2232,7 +2336,8 @@ async fn llm_chat(
       let body = json!({
           "model": cfg.model,
           "temperature": 0.7,
-          "max_tokens": 8192,
+          // 16384：推理模型思考消耗计入输出预算，8192 会在洗稿长 JSON 中途截断
+          "max_tokens": 16384,
           "messages": [
               { "role": "system", "content": system_prompt },
               { "role": "user", "content": user_content },
@@ -2277,6 +2382,20 @@ async fn llm_chat(
   }
   .to_string();
   if content.trim().is_empty() {
+    // 推理模型兜底：content 为 null 时答案可能整段落在 reasoning_content（思考区），
+    // 且思考区末尾常带最终 JSON。提取其中首个平衡的 JSON 片段救回结果。
+    if let Some(rc) = v
+      .pointer("/choices/0/message/reasoning_content")
+      .and_then(|c| c.as_str())
+      .filter(|s| !s.trim().is_empty())
+    {
+      if let Some(j) = extract_json(rc) {
+        log::warn!("[ai_rewrite] message.content 为空，已从 reasoning_content 兜底提取 JSON（finish_reason={:?}）",
+          v.pointer("/choices/0/finish_reason").and_then(|f| f.as_str()).unwrap_or("?"));
+        let usage = v.get("usage").cloned().unwrap_or(json!({}));
+        return Ok((serde_json::to_string(&j).unwrap_or_default(), usage));
+      }
+    }
     return Err(format_api_error("LLM", &v, &text, status.as_u16()));
   }
 
@@ -2512,6 +2631,22 @@ async fn process_video(
   } else {
     video_id.clone()
   };
+
+  // ── 纯文案洗稿模式 ─────────────────────────────────────────────
+  // 用户提供现成文案（如剪映识别的字幕），跳过查重/下载/转写全链路，
+  // 直接进入分析 → 洗稿 → 打分。转写上报带 asr_manual=1（服务端标记人工转写）。
+  let provided_text = video
+    .get("provided_text")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  if !provided_text.is_empty() {
+    return process_provided_text_video(
+      app, video, &provided_text, creds, index, total,
+    )
+    .await;
+  }
 
   let emit = |stage: &str, percent: u32, message: &str, speed: &str| {
     if crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id() != owner_uid {
@@ -3015,6 +3150,50 @@ async fn process_video(
     }));
   }
 
+  // 2.5) yt-dlp 元信息探测（播放量/点赞/评论/时长/分辨率/上传时间/作者），
+  //      推给前端展示在任务条目链接下方；失败降级不阻塞。转录模式也拉（展示用）。
+  let video_meta: Option<Value> = if is_local || source_url.starts_with("text://") {
+    None
+  } else {
+    emit("download", 3, "获取视频信息", "");
+    match crate::video_downloader::fetch_video_meta(app, &source_url, &workdir).await
+    {
+      Some(meta) => {
+        log("info", "视频信息已获取（播放量/时长/分辨率等，展示在链接下方）");
+        Some(meta)
+      }
+      None => {
+        log("debug", "视频信息拉取失败（跳过展示，不影响流程）");
+        None
+      }
+    }
+  };
+  if let Some(meta) = &video_meta {
+    content("video_meta", meta.clone());
+  }
+  // meta 的播放量可作 live_stats 的兜底（cron 补拉失败时仍有数据展示）
+  let live_stats = match live_stats {
+    Some((pc, ct)) if pc > 0 => Some((pc, ct)),
+    _ => {
+      let mc = video_meta
+        .as_ref()
+        .and_then(|m| m.get("view_count"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+      if mc > 0 {
+        let mct = video_meta
+          .as_ref()
+          .and_then(|m| m.get("upload_date"))
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        Some((mc, mct))
+      } else {
+        live_stats
+      }
+    }
+  };
+
   // 3) 爆点分析（实时补拉到的播放量/发布时间一并交给模型做重点判断）
   emit("analyze", 45, "正在分析爆点", "");
   log(
@@ -3041,7 +3220,8 @@ async fn process_video(
     String::new()
   };
   let analyze_input = format!(
-    "{analyze_input}\n\n【输出要求补充】除按提示词要求的 JSON 结构输出外，请额外包含三个字段：\"work\"（作品名，从标题与文案识别，如动漫/影视剧名；无法判断则为空字符串）与 \"episode\"（集数，数字）。集数识别要点：从标题、话题标签、文案开头找 EP12、Episode 5、S3E5、第12集、第十二话、12集 等写法；系列连载的续集解说（如「接着上一集」）但未标明具体集数时填 0。前两个字段用于同作品同集的历史记录归档，务必尽力识别。\"authorship\"（来源倾向判断，对象）：仅依据文案写作特征猜测原稿更像 AI 生成/洗稿还是人工写作——\"verdict\" 取 \"ai\"（AI 痕迹偏重）、\"human\"（人工痕迹偏重）、\"unclear\"（无法判断）三选一；\"reasons\" 为 2-4 条字符串依据，须引用文案中的具体特征（如：结构过于工整、句长均匀、叙事高度模板化 → AI 痕迹；口语跳针、节奏不均、细节琐碎不服务主线 → 人工痕迹）。注意：本输入是语音转写稿，语气词等口语现象本身不代表人工写作，重点看结构工整度与模板化程度；这是概率倾向不是检测结论，特征不足时必须选 \"unclear\"，禁止编造。{ep_note}"
+    "{analyze_input}\n\n{}\n\n【输出要求补充】除按提示词要求的 JSON 结构输出外，请额外包含三个字段：\"work\"（作品名，从标题与文案识别，如动漫/影视剧名；无法判断则为空字符串）与 \"episode\"（集数，数字）。集数识别要点：从标题、话题标签、文案开头找 EP12、Episode 5、S3E5、第12集、第十二话、12集 等写法；系列连载的续集解说（如「接着上一集」）但未标明具体集数时填 0。前两个字段用于同作品同集的历史记录归档，务必尽力识别。\"authorship\"（来源倾向判断，对象）：仅依据文案写作特征猜测原稿更像 AI 生成/洗稿还是人工写作——\"verdict\" 取 \"ai\"（AI 痕迹偏重）、\"human\"（人工痕迹偏重）、\"unclear\"（无法判断）三选一；\"reasons\" 为 2-4 条字符串依据，须引用文案中的具体特征（如：结构过于工整、句长均匀、叙事高度模板化 → AI 痕迹；口语跳针、节奏不均、细节琐碎不服务主线 → 人工痕迹）。注意：本输入是语音转写稿，语气词等口语现象本身不代表人工写作，重点看结构工整度与模板化程度；这是概率倾向不是检测结论，特征不足时必须选 \"unclear\"，禁止编造。{ep_note}",
+    platform_analysis_note(&platform)
   );
   let (analyze_raw, analyze_usage) =
     llm_chat(&creds.llm, &creds.prompts.analyze, &analyze_input).await?;
@@ -3083,7 +3263,7 @@ async fn process_video(
   log("info", "开始生成洗稿文案…");
 
   // 洗稿前拉取「爆款网感参考」（同作品同集 → 作品记忆 → 同赛道 → 跨赛道 → 兜底）；失败降级不阻塞
-  let (ref_label, ref_text, ref_detail) = fetch_points_reference(&analyze_json)
+  let (ref_label, ref_text, ref_detail) = fetch_points_reference(&analyze_json, &platform)
     .await
     .unwrap_or_default();
   if ref_label.is_empty() {
@@ -3097,20 +3277,28 @@ async fn process_video(
   }
 
   let analysis_text = serde_json::to_string_pretty(&analyze_json).unwrap_or_default();
+  let plat_style = platform_style_note(&platform);
+  let plat_block = if plat_style.is_empty() {
+    String::new()
+  } else {
+    format!("【目标平台】{}（{}）\n\n", platform_display_name(&platform), plat_style)
+  };
   let borrowed_note = if ref_text.is_empty() {
     String::new()
   } else {
     "\n\n【输出要求补充】除按提示词要求的 JSON 结构输出外，请额外包含字段 \"borrowed\"（字符串数组，3-6 条）：逐条说明本文借鉴了哪些网感点、用在哪里，格式如「借鉴同赛道第2条的开头悬念钩子，用于本文前3秒」。仅依据上方【爆款网感参考】作答，禁止编造。".to_string()
   };
   let rewrite_input = if ref_text.is_empty() {
-    format!("【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
+    format!("{plat_block}【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
   } else {
-    format!("{ref_text}\n\n【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
-  } + borrowed_note.as_str();
+    format!("{ref_text}\n\n{plat_block}【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
+  } + borrowed_note.as_str()
+    + &rewrite_report_note();
   let (rewrite_raw, rewrite_usage) =
     llm_chat(&creds.llm, &creds.prompts.rewrite, &rewrite_input).await?;
   let rewrite_json = extract_json(&rewrite_raw)
     .ok_or_else(|| format!("洗稿结果不是合法 JSON：{}", truncate(&rewrite_raw, 200)))?;
+  validate_rewrite_json(&rewrite_json)?;
   log("info", "洗稿文案生成完成");
   emit("rewrite", 80, "洗稿完成", "");
   content("rewrite", rewrite_json.clone());
@@ -3127,7 +3315,8 @@ async fn process_video(
   // 5) 打分
   emit("score", 84, "正在打分", "");
   log("info", "开始文案打分…");
-  let score_input = serde_json::to_string_pretty(&rewrite_json).unwrap_or_default();
+  let score_input = serde_json::to_string_pretty(&rewrite_json).unwrap_or_default()
+    + &score_eight_dim_note();
   let (score_raw, score_usage) = llm_chat(&creds.llm, &creds.prompts.score, &score_input).await?;
   let score_json = extract_json(&score_raw)
     .ok_or_else(|| format!("打分结果不是合法 JSON：{}", truncate(&score_raw, 200)))?;
@@ -3180,10 +3369,317 @@ async fn process_video(
       }
     }
   }
+  // yt-dlp 元信息随成果归档（前端任务条目展示在链接下方；历史任务重开仍可见）
+  if let Some(meta) = video_meta {
+    if let Value::Object(ref mut m) = result {
+      m.insert("video_meta".to_string(), meta);
+    }
+  }
   Ok(result)
 }
 
-/// 播放量格式化：2870000 → "287 万"，120000000 → "1.2 亿"。
+/// 纯文案洗稿：用户提供现成文案（剪映识别字幕等），跳过查重/下载/转写，
+/// 直接走 中文翻译(如需) → 爆点分析 → 洗稿 → 打分 全流程。
+/// 转写上报带 asr_manual=1（服务端标记人工转写，不重复计费转写步）。
+#[allow(clippy::too_many_lines)]
+async fn process_provided_text_video(
+  app: &tauri::AppHandle<impl tauri::Runtime>,
+  video: &Value,
+  provided_text: &str,
+  creds: &AiCredentials,
+  index: usize,
+  total: usize,
+) -> Result<Value, String> {
+  use tauri::Emitter;
+
+  let owner_uid = crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id();
+  let video_id = video
+    .get("video_id")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  let title = video
+    .get("title")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  let mut identity = video_identity(video);
+  let source_url = identity["source_url"].as_str().unwrap_or("").to_string();
+  if identity["platform"].as_str().unwrap_or("").is_empty() {
+    identity["platform"] = json!("manual");
+  }
+  let platform = identity["platform"].as_str().unwrap_or("").to_string();
+  // 文案模式任务 key：内容 hash（同一份文案复用同一任务目录）
+  let task_key = if video_id.is_empty() {
+    url_task_key(&format!("text::{provided_text}"))
+  } else {
+    video_id.clone()
+  };
+
+  let emit = |stage: &str, percent: u32, message: &str, speed: &str| {
+    if crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id() != owner_uid {
+      return;
+    }
+    let payload = json!({
+        "task_key": task_key,
+        "index": index,
+        "total": total,
+        "video_id": video_id,
+        "title": title,
+        "source_url": source_url,
+        "platform": platform,
+        "stage": stage,
+        "percent": percent,
+        "message": message,
+        "speed_text": speed,
+    });
+    tokio::spawn(track_running(payload.clone()));
+    let _ = app.emit("ai-rewrite:progress", payload);
+  };
+  let log = |level: &str, message: &str| {
+    if crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id() != owner_uid {
+      return;
+    }
+    let _ = app.emit(
+      "ai-rewrite:log",
+      json!({
+          "task_key": task_key,
+          "index": index,
+          "total": total,
+          "video_id": video_id,
+          "title": title,
+          "source_url": source_url,
+          "level": level,
+          "message": message,
+          "time": now_hms(),
+      }),
+    );
+  };
+  let content = |field: &str, value: Value| {
+    if crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id() != owner_uid {
+      return;
+    }
+    let _ = app.emit(
+      "ai-rewrite:content",
+      json!({
+          "task_key": task_key,
+          "index": index,
+          "total": total,
+          "video_id": video_id,
+          "title": title,
+          "source_url": source_url,
+          "platform": platform,
+          "field": field,
+          "value": value,
+      }),
+    );
+    let store_field = match field {
+      "transcript" => "transcript",
+      "transcript_zh" => "transcriptZh",
+      "analyze" => "analyze",
+      "rewrite_ref" => "rewriteRef",
+      "rewrite" => "rewrite",
+      "score" => "scoreJson",
+      _ => "",
+    };
+    if !store_field.is_empty() {
+      tasks_patch(&task_key, &source_url, json!({ (store_field): value }));
+    }
+  };
+
+  emit("asr", 10, "使用提供的文案", "");
+  log(
+    "info",
+    &format!(
+      "文案洗稿模式：跳过下载与转写，直接分析（{} 字）",
+      provided_text.chars().count()
+    ),
+  );
+  let transcript = provided_text.to_string();
+  content("transcript", json!(transcript.clone()));
+
+  // 转写上报（asr_manual=1：人工/外部工具转写，服务端不重复计费转写步）
+  let body = merge_identity(
+    &identity,
+    json!({
+        "step": "asr",
+        "asr_text": transcript,
+        "asr_manual": 1,
+        "usage": { "source": "provided_text" }
+    }),
+  );
+  AI_REWRITE.report(body).await?;
+
+  // 中文翻译（对照阅读用；原文已是中文则跳过）
+  let mut transcript_zh = String::new();
+  if is_chinese_text(&transcript) {
+    transcript_zh = transcript.clone();
+    content("transcript_zh", json!(transcript_zh.clone()));
+    log("info", "文案已是中文，跳过翻译");
+  } else {
+    emit("asr", 16, "生成中文翻译", "");
+    let sys = "你是字幕翻译。将用户提供的视频解说文案逐段翻译成简体中文：保持原有分段与顺序，不增删内容、不加注释，只输出译文。";
+    match llm_chat(&creds.llm, sys, &transcript).await {
+      Ok((raw, _)) => {
+        let zh = raw
+          .trim()
+          .trim_start_matches("```")
+          .trim_end_matches("```")
+          .trim()
+          .to_string();
+        if !zh.is_empty() {
+          content("transcript_zh", json!(zh.clone()));
+          transcript_zh = zh;
+          log("info", "文案中文翻译完成");
+        }
+      }
+      Err(e) => log("warn", &format!("文案翻译失败（不影响洗稿）：{e}")),
+    }
+  }
+
+  // 爆点分析（与视频流程同构；文案模式没有实时播放量补拉）
+  emit("analyze", 45, "正在分析爆点", "");
+  log(
+    "info",
+    &format!("调用 {} 做爆点分析", provider_label(&creds.llm)),
+  );
+  let analyze_input = format!("【视频文案（来源：用户提供）】\n{transcript}");
+  let ep_hint = extract_episode_hint(&title);
+  let ep_note = if ep_hint > 0 {
+    format!(
+      "\n\n【标题集数线索】系统从标题中检测到集数：第 {ep_hint} 集。若与文案内容不矛盾，\"episode\" 请直接采用该值。"
+    )
+  } else {
+    String::new()
+  };
+  let analyze_input = format!(
+    "{analyze_input}\n\n{}\n\n【输出要求补充】除按提示词要求的 JSON 结构输出外，请额外包含三个字段：\"work\"（作品名，从标题与文案识别，如动漫/影视剧名；无法判断则为空字符串）与 \"episode\"（集数，数字）。集数识别要点：从标题、话题标签、文案开头找 EP12、Episode 5、S3E5、第12集、第十二话、12集 等写法；系列连载的续集解说（如「接着上一集」）但未标明具体集数时填 0。前两个字段用于同作品同集的历史记录归档，务必尽力识别。\"authorship\"（来源倾向判断，对象）：仅依据文案写作特征猜测原稿更像 AI 生成/洗稿还是人工写作——\"verdict\" 取 \"ai\"（AI 痕迹偏重）、\"human\"（人工痕迹偏重）、\"unclear\"（无法判断）三选一；\"reasons\" 为 2-4 条字符串依据，须引用文案中的具体特征（如：结构过于工整、句长均匀、叙事高度模板化 → AI 痕迹；口语跳针、节奏不均、细节琐碎不服务主线 → 人工痕迹）。注意：本输入是语音转写稿，语气词等口语现象本身不代表人工写作，重点看结构工整度与模板化程度；这是概率倾向不是检测结论，特征不足时必须选 \"unclear\"，禁止编造。{ep_note}",
+    platform_analysis_note(&platform)
+  );
+  let (analyze_raw, analyze_usage) =
+    llm_chat(&creds.llm, &creds.prompts.analyze, &analyze_input).await?;
+  let mut analyze_json = extract_json(&analyze_raw)
+    .ok_or_else(|| format!("分析结果不是合法 JSON：{}", truncate(&analyze_raw, 200)))?;
+  if ep_hint > 0
+    && analyze_json
+      .get("episode")
+      .and_then(|v| v.as_i64())
+      .unwrap_or(0)
+      == 0
+  {
+    if let Value::Object(ref mut m) = analyze_json {
+      m.insert("episode".to_string(), json!(ep_hint));
+    }
+    log(
+      "info",
+      &format!("标题提取到集数线索，采用：第 {ep_hint} 集"),
+    );
+  }
+  log("info", "爆点分析完成");
+  emit("analyze", 58, "分析完成", "");
+  content("analyze", analyze_json.clone());
+  let body = merge_identity(
+    &identity,
+    json!({ "step": "analyze", "analyze_json": analyze_json, "usage": analyze_usage }),
+  );
+  AI_REWRITE.report(body).await?;
+
+  // 洗稿（与视频流程同构，含爆款网感参考注入）
+  emit("rewrite", 62, "正在洗稿", "");
+  log("info", "开始生成洗稿文案…");
+  let (ref_label, ref_text, ref_detail) =
+    fetch_points_reference(&analyze_json, &platform).await.unwrap_or_default();
+  if ref_label.is_empty() {
+    log("info", "未注入参考爆点（拉取失败或爆点库为空）");
+  } else {
+    log("info", &format!("已注入参考爆点（{ref_label}）"));
+    content(
+      "rewrite_ref",
+      json!({ "label": ref_label, "points": ref_detail }),
+    );
+  }
+  let analysis_text = serde_json::to_string_pretty(&analyze_json).unwrap_or_default();
+  let plat_style = platform_style_note(&platform);
+  let plat_block = if plat_style.is_empty() {
+    String::new()
+  } else {
+    format!("【目标平台】{}（{}）\n\n", platform_display_name(&platform), plat_style)
+  };
+  let borrowed_note = if ref_text.is_empty() {
+    String::new()
+  } else {
+    "\n\n【输出要求补充】除按提示词要求的 JSON 结构输出外，请额外包含字段 \"borrowed\"（字符串数组，3-6 条）：逐条说明本文借鉴了哪些网感点、用在哪里，格式如「借鉴同赛道第2条的开头悬念钩子，用于本文前3秒」。仅依据上方【爆款网感参考】作答，禁止编造。".to_string()
+  };
+  let rewrite_input = if ref_text.is_empty() {
+    format!("{plat_block}【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
+  } else {
+    format!("{ref_text}\n\n{plat_block}【原始文案】\n{transcript}\n\n【爆点分析】\n{analysis_text}")
+  } + borrowed_note.as_str()
+    + &rewrite_report_note();
+  let (rewrite_raw, rewrite_usage) =
+    llm_chat(&creds.llm, &creds.prompts.rewrite, &rewrite_input).await?;
+  let rewrite_json = extract_json(&rewrite_raw)
+    .ok_or_else(|| format!("洗稿结果不是合法 JSON：{}", truncate(&rewrite_raw, 200)))?;
+  validate_rewrite_json(&rewrite_json)?;
+  log("info", "洗稿文案生成完成");
+  emit("rewrite", 80, "洗稿完成", "");
+  content("rewrite", rewrite_json.clone());
+  let body = merge_identity(
+    &identity,
+    json!({ "step": "rewrite", "rewrite_json": rewrite_json, "usage": rewrite_usage }),
+  );
+  let rewrite_resp = AI_REWRITE.report(body).await?;
+  let script_id = rewrite_resp
+    .pointer("/result/script_id")
+    .and_then(|s| s.as_i64())
+    .unwrap_or(0);
+
+  // 打分
+  emit("score", 84, "正在打分", "");
+  log("info", "开始文案打分…");
+  let score_input = serde_json::to_string_pretty(&rewrite_json).unwrap_or_default()
+    + &score_eight_dim_note();
+  let (score_raw, score_usage) = llm_chat(&creds.llm, &creds.prompts.score, &score_input).await?;
+  let score_json = extract_json(&score_raw)
+    .ok_or_else(|| format!("打分结果不是合法 JSON：{}", truncate(&score_raw, 200)))?;
+  let score_val = score_json.get("score").cloned().unwrap_or(json!(0));
+  log("info", &format!("打分完成：{score_val} 分"));
+  emit("score", 98, "打分完成", "");
+  content("score", score_json.clone());
+  let body = merge_identity(
+    &identity,
+    json!({
+        "step": "score",
+        "score_json": score_json,
+        "script_id": script_id,
+        "usage": score_usage,
+    }),
+  );
+  let score_resp = AI_REWRITE.report(body).await?;
+
+  emit("done", 100, "完成", "");
+  log("info", "文案洗稿完成");
+  let task_id = rewrite_resp
+    .pointer("/result/task/id")
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0);
+  Ok(json!({
+      "video_id": video_id.clone(),
+      "title": title.clone(),
+      "source_url": source_url.clone(),
+      "platform": platform.clone(),
+      "task_id": task_id,
+      "script_id": script_id,
+      "score": score_resp.pointer("/result/score").cloned().unwrap_or(json!(0)),
+      "transcript": transcript,
+      "transcript_zh": transcript_zh,
+      "analyze": analyze_json,
+      "rewrite": rewrite_json,
+      "score_json": score_json,
+      "provided_text": true,
+      "success": true,
+  }))
+}
 fn fmt_plays(n: i64) -> String {
   if n >= 100_000_000 {
     format!("{:.1} 亿", n as f64 / 100_000_000.0)
@@ -3233,10 +3729,16 @@ fn point_line(r: &Value, with_stages: bool) -> String {
   } else {
     String::new()
   };
+  let plat = r.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+  let plat_tag = match plat {
+    "tiktok" | "douyin" => " · 抖音",
+    "youtube" => " · YT",
+    _ => "",
+  };
   let line = if emotion.is_empty() {
-    format!("「{hook}」（{plays} 播放{ep_tag}）")
+    format!("「{hook}」（{plays} 播放{ep_tag}{plat_tag}）")
   } else {
-    format!("「{hook}」（{plays} 播放{ep_tag} · {emotion}）")
+    format!("「{hook}」（{plays} 播放{ep_tag}{plat_tag} · {emotion}）")
   };
   if !with_stages {
     return line;
@@ -3261,7 +3763,7 @@ fn point_line(r: &Value, with_stages: bool) -> String {
 /// 洗稿前从爆点库拉取「爆款网感参考」（同作品同集 → 作品记忆 → 同赛道 → 跨赛道 → 兜底），
 /// 格式化为提示词段落。任何失败或库为空都返回 None，洗稿照常进行。
 /// 返回 (概要标签, 注入提示词的文本, 给用户看的各层明细)。
-async fn fetch_points_reference(analyze_json: &Value) -> Option<(String, String, Value)> {
+async fn fetch_points_reference(analyze_json: &Value, platform: &str) -> Option<(String, String, Value)> {
   let work = str_field(analyze_json, "work");
   let category = str_field(analyze_json, "category");
   let emotion = str_field(analyze_json, "emotion");
@@ -3282,6 +3784,7 @@ async fn fetch_points_reference(analyze_json: &Value) -> Option<(String, String,
           "category": category,
           "emotion": emotion,
           "keywords": keywords,
+          "platform": platform,
       }),
     )
     .await
@@ -3555,16 +4058,30 @@ pub async fn ai_rewrite_run_links<R: tauri::Runtime>(
     return Err("请先勾选视频或粘贴链接".to_string());
   }
 
-  // 工具检查（复用「视频下载」的工具）；全本地文件无需 yt-dlp
+  // 工具检查（复用「视频下载」的工具）；全本地文件无需 yt-dlp；
+  // 纯文案洗稿条目（provided_text）不下载不转写，两个工具都不需要
   let tools = crate::video_downloader::check_tools().await;
   let has_remote = rows.iter().any(|r| {
     let src = r.get("source_url").and_then(|v| v.as_str()).unwrap_or("");
+    if r.get("provided_text")
+      .and_then(|v| v.as_str())
+      .map(|s| !s.trim().is_empty())
+      .unwrap_or(false)
+    {
+      return false;
+    }
     !crate::video_downloader::is_local_video(src)
+  });
+  let need_ffmpeg = rows.iter().any(|r| {
+    !r.get("provided_text")
+      .and_then(|v| v.as_str())
+      .map(|s| !s.trim().is_empty())
+      .unwrap_or(false)
   });
   if has_remote && !tools.yt_dlp {
     return Err("未找到 yt-dlp，请先在「视频下载」页安装下载工具".to_string());
   }
-  if !tools.ffmpeg {
+  if need_ffmpeg && !tools.ffmpeg {
     return Err("未找到 ffmpeg，无法抽取音频，请先在「视频下载」页安装下载工具".to_string());
   }
 
@@ -4148,30 +4665,61 @@ pub async fn translate_terms_remove(term: String) -> Result<Vec<GlossaryEntry>, 
 }
 
 /// 从洗稿 JSON 中收集字幕条目（hook + body + cta），逐句一条。
+/// 与后端 ai_rw_compose_script_text 同规则：模型常把 hook 写成 body 首段开头，
+/// 完全相同 / hook 是首段前缀 / 首段是 hook 前缀 → 只保留一份，避免字幕开头念两遍。
 fn cues_from_rewrite(rewrite: &Value) -> Vec<String> {
-  let mut text = String::new();
-  if let Some(hook) = rewrite.get("hook").and_then(|v| v.as_str()) {
-    text.push_str(hook);
-    text.push('\n');
+  let norm = |s: &str| {
+    s.chars()
+      .filter(|c| !c.is_whitespace())
+      .collect::<String>()
+  };
+  let hook = rewrite
+    .get("hook")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let hook_n = norm(&hook);
+  let mut parts: Vec<String> = Vec::new();
+  if !hook.is_empty() {
+    parts.push(hook);
   }
-  match rewrite.get("body") {
-    Some(Value::Array(arr)) => {
-      for it in arr {
-        if let Some(s) = it.as_str() {
-          text.push_str(s);
-          text.push('\n');
-        }
+  let body_items: Vec<String> = match rewrite.get("body") {
+    Some(Value::Array(arr)) => arr
+      .iter()
+      .filter_map(|v| v.as_str())
+      .map(|s| s.to_string())
+      .collect(),
+    Some(Value::String(s)) => vec![s.clone()],
+    _ => Vec::new(),
+  };
+  for (idx, raw) in body_items.iter().enumerate() {
+    let p = raw.trim();
+    if p.is_empty() {
+      continue;
+    }
+    let p_n = norm(p);
+    if idx == 0 && !hook_n.is_empty() {
+      if p_n == hook_n {
+        continue; // 首段=hook：只留 hook
+      }
+      if p_n.starts_with(&hook_n) {
+        parts.clear();
+        parts.push(p.to_string()); // hook 是首段前缀：只留首段
+        continue;
+      }
+      if hook_n.starts_with(&p_n) {
+        continue; // 首段是 hook 前缀：只留 hook
       }
     }
-    Some(Value::String(s)) => {
-      text.push_str(s);
-      text.push('\n');
-    }
-    _ => {}
+    parts.push(p.to_string());
   }
   if let Some(cta) = rewrite.get("cta").and_then(|v| v.as_str()) {
-    text.push_str(cta);
+    if !cta.trim().is_empty() {
+      parts.push(cta.trim().to_string());
+    }
   }
+  let text = parts.join("\n");
   split_cues_per_sentence(&text)
 }
 
