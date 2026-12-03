@@ -99,7 +99,16 @@ pub enum ClientCommand {
   TaskList,
   TaskKill {
     pid: u32,
+    /// 结束进程树（taskkill /T 连子进程）；缺省 false=仅本进程。
+    /// 2026-12-03 加：任务管理器右键菜单区分「结束进程 / 结束进程树」
+    #[serde(default)]
+    tree: bool,
   },
+  /// 远程推送应用更新（远程管理「推送更新」按钮下发，2026-12-03）：
+  /// 被控端收下后回 app_update_accepted，后台立即检查 VPS 新版 →
+  /// 有则静默下载安装并自动重启（更新期间该机器短暂离线）。
+  /// 旧版被控端不认识本指令会静默忽略（反序列化失败丢弃该条消息）。
+  AppUpdate,
 }
 
 /// 大端 >III 帧头（宽、高、JPEG 长度），与 server.py `struct.pack(">III", ...)` 一致
@@ -177,6 +186,8 @@ mod tests {
       r#"{"type":"file_delete","path":"/tmp/a"}"#,
       r#"{"type":"task_list"}"#,
       r#"{"type":"task_kill","pid":123}"#,
+      r#"{"type":"task_kill","pid":123,"tree":true}"#,
+      r#"{"type":"app_update"}"#,
     ];
     for s in samples {
       assert!(

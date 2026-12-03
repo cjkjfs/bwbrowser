@@ -946,7 +946,6 @@ impl AppAutoUpdater {
   /// Download and prepare app update (silent download + install + notify)
   pub async fn download_and_prepare_update(
     &self,
-    _app_handle: &tauri::AppHandle,
     update_info: &AppUpdateInfo,
   ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("Starting background update download and install");
@@ -2125,12 +2124,11 @@ pub async fn check_for_app_updates() -> Result<Option<AppUpdateInfo>, String> {
 
 #[tauri::command]
 pub async fn download_and_prepare_app_update(
-  app_handle: tauri::AppHandle,
   update_info: AppUpdateInfo,
 ) -> Result<(), String> {
   let updater = AppAutoUpdater::instance();
   updater
-    .download_and_prepare_update(&app_handle, &update_info)
+    .download_and_prepare_update(&update_info)
     .await
     .map_err(|e| {
       let msg = e.to_string();
@@ -2205,6 +2203,60 @@ pub async fn open_pending_update_installer() -> Result<(), String> {
     .spawn()
     .map_err(|e| format!("Failed to launch installer: {e}"))?;
   Ok(())
+}
+
+// ==================== 远程推送更新（2026-12-03） ====================
+
+/// 远程推送更新是否正在进行：防重复触发（多台主控同时推 / 连点按钮）
+static REMOTE_UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
+
+/// 远程管理「推送更新」入口（被控端 agent 收到 app_update 指令后调用）：
+/// 后台执行 立即检查 VPS 新版 → 有则静默下载安装 → 自动重启，全程无 UI。
+/// 与 check_for_app_updates 相同的前置检查：portable / 用户关闭自动更新时拒绝。
+pub fn spawn_remote_update() {
+  use std::sync::atomic::Ordering;
+  if REMOTE_UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+    log::info!("Remote push update already in progress, ignore");
+    return;
+  }
+  tauri::async_runtime::spawn(async move {
+    let result = remote_update_now().await;
+    log::info!("Remote push update finished: {result:?}");
+    REMOTE_UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+  });
+}
+
+/// 远程推送更新的实际执行体；结果写日志（被控端 log_remote_file 链路）
+async fn remote_update_now() -> Result<String, String> {
+  if crate::app_dirs::is_portable() {
+    return Err("portable mode".into());
+  }
+  let disabled = crate::settings_manager::SettingsManager::instance()
+    .load_settings()
+    .map(|s| s.disable_auto_updates)
+    .unwrap_or(false);
+  if disabled {
+    return Err("auto updates disabled by user setting".into());
+  }
+  let updater = AppAutoUpdater::instance();
+  let info = updater
+    .check_for_updates()
+    .await
+    .map_err(|e| format!("check failed: {e}"))?;
+  let Some(info) = info else {
+    return Ok("no_update".to_string());
+  };
+  let version = info.new_version.clone();
+  updater
+    .download_and_prepare_update(&info)
+    .await
+    .map_err(|e| format!("download/install failed: {e}"))?;
+  updater
+    .restart_application()
+    .await
+    .map_err(|e| format!("restart failed: {e}"))?;
+  Ok(format!("updated to {version}"))
 }
 
 #[tauri::command]

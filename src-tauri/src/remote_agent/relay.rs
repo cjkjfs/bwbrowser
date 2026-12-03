@@ -205,6 +205,27 @@ impl SessionCtx {
           );
         }
       }
+      // 远程推送应用更新（远程管理「推送更新」按钮，2026-12-03）：
+      // 先回执让主控端立即得知已触发，后台任务再走 检查→下载→安装→重启；
+      // 重启期间本机会短暂离线，恢复后即新版本
+      ClientCommand::AppUpdate => {
+        if !self.authed {
+          replies.push(json!({"type": "error", "message": "Auth required"}).to_string());
+        } else {
+          replies.push(
+            json!({
+              "type": "app_update_accepted",
+              "current_version": crate::app_auto_updater::AppAutoUpdater::get_current_version(),
+            })
+            .to_string(),
+          );
+          crate::app_auto_updater::spawn_remote_update();
+          crate::remote_agent::log_remote(&format!(
+            "用户 {} 远程推送应用更新，后台开始检查安装",
+            crate::remote_agent::current_user()
+          ));
+        }
+      }
       ClientCommand::SetQuality { quality } => {
         self.quality = (*quality).clamp(10, 100);
         self.invalidate_frame();
@@ -401,9 +422,9 @@ impl SessionCtx {
           replies.push(processes::task_list());
         }
       }
-      ClientCommand::TaskKill { pid } => {
+      ClientCommand::TaskKill { pid, tree } => {
         if self.authed {
-          replies.push(processes::task_kill(*pid));
+          replies.push(processes::task_kill(*pid, *tree));
         }
       }
     }

@@ -24,6 +24,10 @@ import {
   type FileTransferTarget,
 } from "@/components/file-transfer-page";
 import {
+  RemoteTaskManagerDialog,
+  type TaskManagerMachine,
+} from "@/components/remote-task-manager-dialog";
+import {
   RemoteWallPage,
   type RemoteWallTarget,
 } from "@/components/remote-wall-page";
@@ -122,6 +126,17 @@ interface RemoteTarget {
 }
 
 /** 表格里的一行：云端机器列表的统一视图。 */
+/** 后端解析出的推送目标（bwbrowser_remote_files_target 返回，原样回传复用）。 */
+interface RemotePushTarget {
+  method: string;
+  host: string;
+  port: number;
+  password: string;
+  uuid: string;
+  relay_url: string;
+  hostname: string;
+}
+
 interface MachineRow {
   key: string;
   hostname: string;
@@ -654,7 +669,59 @@ export function RemoteManagementPage() {
     );
   }, [rows, selectedKeys, t]);
 
-  // 文件传输：整页替换机器列表，返回时回到列表。
+  /** 批量推送应用更新：选中（在线）机器立即 检查→下载→静默安装→自动重启。
+   *  已是最新版的机器检查后无事发生；更新重启期间机器会短暂离线。 */
+  const [pushingUpdate, setPushingUpdate] = useState(false);
+  const handlePushUpdate = useCallback(async () => {
+    const targets = rows.filter((r) => selectedKeys.has(r.key));
+    const online = targets.filter((r) => r.online);
+    const offlineCount = targets.length - online.length;
+    if (online.length === 0) {
+      toast.error(t("remoteManagement.batchNoneOnline"));
+      return;
+    }
+    setPushingUpdate(true);
+    const results = await Promise.allSettled(
+      online.map(async (r) => {
+        const target = await invoke<RemotePushTarget>(
+          "bwbrowser_remote_files_target",
+          { clientId: r.clientId, password: null },
+        );
+        await invoke("bwbrowser_remote_management_push_update", { target });
+        return r.key;
+      }),
+    );
+    setPushingUpdate(false);
+    const ok = results.filter((r) => r.status === "fulfilled").length;
+    const fail = results.length - ok;
+    if (fail === 0) {
+      toast.success(t("remoteManagement.pushUpdateDone", { count: ok }));
+    } else {
+      toast.warning(t("remoteManagement.pushUpdatePartial", { ok, fail }));
+    }
+    if (offlineCount > 0) {
+      toast.info(
+        t("remoteManagement.batchSkippedOffline", { count: offlineCount }),
+      );
+    }
+    setSelectedKeys(new Set());
+  }, [rows, selectedKeys, t]);
+
+  /** 任务管理器：操作列入口，单机打开查看 / 结束进程弹窗。 */
+  const [taskManagerMachines, setTaskManagerMachines] = useState<
+    TaskManagerMachine[] | null
+  >(null);
+  const handleOpenTaskManager = useCallback((row: MachineRow) => {
+    setTaskManagerMachines([
+      {
+        key: row.key,
+        clientId: row.clientId,
+        hostname: row.hostname,
+        realName: row.realName,
+      },
+    ]);
+  }, []);
+
   if (fileTarget) {
     return (
       <FileTransferPage
@@ -712,6 +779,22 @@ export function RemoteManagementPage() {
               >
                 <LuLayoutGrid className="w-4 h-4 mr-2" />
                 {t("remoteManagement.wallView", { count: selectedKeys.size })}
+              </Button>
+              {/* 批量推送应用更新：选中机器立即检查并静默安装重启 */}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={selectedKeys.size === 0 || pushingUpdate}
+                onClick={() => void handlePushUpdate()}
+                title={t("remoteManagement.pushUpdate")}
+              >
+                <LuRefreshCw
+                  className={cn(
+                    "w-4 h-4 mr-2",
+                    pushingUpdate && "animate-spin",
+                  )}
+                />
+                {t("remoteManagement.pushUpdate")}
               </Button>
             </>
           )}
@@ -923,6 +1006,17 @@ export function RemoteManagementPage() {
                       {t(labelKey)}
                     </Button>
                   ))}
+                  {/* 任务管理器：查看 / 结束该机器进程 */}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    disabled={!row.online}
+                    onClick={() => handleOpenTaskManager(row)}
+                  >
+                    <LuList className="w-3.5 h-3.5 mr-1" />
+                    {t("remoteManagement.tmTitle")}
+                  </Button>
                   <Button
                     size="sm"
                     variant="outline"
@@ -1083,6 +1177,17 @@ export function RemoteManagementPage() {
                           {t(labelKey)}
                         </Button>
                       ))}
+                      {/* 任务管理器：查看 / 结束该机器进程 */}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        disabled={!row.online}
+                        onClick={() => handleOpenTaskManager(row)}
+                      >
+                        <LuList className="w-3.5 h-3.5 mr-1" />
+                        {t("remoteManagement.tmTitle")}
+                      </Button>
                       <Button
                         size="sm"
                         variant="outline"
@@ -1146,6 +1251,14 @@ export function RemoteManagementPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* 远程任务管理器弹窗：查看 / 结束选中机器的进程 */}
+      {taskManagerMachines && taskManagerMachines.length > 0 && (
+        <RemoteTaskManagerDialog
+          machines={taskManagerMachines}
+          onClose={() => setTaskManagerMachines(null)}
+        />
+      )}
     </div>
   );
 }

@@ -171,6 +171,33 @@ async fn request(t: &FileTarget, payload: Value, expect: &str) -> Result<Value, 
   read_until(&mut ws, &[expect]).await
 }
 
+/// 远程推送应用更新（远程管理「推送更新」按钮，2026-12-03）：
+/// 连上被控端下发 app_update，收到 accepted 回执即算成功——
+/// 被控端自行 检查→下载→静默安装→重启（期间短暂离线，恢复即新版本）。
+/// 旧版被控端不认识该指令不会回执 → 走 OP_TIMEOUT 超时报失败。
+pub async fn remote_push_update(t: FileTarget) -> Result<Value, String> {
+  let mut ws = open(&t).await?;
+  send(&mut ws, json!({ "type": "app_update" })).await?;
+  read_until(&mut ws, &["app_update_accepted"]).await
+}
+
+/// 远程任务管理器：拉取被控端进程列表（按内存降序，最多 150 条）。
+/// 回执 tasklist_result { success, tasks[{pid,name,cpu,mem_mb,path}] }
+pub async fn remote_task_list(t: FileTarget) -> Result<Value, String> {
+  let mut ws = open(&t).await?;
+  send(&mut ws, json!({ "type": "task_list" })).await?;
+  read_until(&mut ws, &["tasklist_result"]).await
+}
+
+/// 远程任务管理器：结束被控端指定进程。
+/// tree=true 连进程树（taskkill /T），false 仅本进程。
+/// 回执 taskkill_result { pid, ok, message }
+pub async fn remote_task_kill(t: FileTarget, pid: u32, tree: bool) -> Result<Value, String> {
+  let mut ws = open(&t).await?;
+  send(&mut ws, json!({ "type": "task_kill", "pid": pid, "tree": tree })).await?;
+  read_until(&mut ws, &["taskkill_result"]).await
+}
+
 pub async fn remote_list(t: FileTarget, path: String) -> Result<Value, String> {
   request(
     &t,

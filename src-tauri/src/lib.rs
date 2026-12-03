@@ -2255,6 +2255,33 @@ async fn bwbrowser_remote_management_clear_config_change(client_id: i64) -> Resu
   remote_agent::control::clear_config_change(client_id).await
 }
 
+/// 远程推送应用更新（远程管理批量操作，2026-12-03）：让被控端立即
+/// 检查 VPS 新版 → 有则静默下载安装并自动重启。回执即触发成功。
+#[tauri::command]
+async fn bwbrowser_remote_management_push_update(
+  target: remote_agent::file_transfer::FileTarget,
+) -> Result<serde_json::Value, String> {
+  remote_agent::file_transfer::remote_push_update(target).await
+}
+
+/// 远程任务管理器：拉取被控端进程列表（远程管理批量操作）。
+#[tauri::command]
+async fn bwbrowser_remote_management_task_list(
+  target: remote_agent::file_transfer::FileTarget,
+) -> Result<serde_json::Value, String> {
+  remote_agent::file_transfer::remote_task_list(target).await
+}
+
+/// 远程任务管理器：结束被控端指定进程（tree=true 连子进程一起杀）。
+#[tauri::command]
+async fn bwbrowser_remote_management_task_kill(
+  target: remote_agent::file_transfer::FileTarget,
+  pid: u32,
+  tree: bool,
+) -> Result<serde_json::Value, String> {
+  remote_agent::file_transfer::remote_task_kill(target, pid, tree).await
+}
+
 // --- Remote file transfer (control side) ------------------------------------
 
 /// 解析文件传输目标：云端机器由后端给出局域网/中继 + 连接密码。
@@ -4043,6 +4070,9 @@ pub fn run_with_builder(
       // Remote management (control side)
       bwbrowser_remote_management_machines,
       bwbrowser_remote_management_target,
+      bwbrowser_remote_management_push_update,
+      bwbrowser_remote_management_task_list,
+      bwbrowser_remote_management_task_kill,
       bwbrowser_remote_management_delete,
       bwbrowser_remote_management_clear_config_change,
       // Remote file transfer (control side)

@@ -6,8 +6,9 @@
 
 use serde_json::json;
 
-/// 进程列表按内存降序最多返回条数（控制消息体积，relay 入站上限 2MB）
-const MAX_TASKS: usize = 150;
+/// 进程列表按内存降序最多返回条数（控制消息体积，relay 入站上限 2MB；
+/// 500 条 × ~150B ≈ 75KB，余量充足）。同时返回 total 供主控提示截断。
+const MAX_TASKS: usize = 500;
 
 /// 枚举进程：sysinfo 需要刷新两次（间隔 ≥ MINIMUM_CPU_UPDATE_INTERVAL）才能取到有效 CPU 占用
 pub fn task_list() -> String {
@@ -44,21 +45,29 @@ pub fn task_list() -> String {
   json!({
     "type": "tasklist_result",
     "success": true,
+    "total": system.processes().len(),
     "tasks": tasks,
   })
   .to_string()
 }
 
-/// 结束进程：Windows 用 taskkill /F /T（连子进程一起杀），类 Unix 用 kill -9
-pub fn task_kill(pid: u32) -> String {
+/// 结束进程：tree=true 连进程树（Windows taskkill /T），false 仅本进程；
+/// 类 Unix 无现成树杀，统一 kill -9
+pub fn task_kill(pid: u32, tree: bool) -> String {
   #[cfg(windows)]
   {
     use std::os::windows::process::CommandExt;
+    let mut args = vec!["/F".to_string()];
+    if tree {
+      args.push("/T".to_string());
+    }
+    args.push("/PID".to_string());
+    args.push(pid.to_string());
     let result = std::process::Command::new("taskkill")
-      .args(["/F", "/T", "/PID", &pid.to_string()])
+      .args(&args)
       .creation_flags(0x08000000) // CREATE_NO_WINDOW，避免闪黑框
       .output();
-    handle_kill_output(pid, result)
+    handle_kill_output(pid, tree, result)
   }
 
   #[cfg(not(windows))]
@@ -66,31 +75,34 @@ pub fn task_kill(pid: u32) -> String {
     let result = std::process::Command::new("kill")
       .args(["-9", &pid.to_string()])
       .output();
-    handle_kill_output(pid, result)
+    handle_kill_output(pid, tree, result)
   }
 }
 
 /// 统一处理 taskkill/kill 的输出并生成回复 JSON
-fn handle_kill_output(pid: u32, result: std::io::Result<std::process::Output>) -> String {
+fn handle_kill_output(pid: u32, tree: bool, result: std::io::Result<std::process::Output>) -> String {
+  let kind = if tree { "进程树" } else { "进程" };
   match result {
     Ok(out) if out.status.success() => {
-      crate::remote_agent::log_remote_file(&format!("远程任务管理器：结束进程 {pid} 成功"));
+      crate::remote_agent::log_remote_file(&format!("远程任务管理器：结束{kind} {pid} 成功"));
       json!({
         "type": "taskkill_result",
         "pid": pid,
         "ok": true,
-        "message": "已结束进程",
+        "message": format!("已结束{kind}"),
       })
       .to_string()
     }
     Ok(out) => {
       let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
       let msg = if msg.is_empty() {
-        format!("结束进程 {pid} 失败")
+        format!("结束{kind} {pid} 失败")
       } else {
         msg
       };
-      crate::remote_agent::log_remote_file(&format!("远程任务管理器：结束进程 {pid} 失败: {msg}"));
+      crate::remote_agent::log_remote_file(&format!(
+        "远程任务管理器：结束{kind} {pid} 失败: {msg}"
+      ));
       json!({
         "type": "taskkill_result",
         "pid": pid,
@@ -101,7 +113,9 @@ fn handle_kill_output(pid: u32, result: std::io::Result<std::process::Output>) -
     }
     Err(e) => {
       let msg = format!("执行结束命令失败: {e}");
-      crate::remote_agent::log_remote_file(&format!("远程任务管理器：结束进程 {pid} 失败: {msg}"));
+      crate::remote_agent::log_remote_file(&format!(
+        "远程任务管理器：结束{kind} {pid} 失败: {msg}"
+      ));
       json!({
         "type": "taskkill_result",
         "pid": pid,
