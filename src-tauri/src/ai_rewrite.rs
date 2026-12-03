@@ -446,9 +446,9 @@ fn local_model_cached(model: &str) -> bool {
     // blobs 里还有 .incomplete 残片 = 权重没下完整
     let blobs = repo.join("blobs");
     if let Ok(files) = std::fs::read_dir(&blobs) {
-      let has_incomplete = files.flatten().any(|f| {
-        f.file_name().to_string_lossy().ends_with(".incomplete")
-      });
+      let has_incomplete = files
+        .flatten()
+        .any(|f| f.file_name().to_string_lossy().ends_with(".incomplete"));
       if has_incomplete {
         continue;
       }
@@ -1631,7 +1631,9 @@ fn platform_analysis_note(platform: &str) -> String {
 /// 平台风格一句话（洗稿/打分上下文用）；未知平台返回空串（不注入）。
 fn platform_style_note(platform: &str) -> String {
   match platform {
-    "tiktok" | "douyin" => "抖音/TikTok：黄金3秒强钩子、快节奏、完播率导向、强情绪冲击、结尾引导互动".to_string(),
+    "tiktok" | "douyin" => {
+      "抖音/TikTok：黄金3秒强钩子、快节奏、完播率导向、强情绪冲击、结尾引导互动".to_string()
+    }
     "youtube" => "YouTube：30秒内留住人、完整叙事、信息增量、章节式悬念推进".to_string(),
     _ => String::new(),
   }
@@ -2642,10 +2644,7 @@ async fn process_video(
     .trim()
     .to_string();
   if !provided_text.is_empty() {
-    return process_provided_text_video(
-      app, video, &provided_text, creds, index, total,
-    )
-    .await;
+    return process_provided_text_video(app, video, &provided_text, creds, index, total).await;
   }
 
   let emit = |stage: &str, percent: u32, message: &str, speed: &str| {
@@ -3156,10 +3155,12 @@ async fn process_video(
     None
   } else {
     emit("download", 3, "获取视频信息", "");
-    match crate::video_downloader::fetch_video_meta(app, &source_url, &workdir).await
-    {
+    match crate::video_downloader::fetch_video_meta(app, &source_url, &workdir).await {
       Some(meta) => {
-        log("info", "视频信息已获取（播放量/时长/分辨率等，展示在链接下方）");
+        log(
+          "info",
+          "视频信息已获取（播放量/时长/分辨率等，展示在链接下方）",
+        );
         Some(meta)
       }
       None => {
@@ -3281,7 +3282,11 @@ async fn process_video(
   let plat_block = if plat_style.is_empty() {
     String::new()
   } else {
-    format!("【目标平台】{}（{}）\n\n", platform_display_name(&platform), plat_style)
+    format!(
+      "【目标平台】{}（{}）\n\n",
+      platform_display_name(&platform),
+      plat_style
+    )
   };
   let borrowed_note = if ref_text.is_empty() {
     String::new()
@@ -3315,8 +3320,8 @@ async fn process_video(
   // 5) 打分
   emit("score", 84, "正在打分", "");
   log("info", "开始文案打分…");
-  let score_input = serde_json::to_string_pretty(&rewrite_json).unwrap_or_default()
-    + &score_eight_dim_note();
+  let score_input =
+    serde_json::to_string_pretty(&rewrite_json).unwrap_or_default() + &score_eight_dim_note();
   let (score_raw, score_usage) = llm_chat(&creds.llm, &creds.prompts.score, &score_input).await?;
   let score_json = extract_json(&score_raw)
     .ok_or_else(|| format!("打分结果不是合法 JSON：{}", truncate(&score_raw, 200)))?;
@@ -3587,8 +3592,9 @@ async fn process_provided_text_video(
   // 洗稿（与视频流程同构，含爆款网感参考注入）
   emit("rewrite", 62, "正在洗稿", "");
   log("info", "开始生成洗稿文案…");
-  let (ref_label, ref_text, ref_detail) =
-    fetch_points_reference(&analyze_json, &platform).await.unwrap_or_default();
+  let (ref_label, ref_text, ref_detail) = fetch_points_reference(&analyze_json, &platform)
+    .await
+    .unwrap_or_default();
   if ref_label.is_empty() {
     log("info", "未注入参考爆点（拉取失败或爆点库为空）");
   } else {
@@ -3603,7 +3609,11 @@ async fn process_provided_text_video(
   let plat_block = if plat_style.is_empty() {
     String::new()
   } else {
-    format!("【目标平台】{}（{}）\n\n", platform_display_name(&platform), plat_style)
+    format!(
+      "【目标平台】{}（{}）\n\n",
+      platform_display_name(&platform),
+      plat_style
+    )
   };
   let borrowed_note = if ref_text.is_empty() {
     String::new()
@@ -3637,8 +3647,8 @@ async fn process_provided_text_video(
   // 打分
   emit("score", 84, "正在打分", "");
   log("info", "开始文案打分…");
-  let score_input = serde_json::to_string_pretty(&rewrite_json).unwrap_or_default()
-    + &score_eight_dim_note();
+  let score_input =
+    serde_json::to_string_pretty(&rewrite_json).unwrap_or_default() + &score_eight_dim_note();
   let (score_raw, score_usage) = llm_chat(&creds.llm, &creds.prompts.score, &score_input).await?;
   let score_json = extract_json(&score_raw)
     .ok_or_else(|| format!("打分结果不是合法 JSON：{}", truncate(&score_raw, 200)))?;
@@ -3763,7 +3773,10 @@ fn point_line(r: &Value, with_stages: bool) -> String {
 /// 洗稿前从爆点库拉取「爆款网感参考」（同作品同集 → 作品记忆 → 同赛道 → 跨赛道 → 兜底），
 /// 格式化为提示词段落。任何失败或库为空都返回 None，洗稿照常进行。
 /// 返回 (概要标签, 注入提示词的文本, 给用户看的各层明细)。
-async fn fetch_points_reference(analyze_json: &Value, platform: &str) -> Option<(String, String, Value)> {
+async fn fetch_points_reference(
+  analyze_json: &Value,
+  platform: &str,
+) -> Option<(String, String, Value)> {
   let work = str_field(analyze_json, "work");
   let category = str_field(analyze_json, "category");
   let emotion = str_field(analyze_json, "emotion");
@@ -4063,7 +4076,8 @@ pub async fn ai_rewrite_run_links<R: tauri::Runtime>(
   let tools = crate::video_downloader::check_tools().await;
   let has_remote = rows.iter().any(|r| {
     let src = r.get("source_url").and_then(|v| v.as_str()).unwrap_or("");
-    if r.get("provided_text")
+    if r
+      .get("provided_text")
       .and_then(|v| v.as_str())
       .map(|s| !s.trim().is_empty())
       .unwrap_or(false)
@@ -4668,11 +4682,7 @@ pub async fn translate_terms_remove(term: String) -> Result<Vec<GlossaryEntry>, 
 /// 与后端 ai_rw_compose_script_text 同规则：模型常把 hook 写成 body 首段开头，
 /// 完全相同 / hook 是首段前缀 / 首段是 hook 前缀 → 只保留一份，避免字幕开头念两遍。
 fn cues_from_rewrite(rewrite: &Value) -> Vec<String> {
-  let norm = |s: &str| {
-    s.chars()
-      .filter(|c| !c.is_whitespace())
-      .collect::<String>()
-  };
+  let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
   let hook = rewrite
     .get("hook")
     .and_then(|v| v.as_str())

@@ -120,7 +120,9 @@ fn bootstrap_fresh_profile_enables_first_launch_merge() {
 
   // 首次引导：两个文件都没有 → Ok(true)。
   assert!(super::bootstrap_fresh_profile(&root).unwrap());
-  assert!(root.join(crate::profile_import::os_crypt::KEY_FILE_NAME).is_file());
+  assert!(root
+    .join(crate::profile_import::os_crypt::KEY_FILE_NAME)
+    .is_file());
   assert!(login_data_path(&root).is_file());
 
   // 引导后再调一次：文件已齐 → Ok(false)（幂等）。

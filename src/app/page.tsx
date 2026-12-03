@@ -614,6 +614,16 @@ export default function Home() {
   const [baowenkuTabActive, setBaowenkuTabActive] = useState(
     () => localStorage.getItem("baowenku_tab_active") === "1",
   );
+  // 远程管理画面墙全屏（2026-12-03）：全屏时隐藏左侧导航栏，
+  // 状态由 remote-wall-page 通过全局事件 bw-wall-fullscreen 广播
+  const [wallFullscreen, setWallFullscreen] = useState(false);
+  useEffect(() => {
+    const onWallFullscreen = (e: Event) =>
+      setWallFullscreen(Boolean((e as CustomEvent).detail));
+    window.addEventListener("bw-wall-fullscreen", onWallFullscreen);
+    return () =>
+      window.removeEventListener("bw-wall-fullscreen", onWallFullscreen);
+  }, []);
   // 工作台/爆文库滑入动画开关（2026-12-02）：首次点 TAB 切换后才启用，
   // 启动时不播动画
   const [tabAnimated, setTabAnimated] = useState(false);
@@ -2658,6 +2668,7 @@ export default function Home() {
                 className={cn(
                   "flex shrink-0",
                   (baowenkuTabActive || purchaseOpen) && "hidden",
+                  wallFullscreen && "hidden",
                 )}
               >
                 <RailNav

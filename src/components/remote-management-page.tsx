@@ -23,8 +23,13 @@ import {
   FileTransferPage,
   type FileTransferTarget,
 } from "@/components/file-transfer-page";
+import {
+  RemoteWallPage,
+  type RemoteWallTarget,
+} from "@/components/remote-wall-page";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { confirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
@@ -123,6 +128,10 @@ interface MachineRow {
   appVersion: string;
   /** 该机登录的爆文库账号：姓名（账号） */
   account: string;
+  /** 登录账号（user_username） */
+  username: string;
+  /** 中文姓名（user_real_name，画面墙角标显示） */
+  realName: string;
   os: string;
   hardware: RemoteHardware | null;
   hardwarePrev: RemoteHardware | null;
@@ -442,6 +451,13 @@ export function RemoteManagementPage() {
     localStorage.setItem("remote_mgmt_view_mode", mode);
   }, []);
 
+  /** 画面墙：选中的机器 key 集合 */
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  /** 多画面墙：非 null 时整页替换为画面墙（单窗口网格平铺，非多窗口） */
+  const [wallTargets, setWallTargets] = useState<RemoteWallTarget[] | null>(
+    null,
+  );
+
   const loadMachines = useCallback(async () => {
     setIsLoading(true);
     try {
@@ -450,6 +466,12 @@ export function RemoteManagementPage() {
         { companyId: selectedCompanyId },
       );
       setMachines(result.machines);
+      // 清理已不在列表中的选中项（删除机器 / 换公司筛选后）
+      const alive = new Set(result.machines.map((m) => `cloud-${m.id}`));
+      setSelectedKeys((prev) => {
+        const next = new Set([...prev].filter((k) => alive.has(k)));
+        return next.size === prev.size ? prev : next;
+      });
     } catch (e) {
       toast.error(translateBackendError(t, e));
       setMachines([]);
@@ -553,6 +575,8 @@ export function RemoteManagementPage() {
         m.user_real_name && m.user_username
           ? `${m.user_real_name}（${m.user_username}）`
           : m.user_real_name || m.user_username || "",
+      username: m.user_username || "",
+      realName: m.user_real_name || "",
       os: m.os_info || "",
       hardware: m.hardware,
       hardwarePrev: m.hardware_prev,
@@ -585,12 +609,67 @@ export function RemoteManagementPage() {
 
   const onlineCount = rows.filter((r) => r.online).length;
 
+  // 全选 / 单选（画面墙选择用）
+  const allSelected =
+    rows.length > 0 && rows.every((r) => selectedKeys.has(r.key));
+  const someSelected = rows.some((r) => selectedKeys.has(r.key));
+  const toggleSelectAll = useCallback(() => {
+    setSelectedKeys(allSelected ? new Set() : new Set(rows.map((r) => r.key)));
+  }, [allSelected, rows]);
+  const toggleSelectRow = useCallback((key: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }, []);
+
+  /** 多画面墙：选中机器（仅在线）进入单窗口网格平铺视图。 */
+  const handleOpenWall = useCallback(() => {
+    const targets = rows.filter((r) => selectedKeys.has(r.key));
+    const online = targets.filter((r) => r.online);
+    const offlineCount = targets.length - online.length;
+    if (online.length === 0) {
+      toast.error(t("remoteManagement.batchNoneOnline"));
+      return;
+    }
+    if (offlineCount > 0) {
+      toast.info(
+        t("remoteManagement.batchSkippedOffline", { count: offlineCount }),
+      );
+    }
+    setWallTargets(
+      online.map((r) => ({
+        key: r.key,
+        clientId: r.clientId,
+        hostname: r.hostname,
+        account: r.account,
+        username: r.username,
+        realName: r.realName,
+      })),
+    );
+  }, [rows, selectedKeys, t]);
+
   // 文件传输：整页替换机器列表，返回时回到列表。
   if (fileTarget) {
     return (
       <FileTransferPage
         target={fileTarget}
         onClose={() => setFileTarget(null)}
+      />
+    );
+  }
+
+  // 多画面墙：整页替换机器列表，返回时回到列表。
+  if (wallTargets) {
+    return (
+      <RemoteWallPage
+        targets={wallTargets}
+        onClose={() => setWallTargets(null)}
       />
     );
   }
@@ -612,6 +691,30 @@ export function RemoteManagementPage() {
           </Badge>
         </div>
         <div className="flex items-center gap-2">
+          {/* 批量查看：全选 + 批量连接（仅查看）+ 自动平铺 */}
+          {rows.length > 0 && (
+            <>
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground select-none">
+                <Checkbox
+                  checked={
+                    allSelected ? true : someSelected ? "indeterminate" : false
+                  }
+                  onCheckedChange={() => toggleSelectAll()}
+                  aria-label={t("remoteManagement.selectAll")}
+                />
+                {t("remoteManagement.selectAll")}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={selectedKeys.size === 0}
+                onClick={handleOpenWall}
+              >
+                <LuLayoutGrid className="w-4 h-4 mr-2" />
+                {t("remoteManagement.wallView", { count: selectedKeys.size })}
+              </Button>
+            </>
+          )}
           {/* 视图切换：卡片 / 列表 */}
           <div className="flex items-center rounded-lg border border-border p-0.5">
             <button
@@ -702,9 +805,15 @@ export function RemoteManagementPage() {
                   !row.online && "opacity-60",
                 )}
               >
-                {/* 头部：序号 + 主机名（硬件详情悬浮）+ 版本 + 在线状态 */}
+                {/* 头部：选择框 + 序号 + 主机名（硬件详情悬浮）+ 版本 + 在线状态 */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
+                    <Checkbox
+                      className="shrink-0"
+                      checked={selectedKeys.has(row.key)}
+                      onCheckedChange={() => toggleSelectRow(row.key)}
+                      aria-label={t("remoteManagement.selectMachine")}
+                    />
                     <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
                       {idx + 1}
                     </span>
@@ -835,6 +944,19 @@ export function RemoteManagementPage() {
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-10">
+                  <Checkbox
+                    checked={
+                      allSelected
+                        ? true
+                        : someSelected
+                          ? "indeterminate"
+                          : false
+                    }
+                    onCheckedChange={() => toggleSelectAll()}
+                    aria-label={t("remoteManagement.selectAll")}
+                  />
+                </TableHead>
                 <TableHead className="w-12">#</TableHead>
                 <TableHead>{t("remoteManagement.colHostname")}</TableHead>
                 <TableHead>{t("remoteManagement.colOs")}</TableHead>
@@ -848,6 +970,13 @@ export function RemoteManagementPage() {
             <TableBody>
               {rows.map((row, idx) => (
                 <TableRow key={row.key}>
+                  <TableCell>
+                    <Checkbox
+                      checked={selectedKeys.has(row.key)}
+                      onCheckedChange={() => toggleSelectRow(row.key)}
+                      aria-label={t("remoteManagement.selectMachine")}
+                    />
+                  </TableCell>
                   <TableCell className="text-muted-foreground text-sm tabular-nums">
                     {idx + 1}
                   </TableCell>
