@@ -145,6 +145,7 @@ mod cookie_source_accounts;
 mod cookie_sync;
 pub mod events;
 mod full_cookie_sync;
+mod history_sync;
 mod login_autofill;
 #[cfg(all(target_os = "macos", feature = "coreml"))]
 mod macos_link_stub;
@@ -4109,8 +4110,10 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_door_open,
       bwbrowser_cloud::bwbrowser_vps_bind_info,
       bwbrowser_cloud::bwbrowser_set_vps_bind,
+      bwbrowser_cloud::bwbrowser_views_increment,
       bwbrowser_cloud::bwbrowser_open_vps_login,
       bwbrowser_cloud::bwbrowser_get_baowenku_url,
+      bwbrowser_cloud::bwbrowser_get_purchase_url,
       bwbrowser_cloud::bwbrowser_get_vps_profile_info,
       bwbrowser_cloud::bwbrowser_set_vps_proxy,
       bwbrowser_cloud::bwbrowser_delete_vps_data,
@@ -4281,6 +4284,7 @@ pub fn run_with_builder(
       ai_rewrite::ai_rewrite_check_local_env,
       ai_rewrite::ai_rewrite_install_local_env,
       ai_agent::ai_agent_tmp_dir,
+      ai_agent::ai_agent_screenshot_data,
       ai_agent::ai_agent_chat,
     ])
     .build(tauri::generate_context!())

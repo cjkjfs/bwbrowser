@@ -1,5 +1,6 @@
 "use client";
 
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -13,6 +14,7 @@ import {
   LuX,
 } from "react-icons/lu";
 import { useBwbrowserAuth } from "@/hooks/use-bwbrowser-auth";
+import { useCloudAuth } from "@/hooks/use-cloud-auth";
 import { useWindowDecorations } from "@/hooks/use-window-decorations";
 import { getCurrentOS } from "@/lib/browser-utils";
 import {
@@ -55,10 +57,15 @@ interface Props {
   selectedGroupId: string | null;
   onGroupSelect: (groupId: string) => void;
   pageTitle?: string;
-  /** 爆文库 TAB（2026-11-21）：非 null 时标题栏显示 工作台/爆文库 切换 */
+  /** 爆文库 TAB（2026-11-21）：标题栏显示 工作台/爆文库 切换。
+      purchaseActive（2026-12-02）：购买会员面板打开时两个 TAB 都不选中，
+      点「工作台」由 onChange(false) 关闭购买页回到工作台。
+      2026-12-02：两个 TAB 常显——进网站后台是所有登录用户的入口，
+      不再按 vps_bind 绑定状态显隐。 */
   baowenkuTab?: {
     active: boolean;
     onChange: (active: boolean) => void;
+    purchaseActive?: boolean;
   };
 }
 
@@ -159,33 +166,171 @@ const SearchSyntaxHelp = () => {
   );
 };
 
+/**
+ * 会员类型文字配色（2026-12-02）：不同套餐不同颜色，纯彩色文字。
+ * 免费版=橙、标准版=蓝、专业版=紫、旗舰版=金；未知套餐回退中性色。
+ * 按服务端下发的 plan_name（中文标签）匹配，深浅主题均适配。
+ */
+function planTone(planName: string): string {
+  const name = planName || "";
+  if (name.includes("旗舰")) return "text-amber-600 dark:text-amber-400";
+  if (name.includes("专业")) return "text-violet-600 dark:text-violet-400";
+  if (name.includes("标准")) return "text-sky-600 dark:text-sky-400";
+  if (name.includes("免费")) return "text-orange-500 dark:text-orange-400";
+  return "text-muted-foreground";
+}
+
+/**
+ * 工作台 TAB 彩色图标（2026-12-02）：四色圆角方块拼的 dashboard 网格，
+ * 自绘 SVG 固定填充色，选中/未选中态都是彩色。
+ */
+function DashboardIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <rect x="3" y="3" width="8" height="8" rx="2" fill="#3b82f6" />
+      <rect x="13" y="3" width="8" height="8" rx="2" fill="#14b8a6" />
+      <rect x="3" y="13" width="8" height="8" rx="2" fill="#f59e0b" />
+      <rect x="13" y="13" width="8" height="8" rx="2" fill="#8b5cf6" />
+    </svg>
+  );
+}
+
+/**
+ * 爆文库 TAB 彩色图标（2026-12-02）：双层火焰——外焰橙、内焰金，
+ * 自绘 SVG 固定填充色，呼应「爆」。
+ */
+function FlameIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path
+        d="M12 2C12 2 5 8.5 5 14a7 7 0 0 0 14 0C19 8.5 12 2 12 2z"
+        fill="#f97316"
+      />
+      <path
+        d="M12 9.2c-1.9 2.3-3.1 4.1-3.1 5.9a3.1 3.1 0 0 0 6.2 0c0-1.8-1.2-3.6-3.1-5.9z"
+        fill="#fbbf24"
+      />
+    </svg>
+  );
+}
+
+/**
+ * 标题栏左上角用户/公司信息区（2026-12-02 方案 A）：头像放大（34px）
+ * 左侧贯通两行；第一行 = 用户名 + 职位，第二行 = 公司名 + 会员类型
+ * （彩色文字，点击 → 拉取 PHP 服务器套餐充值页 auto_login URL → 派发
+ * bw-open-purchase 事件，由 page.tsx 打开内嵌 iframe 面板）。
+ * 用户名/职位/头像来自 Bwbrowser 登录态；公司名/会员类型来自云端
+ * （teamName / planName，companies 表无 logo 字段故不渲染 logo）。
+ */
 const UserBadge = () => {
   const { user } = useBwbrowserAuth();
-  if (!user) return null;
-  const displayName = user.realName || user.email || "";
+  const { user: cloudUser } = useCloudAuth();
+  const [opening, setOpening] = useState(false);
+
+  if (!user && !cloudUser) return null;
+
+  const displayName =
+    user?.realName || user?.email || cloudUser?.realName || "";
   const initial = displayName.charAt(0).toUpperCase() || "?";
+  const teamRole = user?.teamRole || "";
+  const teamName = cloudUser?.teamName || "";
+  const planName = cloudUser?.planName || "";
+  // 购买权限（2026-12-02）：仅管理岗可点会员类型进购买页。角色取值来自
+  // 服务端 users.role（Rust 原样透传为 teamRole）：manager=管理员 /
+  // supervisor=主管 / leader=组长；member、hr 等为普通成员不可购买。
+  // （注意：不是云登录体系的 owner/admin——那是另一套账号体系。）
+  const canBuy =
+    !teamRole || ["manager", "supervisor", "leader"].includes(teamRole);
+
+  const handleBuy = async () => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      const url = await invoke<string>("bwbrowser_get_purchase_url");
+      window.dispatchEvent(
+        new CustomEvent<{ url: string }>("bw-open-purchase", {
+          detail: { url },
+        }),
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      window.dispatchEvent(
+        new CustomEvent<{ message: string }>("bw-purchase-error", {
+          detail: { message: msg },
+        }),
+      );
+    } finally {
+      setOpening(false);
+    }
+  };
+
   return (
-    <div className="ml-2 flex items-center gap-2">
-      {user.avatar ? (
+    <div className="ml-3 flex min-w-0 items-center gap-2.5">
+      {user?.avatar ? (
         <span
           role="img"
           aria-label={displayName}
-          className="size-5 rounded-full bg-cover bg-center"
+          className="size-[34px] shrink-0 rounded-full bg-cover bg-center"
           style={{ backgroundImage: `url(${user.avatar})` }}
         />
       ) : (
-        <span className="grid size-5 place-items-center rounded-full bg-primary text-[9px] font-bold text-primary-foreground">
+        <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-primary text-sm font-semibold text-primary-foreground">
           {initial}
         </span>
       )}
-      <span className="text-xs font-semibold text-card-foreground">
-        {displayName}
-      </span>
-      {user.teamRole && (
-        <span className="text-[10px] text-muted-foreground">
-          {user.teamRole}
-        </span>
-      )}
+      <div className="flex min-w-0 flex-col justify-center gap-0.5">
+        <div className="flex items-center gap-2">
+          <span
+            className="max-w-40 truncate text-[13px] leading-[15px] font-semibold text-card-foreground"
+            title={displayName}
+          >
+            {displayName}
+          </span>
+          {teamRole ? (
+            <span className="text-[11px] leading-[13px] text-muted-foreground">
+              {teamRole}
+            </span>
+          ) : null}
+        </div>
+        {teamName || planName ? (
+          <div className="flex items-center gap-2">
+            {teamName ? (
+              <span
+                className="max-w-44 truncate text-xs leading-[14px] text-muted-foreground"
+                title={teamName}
+              >
+                {teamName}
+              </span>
+            ) : null}
+            {planName ? (
+              canBuy ? (
+                <button
+                  type="button"
+                  onClick={handleBuy}
+                  disabled={opening}
+                  title="点击购买会员"
+                  className={[
+                    "text-[11px] leading-[13px] font-medium whitespace-nowrap underline-offset-2 transition-colors hover:underline disabled:opacity-60",
+                    planTone(planName),
+                  ].join(" ")}
+                >
+                  {opening ? "打开中…" : planName}
+                </button>
+              ) : (
+                <span
+                  title="仅管理员可购买会员"
+                  className={[
+                    "text-[11px] leading-[13px] font-medium whitespace-nowrap",
+                    planTone(planName),
+                  ].join(" ")}
+                >
+                  {planName}
+                </span>
+              )
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 };
@@ -345,12 +490,13 @@ const HomeHeader = ({
       onPointerCancel={handlePointerEnd}
       onDoubleClick={handleDoubleClick}
       className={cn(
-        "flex h-11 items-center gap-2 border-b border-border bg-card select-none",
-        // Windows: WindowDragArea renders three 44px native-style controls
-        // (minimize + maximize/restore + close) fixed at top-right with
-        // z-50, total 132px wide. Reserve 144px on the right edge so the
-        // "+ New" button and search input clear them with a few pixels of
-        // breathing room and never sit underneath the controls.
+        "flex h-14 items-center gap-2 border-b border-border bg-card select-none",
+        // 56px tall (2026-12-02 方案 A): the left cluster shows two text rows
+        // (username+role / company+plan) around a 34px avatar. Windows: the
+        // right edge holds only the three 44px native-style controls
+        // (minimize + maximize/restore + close, 132px) fixed at top-right
+        // with z-50. Reserve 144px so toolbar controls clear them with
+        // breathing room and never sit underneath.
         isWindows ? "pl-3 pr-[144px]" : null,
         // Linux reserves its space through the inline style below, because the
         // desktop chooses which side the controls sit on and how many there
@@ -384,45 +530,45 @@ const HomeHeader = ({
 
       <UserBadge />
 
-      {/* 爆文库 TAB 切换（2026-11-21）：工作台 / 爆文库，点爆文库整个内容区变网页。
+      {/* 爆文库 TAB 切换（2026-11-21）：工作台 / 爆文库，上下排布——
+          图标在上、文字在下（2026-12-02）。点爆文库整个内容区变网页。
+          2026-12-02：两个 TAB 常显（进网站后台是所有登录用户的入口，
+          不再按 vps_bind 绑定状态显隐）。
           data-baowenku-tab：nonModal 弹窗识别用——点 TAB 不关闭弹窗，改为后台暂存（page.tsx park） */}
-      {baowenkuTab && (
-        <div
-          data-baowenku-tab="true"
-          className="ml-2 flex shrink-0 items-center rounded-md border border-border bg-background p-0.5"
+      <div
+        data-baowenku-tab="true"
+        className="ml-6 flex shrink-0 items-stretch rounded-md border border-border bg-background p-0.5"
+      >
+        <button
+          type="button"
+          className={cn(
+            "flex min-w-16 flex-col items-center justify-center gap-0.5 rounded px-3 py-1 text-xs font-medium transition-colors",
+            baowenkuTab && (baowenkuTab.active || baowenkuTab.purchaseActive)
+              ? "text-muted-foreground hover:text-foreground"
+              : "bg-primary text-primary-foreground",
+          )}
+          onClick={() => baowenkuTab?.onChange(false)}
         >
-          <button
-            type="button"
-            className={cn(
-              "flex h-6 items-center rounded px-2.5 text-xs font-medium transition-colors",
-              !baowenkuTab.active
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => baowenkuTab.onChange(false)}
-          >
-            工作台
-          </button>
-          <button
-            type="button"
-            className={cn(
-              "flex h-6 items-center rounded px-2.5 text-xs font-medium transition-colors",
-              baowenkuTab.active
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            onClick={() => baowenkuTab.onChange(true)}
-          >
-            爆文库
-          </button>
-        </div>
-      )}
+          <DashboardIcon className="size-4 shrink-0" />
+          <span className="leading-none">工作台</span>
+        </button>
+        <button
+          type="button"
+          className={cn(
+            "flex min-w-16 flex-col items-center justify-center gap-0.5 rounded px-3 py-1 text-xs font-medium transition-colors",
+            baowenkuTab?.active
+              ? "bg-primary text-primary-foreground"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+          onClick={() => baowenkuTab?.onChange(true)}
+        >
+          <FlameIcon className="size-4 shrink-0" />
+          <span className="leading-none">爆文库</span>
+        </button>
+      </div>
 
-      {pageTitle ? (
-        <span className="ml-2 text-xs font-semibold text-card-foreground">
-          {pageTitle}
-        </span>
-      ) : null}
+      {/* pageTitle（2026-12-02）：不再渲染标题文字——爆文库 TAB 右侧不显示
+          任何文字；该 prop 仅保留用于判断是否隐藏工作台工具条 */}
 
       {showProfileToolbar && (
         <div className="relative flex min-w-0 flex-1 items-center">

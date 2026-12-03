@@ -54,6 +54,9 @@
 - **账号编辑去重规则**（2026-11-30 拍板已部署）：编辑不去重、添加才去重；sync.php update_account_info 预检移除、accounts.php update_account 双查重移除（备份 .bak_20261130_editdup）；#1302/#1416 带@脏值与在用号真冲突，等用户编辑时改
 - **report.php 收益**（2026-11-30）：daily_income 唯一键不含 NULL，quick_save 改显式 SELECT+UPDATE/INSERT（备份 .bak_20261130_quickfix）；本地稿 _work_report\
 - **Webshell 加固**（2026-11-30 完结）：381 个 .bak/调试脚本隔离 /root/webroot_bak_quarantine_20261130/；nginx 拦 .bak 与 _*.php；遗留 FH/admin.php 硬编码弱口令
+- **短信系统全量切库**（2026-12-03 完结）：存储从 sms_data/ 文件日志切到 MySQL——sms_records（status 1正常0屏蔽2软删、sim_info/device/code 写入时提取）+ sms_keyword_rules（黑白名单，公司隔离，白优先→黑→放行，scope_user_id 可指定成员）；sms_api.php 重写（毫秒时间戳修复、SIM行锚点拆元数据、通话/未知用户不入库）；sms.php 规则管理卡片（manager+super）+被屏蔽列表（恢复/彻底删）；phone_code/api_phone_sms/phone_management/sms_delete 全改查库，对外接口格式不变；旧表 sms_records_bak_20261203、sms_data 打包 /root/sms_data_archive_20261203.tar.gz；本地稿 _work_sms\
+- **黑白名单单卡化**（2026-12-03）：旧「验证码提取关键字黑名单」卡片已废除，关键词迁入 sms_keyword_rules（黑+仅标记=照常显示但不提取码），site_settings 旧键已清空，有效期控件并入黑白名单卡片；sms_api 提取条件=status=1 且 hit 不以「标:」开头
+- **PHP 元数据解析坑**：SmsForwarder 内容尾部元数据（SIM→SubId→时间→设备）要用 SIM 行做锚点一次截断，尾部逐行状态机剥离会因设备行在最尾而失效
 
 ## 遗留待办
 - 客户端 Rust 重编译（用户自行）：ai_rewrite 三层修复 + 密码/书签/Cookie 同步 + 爆文库绑定 + 前端弹窗

@@ -168,6 +168,12 @@ impl Downloader {
         // Never substitute: downloading the current build into the requested
         // version's directory would register a mislabeled install.
         if version_info.version != version {
+          // 清单里没有请求的版本：多半是「幽灵版本」——清单曾短暂登记过后
+          // 回退，被客户端版本缓存的合并机制记住。剔除它，否则每次启动都会
+          // 检测到更新→下载失败→WAYFERN_VERSION_NOT_AVAILABLE 无限重复。
+          self
+            .api_client
+            .remove_version_from_cache("wayfern", version);
           return Err(
             serde_json::json!({
               "code": "WAYFERN_VERSION_NOT_AVAILABLE",

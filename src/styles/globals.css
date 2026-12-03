@@ -421,3 +421,35 @@
 .bw-dialog-parked {
   display: none !important;
 }
+
+/* 工作台 / 爆文库切换滑动动画（2026-12-02）：进爆文库从右侧滑入，
+   回工作台从左侧滑入。display 切换会重新触发 animation，无需 key。
+   prefers-reduced-motion 用户自动跳过。 */
+@keyframes bw-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(48px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes bw-slide-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-48px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bw-slide-in-right {
+    animation: bw-slide-in-right 0.28s cubic-bezier(0.2, 0.8, 0.3, 1);
+  }
+  .bw-slide-in-left {
+    animation: bw-slide-in-left 0.28s cubic-bezier(0.2, 0.8, 0.3, 1);
+  }
+}

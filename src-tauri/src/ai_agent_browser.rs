@@ -513,10 +513,17 @@ pub(crate) fn tool_open_account_browser() -> DynamicTool {
   )
 }
 
+/// 地址等价判断（2026-12-02）：小写化 + 去掉末尾斜杠后比较，避免
+/// 「浏览器启动已落在目标页、助手又导航一遍同一网址」的整页重载。
+fn same_url(a: &str, b: &str) -> bool {
+  let norm = |s: &str| s.trim().to_lowercase().trim_end_matches('/').to_string();
+  norm(a) == norm(b)
+}
+
 pub(crate) fn tool_browser_navigate() -> DynamicTool {
   DynamicTool::new(
     ToolName::new("browser_navigate").expect("tool name is static and valid"),
-    "在已打开的指纹浏览器当前标签页跳转到指定网址，等待页面加载后返回新页面的标题与地址。",
+    "在已打开的指纹浏览器当前标签页跳转到指定网址，等待页面加载后返回新页面的标题与地址。当前页已经在目标地址时不会重复导航。",
     json!({
         "type": "object",
         "properties": {
@@ -529,6 +536,19 @@ pub(crate) fn tool_browser_navigate() -> DynamicTool {
         let url = arg_str(&args, "url").ok_or_else(|| tool_err("缺少 url 参数"))?;
         let profile = current_profile().await.map_err(tool_err)?;
         let mut session = open_session(&profile).await.map_err(tool_err)?;
+        // 已在目标页则跳过导航：浏览器启动常带会话恢复，重复 navigate
+        // 会导致同一页面整页重载一遍（2026-12-02 用户反馈）
+        let (cur_url, cur_title) = page_info(&mut session).await;
+        if same_url(&cur_url, &url) {
+          SNAPSHOT.lock().await.clear();
+          return browser_output(json!({
+              "url": cur_url,
+              "title": cur_title,
+              "skipped": true,
+              "hint": "当前页已在目标地址，未重复导航。需要刷新就用 browser_navigate 传带 ?_=时间戳 的地址，或直接用 browser_snapshot 操作当前页。",
+          }))
+          .await;
+        }
         let (reply, loaded) = session
           .call_then_await_event(
             "Page.navigate",
@@ -548,6 +568,68 @@ pub(crate) fn tool_browser_navigate() -> DynamicTool {
             "title": title,
             "load_completed": loaded,
             "hint": if loaded { "页面已加载。用 browser_snapshot 获取可交互元素清单。" } else { "加载超时（页面可能仍在加载），可稍后用 browser_snapshot 查看当前元素。" },
+        }))
+        .await
+      })
+    },
+  )
+}
+
+/// 截图临时目录：登录过程等关键步骤的页面截图落盘在这里，
+/// 前端通过 ai_agent_screenshot_data 命令读取展示。
+fn shots_dir() -> std::path::PathBuf {
+  std::env::temp_dir().join("bw-agent-shots")
+}
+
+pub(crate) fn tool_browser_screenshot() -> DynamicTool {
+  DynamicTool::new(
+    ToolName::new("browser_screenshot").expect("tool name is static and valid"),
+    "对当前浏览器页面截一张图（JPEG 存本地临时目录），把路径返回给前端在对话里展示，用户能看到页面当前样子。在登录提交后、点击重要按钮后、页面状态变化后调用，让用户看到过程。",
+    json!({
+        "type": "object",
+        "properties": {},
+        "required": []
+    }),
+    move |_args: Value| {
+      Box::pin(async move {
+        let profile = current_profile().await.map_err(tool_err)?;
+        let mut session = open_session(&profile).await.map_err(tool_err)?;
+        let reply = session
+          .call(
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 55 }),
+          )
+          .await
+          .map_err(|e| tool_err(format!("截图失败：{e}")))?;
+        let b64 = reply
+          .get("data")
+          .and_then(Value::as_str)
+          .ok_or_else(|| tool_err("截图返回缺少数据"))?;
+        let bytes = base64::Engine::decode(
+          &base64::engine::general_purpose::STANDARD,
+          b64,
+        )
+        .map_err(|e| tool_err(format!("截图数据解码失败：{e}")))?;
+        let dir = shots_dir();
+        tokio::fs::create_dir_all(&dir)
+          .await
+          .map_err(|e| tool_err(format!("创建截图目录失败：{e}")))?;
+        let path = dir.join(format!(
+          "shot-{}.jpg",
+          std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default()
+        ));
+        tokio::fs::write(&path, &bytes)
+          .await
+          .map_err(|e| tool_err(format!("保存截图失败：{e}")))?;
+        let (url, title) = page_info(&mut session).await;
+        browser_output(json!({
+            "screenshot_file": path.to_string_lossy(),
+            "url": url,
+            "title": title,
+            "hint": "截图已保存并展示给用户，可继续下一步操作。",
         }))
         .await
       })

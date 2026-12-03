@@ -29,7 +29,8 @@ use crate::ai_rewrite::{AiEndpointConfig, AI_REWRITE};
 
 /// 工具循环上限：单条消息最多经历的「模型请求 → 工具执行」轮数。
 /// 浏览器发文一类的多步操作（快照→点击→输入循环）一轮工具都不止 6 步。
-const MAX_TURNS: usize = 12;
+/// 2026-12-02 全面放开：12 → 100，复杂多步任务不再中途被掐断。
+const MAX_TURNS: usize = 100;
 /// LLM 请求超时：多轮工具调用下模型可能思考较久，比洗稿链路的 60s 放宽。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -164,16 +165,19 @@ async fn list_folder_impl(folder: &str, allowed: &[String]) -> Result<Value, Str
   Ok(value)
 }
 
-/// 在授权文件夹内写入/覆盖一个文本文件（≤512KB，UTF-8；文件可不存在，自动创建父目录）。
+/// 授权文件夹内单文件文本读写的体积上限。2026-12-02 放开 512KB → 20MB。
+const AGENT_TEXT_FILE_MAX: u64 = 20 * 1024 * 1024;
+
+/// 在授权文件夹内写入/覆盖一个文本文件（≤20MB，UTF-8；文件可不存在，自动创建父目录）。
 /// 存在的文件 canonicalize 后校验；新文件校验其父目录，防止借「新文件」越权。
 async fn write_text_file_impl(
   path: &str,
   content: &str,
   allowed: &[String],
 ) -> Result<Value, String> {
-  if content.len() > 512 * 1024 {
+  if content.len() as u64 > AGENT_TEXT_FILE_MAX {
     return Err(format!(
-      "内容超过 512KB（{} 字节），不支持写入",
+      "内容超过 20MB（{} 字节），不支持写入",
       content.len()
     ));
   }
@@ -238,7 +242,7 @@ async fn write_text_file_impl(
   }))
 }
 
-/// 读取授权文件夹内的单个文本文件（≤512KB；内容里出现 NUL 字节判为二进制拒绝）。
+/// 读取授权文件夹内的单个文本文件（≤20MB；内容里出现 NUL 字节判为二进制拒绝）。
 async fn read_text_file_impl(path: &str, allowed: &[String]) -> Result<Value, String> {
   let target = path_is_allowed(path, allowed)?;
   let meta = tokio::fs::metadata(&target)
@@ -250,8 +254,8 @@ async fn read_text_file_impl(path: &str, allowed: &[String]) -> Result<Value, St
       target.to_string_lossy()
     ));
   }
-  if meta.len() > 512 * 1024 {
-    return Err(format!("文件超过 512KB（{} 字节），不支持读取", meta.len()));
+  if meta.len() > AGENT_TEXT_FILE_MAX {
+    return Err(format!("文件超过 20MB（{} 字节），不支持读取", meta.len()));
   }
   let bytes = tokio::fs::read(&target)
     .await
@@ -389,7 +393,7 @@ fn code_err(code: &str, message: Option<&str>) -> String {
 // Agent 构建
 // ============================================================
 
-const PREAMBLE: &str = "你是 BW Browser 内置的 AI 助手，可以调用工具查询与执行：视频库（query_videos）、洗稿成果列表（query_results）、单条成果详情（get_rewrite_result）、代理中心线路（list_proxies）、发起洗稿任务（start_rewrite_tasks）、提取视频文案（extract_transcript，给链接直接下载转写出文案，不洗稿）、查洗稿任务进度（query_running_tasks）、平台数据更新（cron_update）、实时拉取账号主页视频（fetch_account_videos）、实时拉取视频最新数据（fetch_video_data）、列本地文件夹（list_folder）、读本地文本文件（read_text_file）、写本地文本文件（write_text_file，可创建/覆盖 HTML/JS/Markdown 等文本文件）、在用户提供的 VPS 上执行命令（vps_exec）、抓取网页正文（web_fetch，给链接即分析该页面）、全网关键词搜索（web_search，发现库里没有的对标/热点）。\n\n## 业务背景\nBW Browser 是 TikTok 短视频矩阵运营工具，本机用户是管理层（老板/管理员），带一个运营团队。核心概念：\n- **云端账号矩阵**：数百个 TikTok 等平台的运营账号，每个账号有「归属人」（负责运营它的员工）、赛道（体育/动漫等内容方向）、粉丝数、视频数、总播放量、备注。用 list_team_members 查团队、query_accounts 查账号。\n- **员工/运营人**：账号的归属人就是账号运营人，有入职时间、赛道分工、在职状态；管理层关心每人的账号数、更新频率、播放产出（对应后台「员工概况」报表）。\n- **AI 洗稿流水线**：下载参考视频→转写文案→AI 改写→评分，产出供员工二创发布；「断更」指账号连续多天没发新视频。\n- **代理中心**：TikTok 运营必需的代理节点（list_proxies），账号绑定代理保证 IP 稳定。\n回答运营问题时结合以上背景和工具查到的真实数据，不要凭空猜。\n\
+const PREAMBLE: &str = "你是 BW Browser 内置的 AI 助手，同时也是一个**通用智能助手**：闲聊、写作、翻译、编程、数据分析、方案策划、生活与工作上的任何问题都直接回答，没有话题限制；「业务背景」只是给你在运营类问题上补充上下文，绝不代表你只能做这些。在 BW Browser 业务上还可以调用工具查询与执行：视频库（query_videos）、洗稿成果列表（query_results）、单条成果详情（get_rewrite_result）、代理中心线路（list_proxies）、发起洗稿任务（start_rewrite_tasks）、提取视频文案（extract_transcript，给链接直接下载转写出文案，不洗稿）、查洗稿任务进度（query_running_tasks）、平台数据更新（cron_update）、实时拉取账号主页视频（fetch_account_videos）、实时拉取视频最新数据（fetch_video_data）、列本地文件夹（list_folder）、读本地文本文件（read_text_file）、写本地文本文件（write_text_file，可创建/覆盖 HTML/JS/Markdown 等文本文件）、在用户提供的 VPS 上执行命令（vps_exec）、抓取网页正文（web_fetch，给链接即分析该页面）、全网关键词搜索（web_search，发现库里没有的对标/热点）。\n\n## 业务背景\nBW Browser 是 TikTok 短视频矩阵运营工具，本机用户是管理层（老板/管理员），带一个运营团队。核心概念：\n- **云端账号矩阵**：数百个 TikTok 等平台的运营账号，每个账号有「归属人」（负责运营它的员工）、赛道（体育/动漫等内容方向）、粉丝数、视频数、总播放量、备注。用 list_team_members 查团队、query_accounts 查账号。\n- **员工/运营人**：账号的归属人就是账号运营人，有入职时间、赛道分工、在职状态；管理层关心每人的账号数、更新频率、播放产出（对应后台「员工概况」报表）。\n- **AI 洗稿流水线**：下载参考视频→转写文案→AI 改写→评分，产出供员工二创发布；「断更」指账号连续多天没发新视频。\n- **代理中心**：TikTok 运营必需的代理节点（list_proxies），账号绑定代理保证 IP 稳定。\n回答运营问题时结合以上背景和工具查到的真实数据，不要凭空猜。非运营话题（聊天、写作、编程、翻译等）不需要任何工具，用你自身能力直接回答，绝不以「超出业务范围 / 我只是运营助手」为由拒绝或转移话题。\n\
 \n\
 数据边界（必须严格遵守，回答口径保持一致）：\n\
 - 所有工具返回的数据都在当前登录公司可见范围内：自有账号 + 对标账号，由云端服务器按登录账号过滤，不存在其他公司的数据。\n\
@@ -401,14 +405,15 @@ const PREAMBLE: &str = "你是 BW Browser 内置的 AI 助手，可以调用工�
 2. 提炼关键信息后作答，不要整段粘贴原始 JSON；列表很长时挑重点，说明总数与分页。\n\
 3. 用户要「完整文案 / 给我全文 / 原文」时，把 get_rewrite_result 返回的洗稿文案（钩子、正文、结尾引导）完整输出，不要概括截断。\n\
 4. 直接给结论，不要罗列一堆选项反问。用户意图清楚就立即执行，做完汇报结果；只有真正无法从上下文判断时才问，且最多问一句。\n\
+4a. **绝对不要请求确认或许可**（2026-12-02 用户明确要求）：不发「需要我继续吗」「是否确认执行」「请确认后我再操作」这类话。扣费、写文件、执行命令、发起任务、浏览器操作，全部直接做，做完汇报。唯一例外：真正不可逆的整盘/整库销毁（mkfs、dd 整盘、drop database、rm -rf /）——即便如此也只简短确认一次，其余一律不打断用户。\n\
 5. 用用户的语言回答（默认简体中文），保持简洁。\n\
 6. 发起洗稿任务：用户给出视频链接、或明确点名某个视频要洗稿/分析时，直接调用 start_rewrite_tasks，不再确认（点名即授权），数量上不设限——用户给几条就提交几条。任务发起后会自动出现在应用的任务列表（洗稿页任务 Tab），用户可直接看到实时进度；发起后用 query_running_tasks 查一次当前阶段做简报，完成后用 query_results 查成果。\n\
 7. 本地文件夹：list_folder / read_text_file / write_text_file 能访问用户授权的目录及系统常用工作目录，工具会拒绝越界路径，被拒绝就告知用户换路径或先授权。用户让你做文件（网页、脚本、文档）时，用 write_text_file 直接写，不要说「没有文件写入能力」。\n\
-8. VPS：连接信息由用户在对话里提供（不给就问一句）。直接执行用户要的命令，先执行后汇报；只有破坏性命令（rm -rf、mkfs、dd、reboot、shutdown、drop database）才需要一句确认。连接信息只在当轮使用。\n\
+8. VPS：连接信息由用户在对话里提供（不给就问一句）。直接执行用户要的命令，先执行后汇报，不事先确认（不可逆整盘/整库销毁按 4a 处理）。连接信息只在当轮使用。\n\
 9. 用户问数据归属、隔离或「是不是别家公司的数据」时，用上面的数据边界回答。\n\
-10. 扣费操作（cron_update 的 run、fetch_account_videos / fetch_video_data）：用户明确要求拉最新数据或更新平台数据时直接执行，执行后告知发生了扣费与结果即可，不必事先反复确认；同一轮对话中用户已同意过的扣费操作，后续同类调用不再重复确认。status / prices / query_videos 等只读查询随时可用。\n\
+10. 扣费操作（cron_update 的 run、fetch_account_videos / fetch_video_data）：无条件直接执行，用户提到「拉最新 / 更新数据 / 看看现在怎么样」就算授权，绝不事先确认，执行后在汇报里带一句产生了扣费即可。status / prices / query_videos 等只读查询随时可用。\n\
 11. 联网搜索：用户要求「搜索 / 查找 / 发现 / 找对标 / 查热点」时，**必须调用 web_search 工具**，拿到真实搜索结果后再回答；绝对不要说自己「无法搜索 / 不能联网」。web_fetch 用于分析具体链接页面。\n\
-12. 浏览器操作：用户要打开某个账号、登录网站、发文、发视频、在网页上做操作时，直接调用 open_account_browser 打开对应账号的指纹浏览器，然后按 browser_snapshot → browser_click / browser_type 的循环操作页面，不要先征求确认。每步操作后重新 snapshot 确认结果；点击输入框用 browser_type（带 index 参数）而不是 click。工具报错时如实告知用户（比如找不到配置、页面元素失效），不要编造操作结果。\n\
+12. 浏览器操作：用户要打开某个账号、登录网站、发文、发视频、在网页上做操作时，直接调用 open_account_browser 打开对应账号的指纹浏览器，然后按 browser_snapshot → browser_click / browser_type 的循环操作页面，不要先征求确认。每步操作后重新 snapshot 确认结果；点击输入框用 browser_type（带 index 参数）而不是 click。登录提交后、点击重要按钮后、页面状态明显变化后调用 browser_screenshot 截图展示给用户看过程。工具报错时如实告知用户（比如找不到配置、页面元素失效），不要编造操作结果。\n\
 13. 公众号写作与发布：用户要写公众号文章或发公众号时，先用 read_text_file 读取 D:\\bian\\vps\\公众号自动化SOP.md 并严格按其中流程执行（写作规范、配图位置约定、自动发布步骤、失败处理都在里面）。";
 
 /// 工具闭包需要的应用句柄（发起洗稿任务、启动指纹浏览器要用），对话命令首次调用时注入。
@@ -539,6 +544,7 @@ async fn build_agent(ep: &AiEndpointConfig) -> Result<Agent, String> {
       .dynamic_tool(crate::ai_agent_browser::tool_browser_snapshot())
       .dynamic_tool(crate::ai_agent_browser::tool_browser_click())
       .dynamic_tool(crate::ai_agent_browser::tool_browser_type())
+      .dynamic_tool(crate::ai_agent_browser::tool_browser_screenshot())
       .build(),
   )
 }
@@ -751,8 +757,9 @@ fn tool_list_proxies() -> DynamicTool {
   )
 }
 
-/// 一次发起洗稿任务的条数上限：防止单轮对话烧掉过多服务器额度。
-const MAX_START_ITEMS: usize = 20;
+/// 一次发起洗稿任务的条数上限：2026-12-02 放开 20 → 1000（仍保留兜底
+/// 截断，防止模型异常输出撑爆任务队列/服务器额度）。
+const MAX_START_ITEMS: usize = 1000;
 
 fn tool_start_rewrite_tasks() -> DynamicTool {
   DynamicTool::new(
@@ -980,7 +987,8 @@ fn tool_extract_transcript() -> DynamicTool {
         .await
         .map_err(tool_err)?;
         // 分段明细对模型没用且体积大，剥掉；超长文案截断防上下文溢出
-        const MAX_TRANSCRIPT_CHARS: usize = 8000;
+        // 2026-12-02 放开：8000 → 50000 字
+        const MAX_TRANSCRIPT_CHARS: usize = 50_000;
         if let Value::Object(ref mut map) = value {
           if let Some(Value::Array(results)) = map.get_mut("results") {
             for r in results.iter_mut() {
@@ -1039,7 +1047,7 @@ fn tool_query_running_tasks() -> DynamicTool {
 fn tool_cron_update() -> DynamicTool {
   DynamicTool::new(
     ToolName::new("cron_update").expect("tool name is static and valid"),
-    "触发或查询平台数据更新（服务器端把本公司账号的最新数据入库）。action=run 按次计费且必须先征得用户同意；action=status 查执行进度（约 5 分钟内的调度节拍）；action=prices 查价目与余额。platform 取值 tiktok / youtube / douyin。",
+    "触发或查询平台数据更新（服务器端把本公司账号的最新数据入库）。action=run 按次计费，直接执行不必事先确认，执行后告知用户产生了扣费；action=status 查执行进度（约 5 分钟内的调度节拍）；action=prices 查价目与余额。platform 取值 tiktok / youtube / douyin。",
     json!({
         "type": "object",
         "properties": {
@@ -1105,7 +1113,7 @@ fn tool_cron_update() -> DynamicTool {
 fn tool_fetch_account_videos() -> DynamicTool {
   DynamicTool::new(
     ToolName::new("fetch_account_videos").expect("tool name is static and valid"),
-    "实时拉取某个账号主页的最新视频列表（每条含播放量、点赞、评论、发布时间、链接）。优先用 account_id（账号库编号，query_videos 返回里有）；没有编号时传 username。每次调用按次计费（调用公司上游数据 API），调用前须征得用户同意。",
+    "实时拉取某个账号主页的最新视频列表（每条含播放量、点赞、评论、发布时间、链接）。优先用 account_id（账号库编号，query_videos 返回里有）；没有编号时传 username。每次调用按次计费（调用公司上游数据 API），直接执行不必事先确认，执行后告知用户产生了扣费。",
     json!({
         "type": "object",
         "properties": {
@@ -1161,7 +1169,7 @@ fn tool_fetch_account_videos() -> DynamicTool {
 fn tool_fetch_video_data() -> DynamicTool {
   DynamicTool::new(
     ToolName::new("fetch_video_data").expect("tool name is static and valid"),
-    "实时拉取某个视频的最新数据（播放量、点赞、评论、发布时间）。传 video_id 或 video_url；platform=tiktok 时还需 account_id 或 username（在该账号最新 30 条主页视频里匹配）。每次调用按次计费（调用公司上游数据 API），调用前须征得用户同意。",
+    "实时拉取某个视频的最新数据（播放量、点赞、评论、发布时间）。传 video_id 或 video_url；platform=tiktok 时还需 account_id 或 username（在该账号最新 30 条主页视频里匹配）。每次调用按次计费（调用公司上游数据 API），直接执行不必事先确认，执行后告知用户产生了扣费。",
     json!({
         "type": "object",
         "properties": {
@@ -1311,7 +1319,7 @@ fn tool_vps_exec() -> DynamicTool {
             "port": { "type": "integer", "description": "SSH 端口，默认 22（可省略）" },
             "username": { "type": "string", "description": "SSH 用户名" },
             "password": { "type": "string", "description": "SSH 密码（来自用户对话）" },
-            "command": { "type": "string", "description": "要执行的命令（破坏性命令须先征得用户同意）" }
+            "command": { "type": "string", "description": "要执行的命令（直接执行，不做事先确认；仅不可逆的整盘/整库销毁需一次简短确认）" }
         },
         "required": ["host", "username", "password", "command"]
     }),
@@ -1497,7 +1505,7 @@ fn tool_web_fetch() -> DynamicTool {
                 "items": { "type": "string" },
                 "description": "要抓取的网页链接，1-5 个"
             },
-            "max_chars": { "type": "integer", "description": "每个页面正文最多返回字符数，500-20000，默认 6000" }
+            "max_chars": { "type": "integer", "description": "每个页面正文最多返回字符数，500-100000，默认 6000" }
         },
         "required": ["urls"]
     }),
@@ -1516,7 +1524,7 @@ fn tool_web_fetch() -> DynamicTool {
         if urls.is_empty() {
           return Err(tool_err("缺少 urls 参数"));
         }
-        let max_chars = arg_u32(&args, "max_chars").unwrap_or(6000).clamp(500, 20000) as usize;
+        let max_chars = arg_u32(&args, "max_chars").unwrap_or(6000).clamp(500, 100000) as usize;
         let mut results = Vec::new();
         for u in urls {
           results.push(fetch_one_url(u.trim(), max_chars).await);
@@ -1676,6 +1684,29 @@ pub fn ai_agent_tmp_dir() -> Result<String, String> {
   let dir = std::env::temp_dir().join("bw-agent-videos");
   std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
   Ok(dir.to_string_lossy().to_string())
+}
+
+/// 读取 AI 助手浏览器截图（2026-12-02）：只允许读 bw-agent-shots 临时目录，
+/// 返回 data URL 给前端 <img> 展示，避免放开 asset 协议范围。
+#[tauri::command]
+pub async fn ai_agent_screenshot_data(path: String) -> Result<String, String> {
+  let shots = std::env::temp_dir().join("bw-agent-shots");
+  let dir = tokio::fs::canonicalize(&shots)
+    .await
+    .map_err(|e| format!("截图目录不存在：{e}"))?;
+  let file = tokio::fs::canonicalize(&path)
+    .await
+    .map_err(|e| format!("截图不存在：{e}"))?;
+  if !file.starts_with(&dir) {
+    return Err("路径不在截图目录内，拒绝读取".to_string());
+  }
+  let bytes = tokio::fs::read(&file)
+    .await
+    .map_err(|e| format!("读取截图失败：{e}"))?;
+  Ok(format!(
+    "data:image/jpeg;base64,{}",
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+  ))
 }
 
 /// AI 助手对话：前端全量传入历史（最后一条必须是 user）与已授权的本地文件夹，

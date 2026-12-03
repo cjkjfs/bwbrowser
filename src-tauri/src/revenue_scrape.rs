@@ -559,7 +559,7 @@ async fn close_probe_tab(ws_url: &str, tid: &str, name: &str) {
 }
 
 /// 从 studio URL 中提取 channel_id（UC 开头 12 位以上）。
-fn extract_channel_id(url: &str) -> Option<String> {
+pub(crate) fn extract_channel_id(url: &str) -> Option<String> {
   let segs: Vec<&str> = url.split('/').collect();
   for (i, seg) in segs.iter().enumerate() {
     if *seg == "channel" {

@@ -172,6 +172,17 @@ pub async fn bwbrowser_upload_full_cookies(
   );
   let profile = find_account_profile(account_id, &account_name)?;
   let pm = crate::profile::manager::ProfileManager::instance();
+  // 浏览器运行中拒绝导出：运行中 Cookie 库被浏览器实时写入（WAL），
+  // 快照可能不完整，最新登录态也可能尚未刷盘；与「注入」同款轻量检测
+  if profile
+    .process_id
+    .is_some_and(crate::proxy_storage::is_process_running)
+  {
+    return Ok(json!({
+      "uploaded": false,
+      "message": "该账号的浏览器正在运行，请先关闭浏览器窗口后再上传（运行中导出的 Cookie 可能不完整，最新登录态可能未刷盘而丢失）。"
+    }));
+  }
   let json = export_full_cookies(&profile, &pm.get_profiles_dir())?;
   let Some(json) = json else {
     return Ok(json!({

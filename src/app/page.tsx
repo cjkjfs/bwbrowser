@@ -614,9 +614,11 @@ export default function Home() {
   const [baowenkuTabActive, setBaowenkuTabActive] = useState(
     () => localStorage.getItem("baowenku_tab_active") === "1",
   );
+  // 工作台/爆文库滑入动画开关（2026-12-02）：首次点 TAB 切换后才启用，
+  // 启动时不播动画
+  const [tabAnimated, setTabAnimated] = useState(false);
   const [baowenkuUrl, setBaowenkuUrl] = useState<string | null>(null);
   const [baowenkuLoading, setBaowenkuLoading] = useState(false);
-  const [baowenkuBound, setBaowenkuBound] = useState(false);
   // 登录态监测辅助（2026-11-23）：URL 设置时间（宽限期判断）、自动重登计数、
   // 上次重登时间、放弃提示标记（均为 ref，避免 state 重渲染干扰监测循环）。
   const baowenkuUrlSetAtRef = useRef(0);
@@ -641,27 +643,8 @@ export default function Home() {
         setBaowenkuLoading(false);
       });
   }, []);
-  // 绑定状态：决定标题栏是否显示爆文库 TAB
-  useEffect(() => {
-    let cancelled = false;
-    const refreshBind = () => {
-      invoke<{ success: boolean; bound?: boolean }>("bwbrowser_vps_bind_info")
-        .then((d) => {
-          if (!cancelled) setBaowenkuBound(!!(d.success && d.bound));
-        })
-        .catch(() => {
-          if (!cancelled) setBaowenkuBound(false);
-        });
-    };
-    refreshBind();
-    const unbind = listen("vps-bind-changed", refreshBind);
-    const unauth = listen("cloud-auth-changed", refreshBind);
-    return () => {
-      cancelled = true;
-      void unbind.then((fn) => fn());
-      void unauth.then((fn) => fn());
-    };
-  }, []);
+  // 绑定状态监听已移除（2026-12-02）：工作台/爆文库 TAB 常显、进网站后台
+  // 不再有绑定门槛，无需跟踪 vps_bind 状态。
   // TAB 激活但还没拉过 URL（首次点开 / 启动时恢复了上次的 TAB）→ 拉取
   useEffect(() => {
     if (baowenkuTabActive && !baowenkuUrl && !baowenkuLoading) {
@@ -669,10 +652,22 @@ export default function Home() {
     }
   }, [baowenkuTabActive, baowenkuUrl, baowenkuLoading, fetchBaowenkuUrl]);
   const toggleBaowenkuTab = useCallback((active: boolean) => {
+    // 首次切换后启用滑入动画（2026-12-02）：避免应用启动时主内容区
+    // 播放一次无意义的入场动画。
+    setTabAnimated(true);
     // 切回工作台：清空自动重登计数，下次进爆文库重新计
     if (!active) {
       baowenkuReloginCountRef.current = 0;
       baowenkuGiveUpToastRef.current = false;
+      // 点「工作台」TAB 同时关闭购买会员面板（2026-12-02）：购买页打开时
+      // 工作台 TAB 不选中，点击即视为回到工作台。
+      setPurchaseOpen(false);
+      setPurchaseUrl(null);
+    }
+    // 进爆文库时关闭购买会员面板（2026-12-02）：两个全页视图互斥，
+    // 爆文库 TAB 点击必须覆盖掉已打开的购买页。
+    if (active) {
+      setPurchaseOpen(false);
     }
     // 后台暂存/恢复打开中的弹窗（2026-11-28）：nonModal 弹窗点 TAB 会被
     // Radix outside-click 关掉，用户要求切爆文库回来弹窗还在。做法：切走时
@@ -691,6 +686,37 @@ export default function Home() {
     // 每 5 秒上报登录态，未登录时自动重拉 auto_login URL 重载 iframe。
     setBaowenkuTabActive(active);
     localStorage.setItem("baowenku_tab_active", active ? "1" : "0");
+  }, []);
+
+  // ===== 购买会员面板（2026-12-02） =====
+  // 标题栏右上角「购买会员」按钮 → window-drag-area 派发 bw-open-purchase
+  // 事件（携带 PHP 服务器套餐充值页 auto_login URL）→ 这里打开内嵌 iframe
+  // 面板。与爆文库 TAB 互斥：打开购买面板自动切走爆文库，关闭自动切回。
+  const [purchaseUrl, setPurchaseUrl] = useState<string | null>(null);
+  const [purchaseOpen, setPurchaseOpen] = useState(false);
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ url?: string }>).detail;
+      if (!detail?.url) return;
+      setPurchaseUrl(detail.url);
+      setPurchaseOpen(true);
+      setBaowenkuTabActive(false);
+      localStorage.setItem("baowenku_tab_active", "0");
+    };
+    const onError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      showErrorToast(`打开购买会员失败: ${detail?.message ?? "未知错误"}`);
+    };
+    window.addEventListener("bw-open-purchase", onOpen);
+    window.addEventListener("bw-purchase-error", onError);
+    return () => {
+      window.removeEventListener("bw-open-purchase", onOpen);
+      window.removeEventListener("bw-purchase-error", onError);
+    };
+  }, []);
+  const closePurchase = useCallback(() => {
+    setPurchaseOpen(false);
+    setPurchaseUrl(null);
   }, []);
 
   // ===== 爆文库内嵌页弹窗桥（2026-11-22，2026-11-24 整体改造） =====
@@ -2621,18 +2647,18 @@ export default function Home() {
               selectedGroupId={selectedGroupId}
               onGroupSelect={handleSelectGroup}
               pageTitle={subPageTitle}
-              baowenkuTab={
-                baowenkuBound
-                  ? {
-                      active: baowenkuTabActive,
-                      onChange: toggleBaowenkuTab,
-                    }
-                  : undefined
-              }
+              baowenkuTab={{
+                active: baowenkuTabActive,
+                onChange: toggleBaowenkuTab,
+                purchaseActive: purchaseOpen,
+              }}
             />
             <div className="flex min-h-0 flex-1">
               <div
-                className={cn("flex shrink-0", baowenkuTabActive && "hidden")}
+                className={cn(
+                  "flex shrink-0",
+                  (baowenkuTabActive || purchaseOpen) && "hidden",
+                )}
               >
                 <RailNav
                   currentPage={currentPage}
@@ -2645,7 +2671,11 @@ export default function Home() {
               <main
                 className={cn(
                   "min-w-0 flex-1 flex-col overflow-hidden",
-                  baowenkuTabActive ? "hidden" : "flex",
+                  baowenkuTabActive || purchaseOpen
+                    ? "hidden"
+                    : tabAnimated
+                      ? "flex bw-slide-in-left"
+                      : "flex",
                 )}
               >
                 {currentPage === "profiles" && !isBwbrowserLogin && (
@@ -3016,7 +3046,11 @@ export default function Home() {
               <div
                 className={cn(
                   "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
-                  baowenkuTabActive ? "flex" : "hidden",
+                  baowenkuTabActive && !purchaseOpen
+                    ? tabAnimated
+                      ? "flex bw-slide-in-right"
+                      : "flex"
+                    : "hidden",
                 )}
               >
                 <div className="min-h-0 flex-1">
@@ -3030,6 +3064,57 @@ export default function Home() {
                   ) : (
                     <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                       {baowenkuLoading ? "正在打开爆文库..." : ""}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* 购买会员面板（2026-12-02）：标题栏「购买会员」按钮触发，
+                  内嵌 PHP 服务器套餐充值页（auto_login 自动登录）。带顶栏：标题
+                  + 关闭按钮；关闭回到工作台（购买页无内页导航，无需互斥 TAB，
+                  与爆文库切换时由状态互斥处理）。 */}
+              <div
+                className={cn(
+                  "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
+                  purchaseOpen ? "flex" : "hidden",
+                )}
+              >
+                <div className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-card px-4">
+                  <span className="text-sm font-semibold text-card-foreground">
+                    购买会员
+                  </span>
+                  <button
+                    type="button"
+                    onClick={closePurchase}
+                    className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                    aria-label="关闭购买会员"
+                  >
+                    <svg
+                      width="10"
+                      height="10"
+                      viewBox="0 0 10 10"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.2"
+                      role="img"
+                      aria-label="关闭"
+                    >
+                      <line x1="1" y1="1" x2="9" y2="9" />
+                      <line x1="9" y1="1" x2="1" y2="9" />
+                    </svg>
+                  </button>
+                </div>
+                <div className="min-h-0 flex-1">
+                  {purchaseUrl ? (
+                    <iframe
+                      key={purchaseUrl}
+                      src={purchaseUrl}
+                      title="购买会员"
+                      className="h-full w-full border-0"
+                    />
+                  ) : (
+                    <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                      正在打开购买会员...
                     </div>
                   )}
                 </div>

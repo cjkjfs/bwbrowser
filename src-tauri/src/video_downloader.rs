@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Runtime};
+use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::Mutex;
 
 /// 下载任务状态
@@ -36,6 +36,9 @@ pub struct DownloadTask {
   pub id: String,
   pub url: String,
   pub title: Option<String>,
+  /// 视频作者/上传者（yt-dlp uploader，报告与展示用）
+  #[serde(default)]
+  pub uploader: Option<String>,
   pub status: DownloadStatus,
   pub progress: f64,           // 0-100
   pub speed_text: String,      // 可读速度文本
@@ -61,6 +64,10 @@ pub struct DownloadTask {
   /// 下载时的评论数（yt-dlp comment_count）
   #[serde(default)]
   pub comment_count: Option<u64>,
+  /// 视频上传日期（yt-dlp upload_date，YYYYMMDD；平台不提供为 None）。
+  /// 2026-12-02 新增：任务列表展示 + 可选拼进文件名。
+  #[serde(default)]
+  pub upload_date: Option<String>,
 }
 
 impl DownloadTask {
@@ -69,6 +76,7 @@ impl DownloadTask {
       id: uuid::Uuid::new_v4().to_string(),
       url,
       title: None,
+      uploader: None,
       status: DownloadStatus::Waiting,
       progress: 0.0,
       speed_text: String::new(),
@@ -86,6 +94,7 @@ impl DownloadTask {
       view_count: None,
       like_count: None,
       comment_count: None,
+      upload_date: None,
     }
   }
 }
@@ -102,6 +111,31 @@ pub struct DownloadSettings {
   #[serde(default = "default_true")]
   pub cookie_from_system_browser: bool,
   pub proxy_id: Option<String>, // None = 直连
+  /// 文件名组件开关（2026-12-02）：上传者 / 上传日期 / 标题 / 视频ID / 播放量 / 平台
+  /// 六段可任意组合；拼接顺序按 filename_order（用户勾选顺序）。
+  #[serde(default = "default_true")]
+  pub filename_include_uploader: bool,
+  #[serde(default)]
+  pub filename_include_upload_date: bool,
+  #[serde(default = "default_true")]
+  pub filename_include_title: bool,
+  #[serde(default = "default_true")]
+  pub filename_include_video_id: bool,
+  /// 文件名包含下载时播放量（平台不提供落 NA）。默认关。
+  #[serde(default)]
+  pub filename_include_view_count: bool,
+  /// 文件名包含平台名（yt-dlp extractor，如 Youtube/TikTok）。默认关。
+  #[serde(default)]
+  pub filename_include_platform: bool,
+  /// 组件启用顺序（用户勾选顺序记录）：值为
+  /// uploader/upload_date/title/video_id/view_count/platform。
+  /// 空或未记录的已启用组件按固定顺序补在后面（兼容旧配置）。
+  #[serde(default)]
+  pub filename_order: Vec<String>,
+  /// 同时下载视频封面（2026-12-02 可选开关）：yt-dlp --write-thumbnail，
+  /// 有 ffmpeg 时转 jpg，封面与视频同名放同一目录。默认关。
+  #[serde(default)]
+  pub download_thumbnail: bool,
 }
 
 fn default_true() -> bool {
@@ -128,6 +162,14 @@ impl Default for DownloadSettings {
       cookie_from_browser: true,
       cookie_from_system_browser: true,
       proxy_id: None,
+      filename_include_uploader: true,
+      filename_include_upload_date: false,
+      filename_include_title: true,
+      filename_include_video_id: true,
+      filename_include_view_count: false,
+      filename_include_platform: false,
+      filename_order: Vec::new(),
+      download_thumbnail: false,
     }
   }
 }
@@ -491,6 +533,15 @@ impl VideoDownloader {
           };
         } else {
           inner.settings = saved;
+        }
+        // 迁移（2026-12-02）：旧单开关 filename_upload_date → 新四开关。
+        // 新配置已写 filename_include_upload_date 键时以新键为准。
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+          if v.get("filename_include_upload_date").is_none()
+            && v.get("filename_upload_date") == Some(&serde_json::Value::Bool(true))
+          {
+            inner.settings.filename_include_upload_date = true;
+          }
         }
       }
     }
@@ -1842,6 +1893,7 @@ async fn run_single_download_inner<R: Runtime>(
   let _ = std::fs::create_dir_all(&log_dir);
   let log_path = log_dir.join(format!("download_{}.log", task_id));
   let start_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+  let start_instant = std::time::Instant::now();
   let header = format!(
     "\n[{}] === 共享 Cookie 重跑（追加日志，前段为首次尝试） ===\nURL: {}\n",
     start_time, url
@@ -1934,6 +1986,9 @@ async fn run_single_download_inner<R: Runtime>(
     info_file.to_string_lossy().to_string(),
     "--print-to-file".to_string(),
     "before_dl:BW_INFO_COMMENT_COUNT:%(comment_count|NA)s".to_string(),
+    info_file.to_string_lossy().to_string(),
+    "--print-to-file".to_string(),
+    "before_dl:BW_INFO_UPLOAD_DATE:%(upload_date|NA)s".to_string(),
     info_file.to_string_lossy().to_string(),
   ];
 
@@ -2066,7 +2121,7 @@ async fn run_single_download_inner<R: Runtime>(
       let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
       format!("{}_{}.%(ext)s", bare_stream_platform_label(url), stamp)
     } else {
-      "%(uploader|Unknown)s_%(title).80B_%(id)s.%(ext)s".to_string()
+      build_filename_template(settings)
     }
   }));
 
@@ -2180,6 +2235,16 @@ async fn run_single_download_inner<R: Runtime>(
   if ffmpeg_path.exists() {
     args.push("--ffmpeg-location".to_string());
     args.push(ffmpeg_path.to_string_lossy().to_string());
+  }
+
+  // 下载封面（2026-12-02 可选开关）：封面与视频同名放同一目录；
+  // 有 ffmpeg 时统一转 jpg（YouTube 默认 webp）。无 ffmpeg 时保留原始格式。
+  if settings.download_thumbnail {
+    args.push("--write-thumbnail".to_string());
+    if ffmpeg_path.exists() {
+      args.push("--convert-thumbnails".to_string());
+      args.push("jpg".to_string());
+    }
   }
 
   // cookie - 从浏览器导出
@@ -2451,6 +2516,7 @@ async fn run_single_download_inner<R: Runtime>(
   {
     let exists = yt_dlp.exists();
     let args_str = args.join(" ");
+    let prelude_ms = start_instant.elapsed().as_millis();
     let _ = std::fs::OpenOptions::new()
       .create(true)
       .append(true)
@@ -2460,7 +2526,10 @@ async fn run_single_download_inner<R: Runtime>(
         writeln!(f, "\n[诊断] yt-dlp 路径: {}", yt_dlp.display())?;
         writeln!(f, "[诊断] 文件是否存在: {}", exists)?;
         writeln!(f, "[诊断] 完整命令: {} {}", yt_dlp.display(), args_str)?;
-        writeln!(f, "[诊断] 准备 spawn 进程...")?;
+        writeln!(
+          f,
+          "[诊断] 准备 spawn 进程...（任务启动→spawn 前耗时 {prelude_ms}ms）"
+        )?;
         Ok(())
       });
   }
@@ -2650,6 +2719,12 @@ async fn run_single_download_inner<R: Runtime>(
   // 上一次发出进度事件的原始行：m3u8 碎片下载会重复输出完全相同的进度行
   // （2501 碎片可产生 2.7 万行），逐行发事件会以数百次/秒的频率轰炸前端
   let mut last_progress_line = String::new();
+  // 进度事件限流：主窗口在后台（最小化/隐藏）时 WebView2 会被节流挂起，
+  // 高频 progress 事件的 IPC eval 请求在队列里堆积，用户切回主窗口时积压
+  // 事件一次性爆发，导致白屏/未响应数秒。因此：主窗口不可见时直接跳过
+  // emit（前端切回时由 video_download_list_tasks 全量拉取兜底）；可见时
+  // 限制为每任务每 250ms 最多一条。
+  let mut last_progress_emit: Option<std::time::Instant> = None;
 
   // 异步循环：接收行 + 更新状态
   loop {
@@ -2724,7 +2799,32 @@ async fn run_single_download_inner<R: Runtime>(
               "total": total,
               "status": "downloading"
             });
-            let _ = app.emit("video-download:progress", &event);
+            let now = std::time::Instant::now();
+            let within_cooldown = match last_progress_emit {
+              Some(t) => now.duration_since(t) < std::time::Duration::from_millis(250),
+              None => false,
+            };
+            if !within_cooldown {
+              // 主窗口不可见（最小化/隐藏）时跳过 emit，防止后台 WebView2
+              // 节流期间事件堆积、切回时爆发卡死 UI。任务状态本身已在内存
+              // 更新（update_task_progress），前端切回时全量拉取兜底。
+              let main_window_ready = match app.get_webview_window("main") {
+                Some(win) => {
+                  let visible = win.is_visible().unwrap_or(true);
+                  let minimized = win.is_minimized().unwrap_or(false);
+                  visible && !minimized
+                }
+                None => true,
+              };
+              if main_window_ready {
+                last_progress_emit = Some(now);
+                let _ = app.emit("video-download:progress", &event);
+              } else {
+                // 重置节流计时：窗口一直不可见时每次都走到这里，切回前台
+                // 后第一条进度立即发出，避免前端长时间停留在旧进度
+                last_progress_emit = None;
+              }
+            }
           }
         }
 
@@ -2926,6 +3026,27 @@ async fn run_single_download_inner<R: Runtime>(
               writeln!(f, "[调试] 最终路径: {}", file_path.display())
             });
         }
+
+        // 下载成功报告：追加写到下载目录「下载报告.txt」（不覆盖）
+        let (r_title, r_uploader, r_view, r_comment) = {
+          let inner = dl.inner.lock().await;
+          let t = inner.tasks.get(task_id);
+          (
+            t.and_then(|x| x.title.clone()),
+            t.and_then(|x| x.uploader.clone()),
+            t.and_then(|x| x.view_count),
+            t.and_then(|x| x.comment_count),
+          )
+        };
+        append_download_report(
+          &output_dir,
+          url,
+          r_title.as_deref(),
+          r_uploader.as_deref(),
+          r_view,
+          r_comment,
+          &file_path,
+        );
       } else {
         // 文件不存在，列出目录看看有什么
         let _ = std::fs::OpenOptions::new()
@@ -4111,6 +4232,156 @@ async fn export_account_cookies_to_file(
   Ok(true)
 }
 
+/// 按下载 URL 判定平台，返回 CDP `Network.getCookies` 的过滤 URL 清单。
+/// 返回空 = 未知平台，调用方回退全量导出（getAllCookies）。
+/// 说明：YouTube 的登录会话 Cookie（SID 系）在 .google.com 域，必须一并带上；
+/// 抖音含分享域 iesdouyin.com；B 站含短链 b23.tv（cookie 落在 bilibili.com）。
+fn cookie_match_urls(download_url: Option<&str>) -> Vec<&'static str> {
+  let lower = download_url.unwrap_or("").to_lowercase();
+  if is_douyin_url(&lower) {
+    vec!["https://www.douyin.com/", "https://www.iesdouyin.com/"]
+  } else if lower.contains("tiktok.com") {
+    vec!["https://www.tiktok.com/"]
+  } else if lower.contains("bilibili.com") || lower.contains("b23.tv") {
+    vec!["https://www.bilibili.com/", "https://b23.tv/"]
+  } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+    vec![
+      "https://www.youtube.com/",
+      "https://www.google.com/",
+      "https://youtu.be/",
+    ]
+  } else {
+    Vec::new()
+  }
+}
+
+/// 按设置拼文件名模板（yt-dlp -o）。
+/// 六个组件（上传者/上传日期/标题/视频ID/播放量/平台）按 filename_order
+/// （用户勾选顺序）用下划线连接；未记录顺序的已启用组件按固定顺序补后
+/// （兼容旧配置）；全部关闭时兜底 `%(id)s`（否则同名互相覆盖，
+/// yt-dlp 会判「已下载」跳过）。
+fn build_filename_template(settings: &DownloadSettings) -> String {
+  // (键, yt-dlp 模板片段)；顺序 = 兜底固定顺序
+  let candidates: [(&str, &str); 6] = [
+    ("uploader", "%(uploader|Unknown)s"),
+    ("upload_date", "%(upload_date>%Y%m%d|NA)s"),
+    ("title", "%(title).80B"),
+    ("video_id", "%(id)s"),
+    ("view_count", "%(view_count|NA)s"),
+    // extractor 为 yt-dlp 平台名（Youtube/TikTok/Douyin/BiliBili 等）
+    ("platform", "%(extractor_key|Unknown)s"),
+  ];
+  let enabled = |key: &str| -> bool {
+    match key {
+      "uploader" => settings.filename_include_uploader,
+      "upload_date" => settings.filename_include_upload_date,
+      "title" => settings.filename_include_title,
+      "video_id" => settings.filename_include_video_id,
+      "view_count" => settings.filename_include_view_count,
+      "platform" => settings.filename_include_platform,
+      _ => false,
+    }
+  };
+  let mut chosen: Vec<&str> = Vec::new();
+  // 1) 按 filename_order（用户勾选顺序）拼已启用组件
+  for key in &settings.filename_order {
+    if let Some((_, tpl)) = candidates.iter().find(|(k, _)| k == key) {
+      if enabled(key) && !chosen.contains(tpl) {
+        chosen.push(tpl);
+      }
+    }
+  }
+  // 2) 已启用但不在顺序清单里的组件，按固定顺序补到后面（兼容旧配置）
+  for (k, tpl) in candidates.iter() {
+    if enabled(k) && !chosen.contains(tpl) {
+      chosen.push(tpl);
+    }
+  }
+  if chosen.is_empty() {
+    "%(id)s.%(ext)s".to_string()
+  } else {
+    format!("{}.%(ext)s", chosen.join("_"))
+  }
+}
+
+/// 从 URL 判定平台中文名（下载报告「平台」字段用）
+fn platform_label(url: &str) -> &'static str {
+  let lower = url.to_lowercase();
+  if is_douyin_url(&lower) {
+    "抖音"
+  } else if lower.contains("tiktok.com") {
+    "TikTok"
+  } else if lower.contains("bilibili.com") || lower.contains("b23.tv") {
+    "哔哩哔哩"
+  } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+    "YouTube"
+  } else if lower.contains("novelquickapp.com/s/")
+    || lower.contains("hainanyuyue.com/s/")
+    || lower.contains("hainanyuyue.com/share/")
+  {
+    "红果短剧"
+  } else if lower.contains("wco") {
+    "WCOStream"
+  } else {
+    "其他"
+  }
+}
+
+/// 追加一条下载成功报告到下载目录的「下载报告.txt」（不覆盖，只追加）。
+/// 每条以分隔线开头，字段：下载时间/作者/标题/链接/播放量/评论/平台/存放路径。
+/// 平台不提供的统计项写「未提供」。
+fn append_download_report(
+  output_dir: &std::path::Path,
+  url: &str,
+  title: Option<&str>,
+  uploader: Option<&str>,
+  view_count: Option<u64>,
+  comment_count: Option<u64>,
+  file_path: &std::path::Path,
+) {
+  let fmt_count = |v: Option<u64>| -> String {
+    match v {
+      Some(n) => {
+        // 千分位
+        let s = n.to_string();
+        let mut out = String::new();
+        let bytes = s.as_bytes();
+        for (i, c) in s.chars().enumerate() {
+          if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+          }
+          out.push(c);
+        }
+        out
+      }
+      None => "未提供".to_string(),
+    }
+  };
+  let line = format!(
+    "──────────────────────────\n下载时间: {}\n作者: {}\n标题: {}\n链接: {}\n播放量: {}\n评论: {}\n平台: {}\n存放路径: {}\n\n",
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+    uploader.unwrap_or("未知"),
+    title.unwrap_or("未知"),
+    url,
+    fmt_count(view_count),
+    fmt_count(comment_count),
+    platform_label(url),
+    file_path.display(),
+  );
+  let report_path = output_dir.join("下载报告.txt");
+  match std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&report_path)
+    .and_then(|mut f| {
+      use std::io::Write;
+      f.write_all(line.as_bytes())
+    }) {
+    Ok(_) => log::info!("[video_download] 下载报告已追加: {}", report_path.display()),
+    Err(e) => log::warn!("[video_download] 下载报告写入失败: {e}"),
+  }
+}
+
 /// 从指定浏览器 profile 实时导出最新 Cookie（本地优先）。
 /// 优先级：yt-dlp 直读 profile > CDP 实时内存 > SQLite 数据库。
 /// 全部失败返回 Err，由调用方决定回退服务端快照 / 下一个候选账号。
@@ -4151,8 +4422,10 @@ async fn try_export_profile_fresh(
     }
   }
 
-  // 2) CDP 实时导出（浏览器开着时能读到内存中的全部 cookie）
-  match crate::cookie_sync::export_cookies_via_cdp(profile).await {
+  // 2) CDP 实时导出（浏览器开着时能读到内存中的全部 cookie）。
+  // 按平台 URL 过滤导出，避免全量几千条 cookie 序列化阻塞前台浏览器 UI。
+  let cdp_match_urls = cookie_match_urls(Some(cookie_url));
+  match crate::cookie_sync::export_cookies_via_cdp(profile, &cdp_match_urls).await {
     Ok(cookie_json) => {
       let cookies: Vec<serde_json::Value> =
         serde_json::from_str(&cookie_json).map_err(|e| format!("解析 cookie 失败: {e}"))?;
@@ -4273,6 +4546,7 @@ async fn export_vps_cookies_to_file<R: Runtime>(
 
   // 列出全部本地 profile（后续按「账号名后缀」定位指定 Cookie 源账号的 profile），
   // 全程不消耗掉该 Vec。
+  let cookie_stage_start = std::time::Instant::now();
   let pm = crate::profile::manager::ProfileManager::instance();
   let profiles = pm.list_profiles().map_err(|e| e.to_string())?;
   let profiles_dir = pm.get_profiles_dir();
@@ -4359,8 +4633,13 @@ async fn export_vps_cookies_to_file<R: Runtime>(
     running.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
   );
   for rp in running {
-    match crate::cookie_sync::export_cookies_via_cdp(rp).await {
+    // 按平台 URL 过滤导出：前台窗口正在被用户操作，全量 getAllCookies 的大
+    // JSON 序列化会短暂冻结指纹浏览器 UI；getCookies 只取目标平台几十条。
+    let match_urls = cookie_match_urls(download_url);
+    let t_cdp = std::time::Instant::now();
+    match crate::cookie_sync::export_cookies_via_cdp(rp, &match_urls).await {
       Ok(cookie_json) => {
+        let cdp_ms = t_cdp.elapsed().as_millis();
         let cookies: Vec<serde_json::Value> = match serde_json::from_str(&cookie_json) {
           Ok(v) => v,
           Err(e) => {
@@ -4379,8 +4658,9 @@ async fn export_vps_cookies_to_file<R: Runtime>(
             rp.name
           );
           log_task(&format!(
-            "当前运行窗口「{}」无目标平台登录 Cookie，走候选账号链",
-            rp.name
+            "当前运行窗口「{}」无目标平台登录 Cookie，跳过（走候选账号链，CDP 导出 {cdp_ms}ms，{} 条）",
+            rp.name,
+            cookies.len()
           ));
           continue;
         }
@@ -4391,8 +4671,10 @@ async fn export_vps_cookies_to_file<R: Runtime>(
           rp.name
         );
         log_task(&format!(
-          "✓ Cookie 来自当前运行中的浏览器窗口「{}」（CDP 实时导出，本浏览器优先）",
-          rp.name
+          "✓ Cookie 来自当前运行中的浏览器窗口「{}」（CDP 实时导出，本浏览器优先，{cdp_ms}ms，{} 条，Cookie 环节累计 {}ms）",
+          rp.name,
+          cookies.len(),
+          cookie_stage_start.elapsed().as_millis()
         ));
         // profile 名以「_账号id」结尾时（与候选账号匹配同一约定），
         // 提供该 id 让代理跟随此账号的后台登录节点，IP 与会话同源
@@ -4413,9 +4695,20 @@ async fn export_vps_cookies_to_file<R: Runtime>(
           rp.name,
           e
         );
+        log_task(&format!(
+          "运行窗口「{}」CDP 导出失败: {e}（{}ms），试下一个运行窗口",
+          rp.name,
+          t_cdp.elapsed().as_millis()
+        ));
       }
     }
   }
+
+  // 运行窗口全部没有可用 Cookie → 走候选账号链
+  log_task(&format!(
+    "运行窗口 Cookie 导出环节累计 {}ms 后进入候选账号链",
+    cookie_stage_start.elapsed().as_millis()
+  ));
 
   // 依次尝试各 Cookie 来源账号（优先级降序，先开优先）：每个账号先实时导出
   // 本地 profile 的 Cookie（浏览器开着就能拿到最新登录态），本地不可用再回退
@@ -4813,12 +5106,30 @@ async fn read_info_from_file<R: Runtime>(
         if !resolution.is_empty() && resolution != "NA" {
           dl.set_task_resolution(task_id, resolution).await;
         }
+      } else if let Some(uploader) = line.strip_prefix("BW_INFO_UPLOADER:") {
+        let uploader = uploader.trim().to_string();
+        if !uploader.is_empty() && uploader != "NA" && uploader != "Unknown" {
+          let mut inner = dl.inner.lock().await;
+          if let Some(task) = inner.tasks.get_mut(task_id) {
+            task.uploader = Some(uploader);
+          }
+        }
       } else if let Some(thumbnail) = line.strip_prefix("BW_INFO_THUMBNAIL:") {
         let thumbnail = thumbnail.trim().to_string();
         if !thumbnail.is_empty() && thumbnail != "NA" {
           let mut inner = dl.inner.lock().await;
           if let Some(task) = inner.tasks.get_mut(task_id) {
             task.thumbnail = Some(thumbnail);
+          }
+          drop(inner);
+          let _ = app.emit("video-download:task-updated", task_id);
+        }
+      } else if let Some(upload_date) = line.strip_prefix("BW_INFO_UPLOAD_DATE:") {
+        let upload_date = upload_date.trim().to_string();
+        if !upload_date.is_empty() && upload_date != "NA" {
+          let mut inner = dl.inner.lock().await;
+          if let Some(task) = inner.tasks.get_mut(task_id) {
+            task.upload_date = Some(upload_date);
           }
           drop(inner);
           let _ = app.emit("video-download:task-updated", task_id);

@@ -35,6 +35,8 @@ export interface DownloadTask {
   like_count?: number | null;
   /** 下载时的评论数 */
   comment_count?: number | null;
+  /** 视频上传日期（yt-dlp upload_date，YYYYMMDD；平台不提供为 null） */
+  upload_date?: string | null;
 }
 
 export interface DownloadSettings {
@@ -45,6 +47,17 @@ export interface DownloadSettings {
   cookie_from_browser: boolean;
   cookie_from_system_browser: boolean;
   proxy_id: string | null;
+  /** 文件名组件六开关（2026-12-02）：拼接顺序按 filename_order（勾选顺序）。 */
+  filename_include_uploader: boolean;
+  filename_include_upload_date: boolean;
+  filename_include_title: boolean;
+  filename_include_video_id: boolean;
+  filename_include_view_count: boolean;
+  filename_include_platform: boolean;
+  /** 组件启用顺序记录（勾选顺序）：值为 uploader/upload_date/title/video_id/view_count/platform。 */
+  filename_order: string[];
+  /** 同时下载视频封面（与视频同名 jpg，放同一目录）。 */
+  download_thumbnail: boolean;
 }
 
 export interface ProxyItem {
@@ -75,6 +88,14 @@ const defaultSettings: DownloadSettings = {
   cookie_from_browser: true,
   cookie_from_system_browser: true,
   proxy_id: null,
+  filename_include_uploader: true,
+  filename_include_upload_date: false,
+  filename_include_title: true,
+  filename_include_video_id: true,
+  filename_include_view_count: false,
+  filename_include_platform: false,
+  filename_order: [],
+  download_thumbnail: false,
 };
 
 /** 单条任务的最新进度快照（节流合并用） */

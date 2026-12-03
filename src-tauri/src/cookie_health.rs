@@ -1730,30 +1730,48 @@ pub async fn extract_youtube_channel_via_cdp(profile_id: &str) -> Option<Youtube
 
 /// One page's outer HTML: Runtime.evaluate first, DOM domain when gated.
 async fn read_page_html_via_cdp(cdp: &crate::cdp_target::CdpTarget) -> Option<String> {
-  match crate::cdp_target::run_command(
-    cdp,
-    "Runtime.evaluate",
-    json!({
-      "expression": "document.documentElement.outerHTML",
-      "returnByValue": true
-    }),
-  )
-  .await
-  {
-    Ok(result) => {
-      return result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    }
-    Err(e) => {
-      let err_str = e.to_string();
-      let gated = err_str.contains("paid")
-        || err_str.contains("requires")
-        || err_str.contains("wasn't found")
-        || err_str.contains("-32000");
-      if !gated {
+  // 页面未完成加载（readyState != complete）时返回空串而非骨架 HTML：
+  // 启动早期页面还在重定向/渲染，ytcfg 未内联，据此判「未登录」会误杀
+  // 本地有效会话（2026-12-01 3873 实测：启动后 2 秒亲证 false → 本地
+  // 351 分有效会话被「先删后 set」清掉，每次都要登录）。空串 → 短等待
+  // 重试最多 6 次（~2.4 秒）；仍拿不到则返回 None（调用方维持原判定）。
+  let expression = "(document.readyState === 'complete') ? document.documentElement.outerHTML : ''";
+  let mut dom_fallback = false;
+  for _ in 0..6 {
+    match crate::cdp_target::run_command(
+      cdp,
+      "Runtime.evaluate",
+      json!({
+        "expression": expression,
+        "returnByValue": true
+      }),
+    )
+    .await
+    {
+      Ok(result) => {
+        let html = result
+          .get("result")
+          .and_then(|r| r.get("value"))
+          .and_then(serde_json::Value::as_str);
+        match html {
+          Some(v) if !v.is_empty() => return Some(v.to_string()),
+          _ => {
+            // 页面未就绪或取值为空：等一下再试
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+          }
+        }
+      }
+      Err(e) => {
+        let err_str = e.to_string();
+        let gated = err_str.contains("paid")
+          || err_str.contains("requires")
+          || err_str.contains("wasn't found")
+          || err_str.contains("-32000");
+        if gated {
+          // 自动化授权闸门暂不可用：改走下方 DOM 域读取
+          dom_fallback = true;
+          break;
+        }
         crate::bwbrowser_cloud::log_bwbrowser(
           "launch_account",
           &format!("  YouTube 频道解析: CDP Runtime 读取失败: {err_str}"),
@@ -1762,28 +1780,35 @@ async fn read_page_html_via_cdp(cdp: &crate::cdp_target::CdpTarget) -> Option<St
       }
     }
   }
-  crate::bwbrowser_cloud::log_bwbrowser(
-    "launch_account",
-    "  Runtime.evaluate 受限（自动化闸门），改用 DOM 域读取页面",
-  );
-  let mut conn = cdp.connect().await.ok()?;
-  let doc = conn
-    .call(1u64, "DOM.getDocument", json!({ "depth": 1 }))
-    .await
-    .ok()?;
-  let node_id = doc
-    .get("root")
-    .and_then(|r| r.get("nodeId"))
-    .and_then(serde_json::Value::as_u64)?;
-  let outer = conn
-    .call(2u64, "DOM.getOuterHTML", json!({ "nodeId": node_id }))
-    .await
-    .ok()?;
-  conn.close().await;
-  outer
-    .get("outerHTML")
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_string)
+
+  if dom_fallback {
+    // -32000 授权闸门 → 降级用 DOM 域读取（与 -32000 前行为一致）
+    crate::bwbrowser_cloud::log_bwbrowser(
+      "launch_account",
+      "  Runtime.evaluate 受限（自动化闸门），改用 DOM 域读取页面",
+    );
+    let mut conn = cdp.connect().await.ok()?;
+    let doc = conn
+      .call(1u64, "DOM.getDocument", json!({ "depth": 1 }))
+      .await
+      .ok()?;
+    let node_id = doc
+      .get("root")
+      .and_then(|r| r.get("nodeId"))
+      .and_then(serde_json::Value::as_u64)?;
+    let outer = conn
+      .call(2u64, "DOM.getOuterHTML", json!({ "nodeId": node_id }))
+      .await
+      .ok()?;
+    conn.close().await;
+    return outer
+      .get("outerHTML")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_string);
+  }
+
+  // 页面持续未就绪（6 次采样均空）：按不可读处理，调用方维持原判定
+  None
 }
 
 /// Parse the `LOGGED_IN` flag from a YouTube page's inlined ytcfg JSON.
@@ -1910,17 +1935,115 @@ pub async fn youtube_logged_in_via_cdp(profile: &crate::profile::BrowserProfile)
   None
 }
 
+/// URL 重定向探针的三种结论。
+#[derive(Debug, Clone)]
+pub enum YoutubeRedirectProbe {
+  /// studio.youtube.com 被 302 到 /channel/UCxxx —— 登录铁证（顺带拿到频道 id）
+  LoggedIn(String),
+  /// 被 302 到 Google 登录流程页 —— 未登录铁证
+  NotLoggedIn,
+  /// 超时/导航未完成/CDP 受限 —— 不可判定
+  Unknown,
+}
+
+/// YouTube 登录 URL 重定向探针：轮询现有标签页的 URL 落点，**不开任何新标签页**。
+///
+/// 启动/恢复流程本身已把页面导航到 studio.youtube.com：已登录会话会被服务端
+/// 302 到 https://studio.youtube.com/channel/UCxxx（URL 带频道 id）；未登录会话
+/// 则被重定向到 accounts.google.com 登录流程页。两者都是 URL 级铁证，不受页面
+/// 渲染进度影响（HTML 亲证在启动早期可能读到登录墙骨架而误判 false，2026-12-01
+/// 3873 实测；也不像 HTTP cookie 探测那样判不出会话已死）。
+///
+/// 曾用后台 tab 主动导航探测（2026-12-02），但 background:true 只是不抢焦点，
+/// 标签栏仍会闪现一个 studio 标签页（用户反馈），故改为只观察现有 tab。
+///
+/// 判定规则（每轮扫描全部 page）：
+/// - 命中 studio 域 URL 带 /channel/UCxxx → LoggedIn（即时返回）；
+/// - 命中 accounts.google.com 登录流程页 → 连续 2 轮都见到才 NotLoggedIn
+///   （防短暂中转误判；误判会触发「先删后 set」删本地会话，代价高）；
+/// - 都没有 → 继续轮询至超时 Unknown（调用方维持原判定）。
+pub async fn probe_youtube_login_via_page_urls(
+  profile: &crate::profile::BrowserProfile,
+) -> YoutubeRedirectProbe {
+  const POLL_TOTAL: Duration = Duration::from_secs(20);
+  const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+  let ws_url = match crate::cdp_target::resolve(profile).await {
+    Ok(crate::cdp_target::CdpTarget::Local { ws_url }) => ws_url,
+    _ => return YoutubeRedirectProbe::Unknown,
+  };
+  let Some(port) = cdp_port_from_ws_url(&ws_url) else {
+    return YoutubeRedirectProbe::Unknown;
+  };
+  let client = match reqwest::Client::builder()
+    .timeout(Duration::from_secs(5))
+    .no_proxy()
+    .build()
+  {
+    Ok(c) => c,
+    Err(_) => return YoutubeRedirectProbe::Unknown,
+  };
+  let deadline = tokio::time::Instant::now() + POLL_TOTAL;
+  let mut signin_rounds = 0u32;
+  while tokio::time::Instant::now() < deadline {
+    tokio::time::sleep(POLL_INTERVAL).await;
+    let targets: Option<serde_json::Value> = match client
+      .get(format!("http://127.0.0.1:{port}/json"))
+      .send()
+      .await
+    {
+      Ok(resp) => resp.json().await.ok(),
+      Err(_) => None,
+    };
+    let Some(arr) = targets.and_then(|v| v.as_array().cloned()) else {
+      continue;
+    };
+    let mut signin_seen = false;
+    for t in &arr {
+      if t.get("type").and_then(serde_json::Value::as_str) != Some("page") {
+        continue;
+      }
+      let url = t
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+      // 登录流程页（死会话导航的最终落点）优先级高于旧 channel 标签页：
+      // 活会话导航 studio 不会经过 accounts.google.com。
+      if url.contains("accounts.google.com")
+        && (url.contains("signin") || url.contains("ServiceLogin"))
+      {
+        signin_seen = true;
+        continue;
+      }
+      // 登录铁证：studio 域 URL 重定向带上了频道 id。
+      if url.starts_with("https://studio.youtube.com/") {
+        if let Some(cid) = crate::revenue_scrape::extract_channel_id(url) {
+          return YoutubeRedirectProbe::LoggedIn(cid);
+        }
+      }
+    }
+    if signin_seen {
+      signin_rounds += 1;
+      if signin_rounds >= 2 {
+        return YoutubeRedirectProbe::NotLoggedIn;
+      }
+    } else {
+      signin_rounds = 0;
+    }
+  }
+  YoutubeRedirectProbe::Unknown
+}
+
 /// YouTube-specific gate wrapped around the HTTP probe verdict. The bare
 /// HTTP probe cannot tell Google sessions apart (logged-out visitors' HTML
 /// also matches `session_indicators`, and the CookieMismatch branch is
 /// deliberately lenient), so a `Valid` verdict is double-checked against the
 /// running pages:
 /// - a page reports `LOGGED_IN=true` → verdict stands,
-/// - a page reports `LOGGED_IN=false`, or a tab sits on the Google signin
-///   flow (`accounts.google.com/v3/signin|ServiceLogin` — where a dead
-///   session's navigation lands) → flipped to Expired (no upload, no
-///   dead-session injection),
-/// - CDP unreadable / nothing conclusive → original verdict unchanged.
+/// - otherwise (page reports `LOGGED_IN=false`, or nothing conclusive) →
+///   URL 重定向探针裁决：后台 tab 访问 studio，302 落 /channel/UCxxx = 登录
+///   铁证（维持 Valid），落 Google 登录页 = 未登录铁证（翻 Expired），
+///   超时不可判定 = 维持原判定（不给「先删后 set」机会）。
 pub async fn gate_youtube_probe_with_cdp(
   profile: &crate::profile::BrowserProfile,
   platform: &str,
@@ -1939,17 +2062,40 @@ pub async fn gate_youtube_probe_with_cdp(
       HealthStatus::Valid,
       format!("{msg}；CDP页面 LOGGED_IN=true 复核通过"),
     )),
-    Some(false) => {
-      crate::bwbrowser_cloud::log_bwbrowser(
-        "inject_cookies",
-        &format!("⚠ CDP 页面 LOGGED_IN=false（页面亲证未登录），推翻 HTTP 探测的 Valid: {msg}"),
-      );
-      Some((
-        HealthStatus::Expired,
-        format!("CDP page LOGGED_IN=false (page disagrees with HTTP probe: {msg})"),
-      ))
-    }
-    None => Some((status, msg)),
+    // 页面亲证 false 或不可读：不再用「1.5 秒后二次亲证」（启动早期页面仍在
+    // 重定向/渲染，读到的 false 可能是登录墙骨架的误判，2026-12-01 3873 实测），
+    // 改用 URL 重定向探针——落点是 URL 级铁证，与页面渲染进度无关。
+    _ => match probe_youtube_login_via_page_urls(profile).await {
+      YoutubeRedirectProbe::LoggedIn(cid) => {
+        crate::bwbrowser_cloud::log_bwbrowser(
+          "inject_cookies",
+          &format!("URL 重定向探针命中频道 {cid}（登录铁证），复核通过: {msg}"),
+        );
+        Some((
+          HealthStatus::Valid,
+          format!("{msg}；URL探针命中频道 {cid}，复核通过"),
+        ))
+      }
+      YoutubeRedirectProbe::NotLoggedIn => {
+        crate::bwbrowser_cloud::log_bwbrowser(
+          "inject_cookies",
+          &format!(
+            "⚠ URL 重定向探针落到 Google 登录页（未登录铁证），推翻 HTTP 探测的 Valid: {msg}"
+          ),
+        );
+        Some((
+          HealthStatus::Expired,
+          format!("URL probe redirected to signin (page disagrees with HTTP probe: {msg})"),
+        ))
+      }
+      YoutubeRedirectProbe::Unknown => {
+        crate::bwbrowser_cloud::log_bwbrowser(
+          "inject_cookies",
+          &format!("URL 重定向探针超时不可判定，维持 HTTP 探测原判定: {msg}"),
+        );
+        Some((status, msg))
+      }
+    },
   }
 }
 

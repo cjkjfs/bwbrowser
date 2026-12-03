@@ -199,7 +199,12 @@ impl BwbrowserAuthManager {
     let state = Self::load_auth_state_from_disk();
     let client = Client::builder()
       .timeout(std::time::Duration::from_secs(15))
-      .connect_timeout(std::time::Duration::from_secs(5))
+      // 连接超时 10s（2026-12-02 从 5s 放宽）：本机 Kwrt 软路由全局透明代理 +
+      // fake-ip 模式下，到自家云端的「直连」实际也被隧道接管，实测 fake-ip
+      // 路径就要 ~4.5s——贴着 5s 旧超时线，隧道出口抖动即爆 error sending
+      // request（当天 3 次：revenue_scrape 两连败 + 登录失败）。治本在软路由
+      // 侧把 baowenku.com/yacm.xin 设 DIRECT + fake-ip-filter，此为兜底。
+      .connect_timeout(std::time::Duration::from_secs(10))
       .danger_accept_invalid_certs(true) // 跳过 SSL 证书验证（调试用）
       // 云端 API 强制直连（2026-11-28）：本机代理（sandbox-cli 等注入的
       // http_proxy/https_proxy）抖动时曾导致编辑账号/列表全挂 15 分钟
@@ -1124,7 +1129,68 @@ pub struct VpsBindSetResponse {
   pub message: Option<String>,
 }
 
+/// views_increment 服务端响应（云账号列表「播放量」列，2026-12-03）。
+/// views=null + reset=1 表示窗口内发生频道切换/数据重置，增量无意义。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ViewsIncrementItem {
+  pub views: Option<i64>,
+  #[serde(default)]
+  pub reset: Option<i32>,
+  #[serde(default)]
+  pub from: Option<String>,
+  #[serde(default)]
+  pub to: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ViewsIncrementResponse {
+  pub success: bool,
+  #[serde(default)]
+  pub hours: Option<u32>,
+  #[serde(default)]
+  pub increments: Option<std::collections::HashMap<String, ViewsIncrementItem>>,
+  #[serde(default)]
+  pub message: Option<String>,
+}
+
 impl BwbrowserAuthManager {
+  /// 查询可见账号的过去 N 小时播放量增量（云账号列表「播放量」列，2026-12-03）。
+  /// 服务端按与 list 相同的权限规则返回 {账号id: {views, from, to}}；
+  /// 快照不足两个点的账号不在返回里，前端显示 "-"。
+  pub async fn views_increment(&self, hours: u32) -> Result<ViewsIncrementResponse, String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let hours = if [24u32, 48, 72].contains(&hours) {
+      hours
+    } else {
+      24
+    };
+    let form = format!(
+      "action=views_increment&username={}&password={}&hours={}",
+      urlencode(&username),
+      urlencode(&password),
+      hours
+    );
+
+    let resp = self
+      .client
+      .post(SIMPRINT_ACCOUNTS_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {e}"))?;
+    parse_api_response("views_increment", status, &body)
+  }
+
   /// 查询当前登录用户名下绑定的爆文库账号（服务端按 owner_id 过滤）。
   pub async fn get_vps_bind(&self) -> Result<VpsBindInfoResponse, String> {
     let (username, password) = self
@@ -1203,6 +1269,13 @@ pub async fn bwbrowser_set_vps_bind(
   bind: bool,
 ) -> Result<VpsBindSetResponse, String> {
   BWBROWSER_AUTH.set_vps_bind(account_id, bind).await
+}
+
+/// 云账号列表「播放量」列：可见账号过去 N 小时新增播放量（N=24/48/72）。
+/// 返回 {账号id: {views, from, to}}；快照不足两个点的账号不在返回里。
+#[tauri::command]
+pub async fn bwbrowser_views_increment(hours: u32) -> Result<ViewsIncrementResponse, String> {
+  BWBROWSER_AUTH.views_increment(hours).await
 }
 
 /// 打开爆文库（左上角按钮）：启动当前用户绑定的账号（完整账号启动链路：
@@ -1299,16 +1372,11 @@ pub async fn bwbrowser_open_vps_login(
 }
 
 /// 获取爆文库自动登录 URL（供前端在右侧面板以 iframe 内嵌，不启动任何东西）。
-/// 门禁与鉴权 URL 构造和 bwbrowser_open_vps_login 完全一致：必须已绑定爆文库
-/// 账号；URL 用客户端登录凭据走 baowenku.com 自动登录（服务端 PHP 会话）。
+/// URL 用客户端登录凭据走 baowenku.com 自动登录（服务端 PHP 会话）。
+/// 2026-12-02：去掉「必须绑定爆文库账号」门禁——工作台/爆文库 TAB 常显、
+/// 进网站后台是所有登录用户的入口，不再要求 vps_bind；URL 只依赖云端凭据。
 #[tauri::command]
 pub async fn bwbrowser_get_baowenku_url(redirect: Option<String>) -> Result<String, String> {
-  // 门禁：必须绑定爆文库账号
-  let bind = BWBROWSER_AUTH.get_vps_bind().await?;
-  bind.account.ok_or_else(|| {
-    "未绑定爆文库账号：请先在云端账号管理的编辑账号中开启「绑定爆文库」".to_string()
-  })?;
-
   let (username, password) = BWBROWSER_AUTH
     .get_credentials()
     .ok_or_else(|| "未登录云端账号".to_string())?;
@@ -1318,6 +1386,22 @@ pub async fn bwbrowser_get_baowenku_url(redirect: Option<String>) -> Result<Stri
     urlencode(&username),
     urlencode(&password),
     urlencode(&redirect),
+  ))
+}
+
+/// 获取「购买会员」自动登录 URL（2026-12-02）：客户端标题栏「购买会员」按钮
+/// 用。与爆文库 URL 不同——不要求绑定爆文库账号，任何已登录云端用户都能打开
+/// 充值页（服务端 ALLOWED_REDIRECT_PAGES 已放行 plan_recharge.php）。
+/// 复用 LOGIN_URL auto_login 通道，登录后 302 到套餐充值页。
+#[tauri::command]
+pub async fn bwbrowser_get_purchase_url() -> Result<String, String> {
+  let (username, password) = BWBROWSER_AUTH
+    .get_credentials()
+    .ok_or_else(|| "未登录云端账号".to_string())?;
+  Ok(format!(
+    "{LOGIN_URL}?auto_login=1&username={}&password={}&redirect=plan_recharge.php",
+    urlencode(&username),
+    urlencode(&password),
   ))
 }
 
@@ -7589,6 +7673,74 @@ async fn watch_account_browser_close(
               ),
             }
           }
+          // 浏览历史云同步（并入用户数据总开关，与密码/书签同模式，2026-12-01）：
+          // 浏览器退出时把本地 History 的 urls 上行云端（按账号分槽）。本地 0 条
+          // 不上行；上行前比对 base 条目数做骤减保护（本地历史意外清空时不误覆盖云端）。
+          // history_sync 对 History 是只读导出，运行中/退出后都安全。
+          if crate::account_flags::account_flag_enabled(
+            crate::account_flags::AccountFlagKey::PasswordManager,
+            account_id,
+          )
+          .await
+            || crate::account_flags::account_flag_enabled(
+              crate::account_flags::AccountFlagKey::BookmarkSync,
+              account_id,
+            )
+            .await
+          {
+            let history_profile_data = profile.get_profile_data_path(&pm.get_profiles_dir());
+            match crate::history_sync::export_history(&history_profile_data) {
+              Ok(Some(json)) => {
+                // 骤减保护：与 base（上次上行内容）比较条目数。
+                let prev = BwbrowserAuthManager::read_base_history(&history_profile_data);
+                let prev_count = prev
+                  .as_deref()
+                  .and_then(crate::history_sync::count_entries)
+                  .unwrap_or(0);
+                let now_count = crate::history_sync::count_entries(&json).unwrap_or(0);
+                if prev_count >= 8 && now_count * 2 <= prev_count {
+                  log_bwbrowser(
+                    "history_sync",
+                    &format!(
+                      "账号 {account_name} 浏览器退出：⚠️ 本地历史条目骤减（{} → {}），疑似被清空，拒绝上行覆盖云端（本地为准保护）",
+                      prev_count, now_count
+                    ),
+                  );
+                } else {
+                  match BWBROWSER_AUTH
+                    .update_bwbrowser_history(account_id, &json)
+                    .await
+                  {
+                    Ok(()) => {
+                      log_bwbrowser(
+                        "history_sync",
+                        &format!(
+                          "账号 {account_name} 浏览器退出：浏览历史已上行云端（{} 条，{} 字节）",
+                          now_count,
+                          json.len()
+                        ),
+                      );
+                      // base = 本次上行内容（下次差分基准）
+                      let _ =
+                        BwbrowserAuthManager::write_base_history(&history_profile_data, &json);
+                    }
+                    Err(e) => log_bwbrowser(
+                      "history_sync",
+                      &format!("账号 {account_name} 浏览历史上行失败（忽略）: {e}"),
+                    ),
+                  }
+                }
+              }
+              Ok(None) => log_bwbrowser(
+                "history_sync",
+                &format!("账号 {account_name} 浏览器退出：本地无浏览历史，跳过上行"),
+              ),
+              Err(e) => log_bwbrowser(
+                "history_sync",
+                &format!("账号 {account_name} 读取本地浏览历史失败（忽略）: {e}"),
+              ),
+            }
+          }
           // 全量 Cookie 云备份已改为手动模式（2026-12-01）：编辑账号弹窗
           // 「数据迁移与备份」模块的「全量 Cookie 上传服务器」按钮负责上行，
           // 不再浏览器退出自动上传。
@@ -8907,6 +9059,53 @@ async fn launch_account_impl(
           Err(e) => log_bwbrowser(
             "launch_account",
             &format!("  云端拉取密码失败（忽略）: {e}"),
+          ),
+        }
+      }
+      // 浏览历史云同步（并入用户数据总开关，与密码/书签同模式，2026-12-01）：
+      // 从云端拉取本账号历史 → 只增不删注入本地 History 库（url 并集）。
+      //   - 本地无历史 → 全部采用云端；
+      //   - 本地有历史 → 保留本地全部，并入云端新增（逐条预查去重）；
+      //   - 浏览器首次启动（History 库未生成）→ 静默跳过，等内核建库。
+      // 与密码/书签不同，历史无删除传播：url 精确相等即同一条目，天然去重。
+      if pwd_mgr_on || bm_sync_on {
+        let history_profile = profile.get_profile_data_path(
+          &crate::profile::manager::ProfileManager::instance().get_profiles_dir(),
+        );
+        match BWBROWSER_AUTH.get_bwbrowser_history(account_id).await {
+          Ok(Some(cloud)) if !cloud.trim().is_empty() && cloud != "null" => {
+            let (injected, added) =
+              match crate::history_sync::inject_history(&history_profile, &cloud) {
+                Ok(r) => r,
+                Err(e) => {
+                  log_bwbrowser(
+                    "history_sync",
+                    &format!("  浏览历史下行注入失败（忽略，下次启动重试）: {e}"),
+                  );
+                  (0, 0)
+                }
+              };
+            if added > 0 {
+              log_bwbrowser(
+                "history_sync",
+                &format!(
+                  "  浏览历史下行完成：尝试 {} 条，新增 {} 条（本地已有未动）",
+                  injected, added
+                ),
+              );
+            } else {
+              log_bwbrowser(
+                "history_sync",
+                "  浏览历史下行：云端条目本地均已有（或本地库未生成），无需注入",
+              );
+            }
+            // base 记录本次云端内容（作为下次退出上行的骤减基准）
+            let _ = BwbrowserAuthManager::write_base_history(&history_profile, &cloud);
+          }
+          Ok(_) => log_bwbrowser("history_sync", "  云端暂无浏览历史数据，跳过下行"),
+          Err(e) => log_bwbrowser(
+            "history_sync",
+            &format!("  云端拉取浏览历史失败（忽略）: {e}"),
           ),
         }
       }
@@ -10621,7 +10820,7 @@ async fn inject_cloud_cookies_after_launch(
     log_bwbrowser("inject_cookies", "全新 profile，跳过本地 Cookie 导出与评分");
     (serde_json::Value::Array(vec![]), None)
   } else {
-    let local_cookie_json = match crate::cookie_sync::export_cookies_via_cdp(profile).await {
+    let local_cookie_json = match crate::cookie_sync::export_cookies_via_cdp(profile, &[]).await {
       Ok(s) => s,
       Err(e) => {
         log_bwbrowser_error(
@@ -10881,39 +11080,34 @@ async fn inject_cloud_cookies_after_launch(
             {
               let key_lc = cloud_platform.trim().to_lowercase();
               if key_lc == "youtube" || key_lc == "yt" {
-                let mut saw_confirmed = false;
-                let mut saw_logged_out = false;
-                for _ in 0..4 {
-                  tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                  match crate::cookie_health::youtube_logged_in_via_cdp(profile).await {
-                    Some(true) => {
-                      saw_confirmed = true;
-                      break;
-                    }
-                    Some(false) => saw_logged_out = true,
-                    None => {}
+                // 注入后确认改用 URL 重定向探针：后台 tab 访问 studio，
+                // 302 落 /channel/UCxxx = 登录铁证（~4 秒），落 Google 登录页
+                // = 未登录铁证。替代原来的「4 次 × 3 秒读 HTML 亲证」（实测
+                // 7.7 秒才确认，且启动早期 HTML 亲证有骨架误判风险）。
+                match crate::cookie_health::probe_youtube_login_via_page_urls(profile).await {
+                  crate::cookie_health::YoutubeRedirectProbe::LoggedIn(cid) => {
+                    log_bwbrowser(
+                      "inject_cookies",
+                      &format!("注入后 URL 重定向探针命中频道 {cid}，登录恢复确认"),
+                    );
                   }
-                }
-                if saw_confirmed {
-                  log_bwbrowser(
-                    "inject_cookies",
-                    "注入后页面亲证 LOGGED_IN=true，登录恢复确认",
-                  );
-                } else if saw_logged_out {
-                  log_bwbrowser(
-                    "inject_cookies",
-                    "⚠ 注入后页面亲证仍停在登录页（云端会话可能已失效），改标 Expired 让自动填表继续值守",
-                  );
-                  crate::cookie_health::set_profile_health(
-                    &profile.id.to_string(),
-                    crate::cookie_health::HealthStatus::Expired,
-                    "cloud cookie restored but page still logged out",
-                  );
-                } else {
-                  log_bwbrowser(
-                    "inject_cookies",
-                    "注入后页面亲证不可读（CDP受限/页面未就绪），维持 Valid 标记",
-                  );
+                  crate::cookie_health::YoutubeRedirectProbe::NotLoggedIn => {
+                    log_bwbrowser(
+                      "inject_cookies",
+                      "⚠ 注入后探针落到登录页（云端会话可能已失效），改标 Expired 让自动填表继续值守",
+                    );
+                    crate::cookie_health::set_profile_health(
+                      &profile.id.to_string(),
+                      crate::cookie_health::HealthStatus::Expired,
+                      "cloud cookie restored but probe redirected to signin",
+                    );
+                  }
+                  crate::cookie_health::YoutubeRedirectProbe::Unknown => {
+                    log_bwbrowser(
+                      "inject_cookies",
+                      "注入后探针不可判定（导航慢/CDP受限），维持 Valid 标记",
+                    );
+                  }
                 }
               }
             }
@@ -11006,7 +11200,7 @@ async fn inject_cloud_cookies_after_launch(
     // 导出本地 cookie，评分仅作诊断。部分平台的登录 cookie 名单在
     // has_login_cookies 中缺失（如拼多多），评分会恒判"确定登录=false"，
     // 已登录也永远等不到回传 —— 所以登录判定以健康检查探测为准。
-    let cookie_json = match crate::cookie_sync::export_cookies_via_cdp(profile).await {
+    let cookie_json = match crate::cookie_sync::export_cookies_via_cdp(profile, &[]).await {
       Ok(s) => s,
       Err(e) => {
         log_bwbrowser_error("inject_cookies", &format!("CDP 导出失败: {}", e));
@@ -11843,6 +12037,65 @@ impl BwbrowserAuthManager {
     Ok(())
   }
 
+  /// 获取当前用户某个浏览器账号的浏览历史云端同步数据（明文 JSON）
+  pub async fn get_bwbrowser_history(&self, account_id: i64) -> Result<Option<String>, String> {
+    let body = self
+      .call_users_api(
+        "get_bwbrowser_history",
+        &[("account_id", &account_id.to_string())],
+      )
+      .await?;
+    let result: serde_json::Value = parse_body("get_bwbrowser_history", &body)?;
+    let history = result["history"].as_str().map(|s| s.to_string());
+    Ok(history)
+  }
+
+  /// 保存当前用户某个浏览器账号的浏览历史云端同步数据
+  pub async fn update_bwbrowser_history(
+    &self,
+    account_id: i64,
+    history: &str,
+  ) -> Result<(), String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let form_data = format!(
+      "action=update_bwbrowser_history&username={}&password={}&account_id={}&history={}",
+      urlencode(&username),
+      urlencode(&password),
+      account_id,
+      urlencode(history),
+    );
+
+    let resp = self
+      .client
+      .post(BWBROWSER_USERS_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| {
+        log_bwbrowser_error("update_bwbrowser_history", &format!("网络请求失败: {}", e));
+        format!("网络请求失败: {}", e)
+      })?;
+
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    log_bwbrowser(
+      "update_bwbrowser_history",
+      &format!("← HTTP {}, {} bytes", status, body.len()),
+    );
+
+    let result: serde_json::Value =
+      serde_json::from_str(&body).map_err(|e| format!("解析响应失败: {}", e))?;
+    if !result["success"].as_bool().unwrap_or(false) {
+      let msg = result["message"].as_str().unwrap_or("保存失败");
+      return Err(msg.to_string());
+    }
+    Ok(())
+  }
+
   /// 从本地 profile 读取 Bookmarks 文件内容
   pub fn read_local_bookmarks(profile_id: &str) -> Result<Option<String>, String> {
     let pm = crate::profile::manager::ProfileManager::instance();
@@ -11949,6 +12202,26 @@ impl BwbrowserAuthManager {
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("Login Data.bwb_base"), content)
       .map_err(|e| format!("写入密码基准失败: {e}"))
+  }
+
+  /// 读取浏览历史上行骤减基准（base = 上次上行内容，History 库很大不宜整存，
+  /// 只存其 JSON 用于条目数比对）
+  fn read_base_history(profile_data: &Path) -> Option<String> {
+    let path = profile_data.join("Default").join("History.bwb_base");
+    let content = std::fs::read_to_string(&path).ok()?;
+    if content.trim().is_empty() {
+      None
+    } else {
+      Some(content)
+    }
+  }
+
+  /// 写入浏览历史上行骤减基准（放 History 库同目录，.bwb_base 后缀不干扰内核）
+  fn write_base_history(profile_data: &Path, content: &str) -> Result<(), String> {
+    let dir = profile_data.join("Default");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("History.bwb_base"), content)
+      .map_err(|e| format!("写入历史基准失败: {e}"))
   }
 
   /// 添加用户

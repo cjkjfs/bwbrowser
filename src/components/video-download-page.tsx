@@ -100,6 +100,36 @@ interface AiRewriteSentEntry {
   done?: boolean;
 }
 
+/** 文件名组成组件的设置键（六段，可任意组合；拼接顺序按勾选顺序） */
+type FilenamePartKey =
+  | "filename_include_uploader"
+  | "filename_include_upload_date"
+  | "filename_include_title"
+  | "filename_include_video_id"
+  | "filename_include_view_count"
+  | "filename_include_platform";
+
+/**
+ * 文件名组件清单。rust 键 = settings.filename_order 里记录的名字
+ * （与 Rust 端 build_filename_template 的键一致）；fixed 顺序 = 兜底顺序。
+ */
+const FILENAME_PARTS: {
+  key: FilenamePartKey;
+  rust: string;
+  label: string;
+}[] = [
+  { key: "filename_include_uploader", rust: "uploader", label: "上传者" },
+  {
+    key: "filename_include_upload_date",
+    rust: "upload_date",
+    label: "上传日期",
+  },
+  { key: "filename_include_title", rust: "title", label: "标题" },
+  { key: "filename_include_video_id", rust: "video_id", label: "视频ID" },
+  { key: "filename_include_view_count", rust: "view_count", label: "播放量" },
+  { key: "filename_include_platform", rust: "platform", label: "平台" },
+];
+
 /** 把内存中的投递表写回 localStorage（mode + 完成标记；percent 由后端运行表恢复）。 */
 function persistAiRewriteSent(map: Map<string, AiRewriteSentEntry>) {
   localStorage.setItem(
@@ -1210,6 +1240,60 @@ export function VideoDownloadPage({
     });
   }, [settings, updateSettings]);
 
+  // 切换文件名组成组件（2026-12-02 六独立开关；勾选顺序记入 filename_order）
+  const toggleFilenamePart = useCallback(
+    (key: FilenamePartKey) => {
+      const part = FILENAME_PARTS.find((p) => p.key === key);
+      if (!part) return;
+      const order = settings.filename_order ?? [];
+      const isOn = settings[key];
+      // 开：追加到顺序尾部（先开的排前面）；关：从顺序里移除（再开时重新排尾）。
+      // 顺序键用 Rust 端短键名（uploader/view_count/...），保证双端拼接顺序一致。
+      const nextOrder = isOn
+        ? order.filter((k) => k !== part.rust)
+        : [...order, part.rust];
+      updateSettings({
+        ...settings,
+        [key]: !isOn,
+        filename_order: nextOrder,
+      });
+    },
+    [settings, updateSettings],
+  );
+
+  // 当前实际生效的文件名组件顺序（先按 filename_order 勾选顺序，未记录的按兜底顺序补后）
+  const orderedFilenameParts = useMemo((): FilenamePartKey[] => {
+    const enabled = (k: FilenamePartKey) => settings[k] === true;
+    const result: FilenamePartKey[] = [];
+    const push = (k: FilenamePartKey) => {
+      if (enabled(k) && !result.includes(k)) result.push(k);
+    };
+    // 1) 按 filename_order（用户勾选顺序）
+    for (const rustKey of settings.filename_order ?? []) {
+      const p = FILENAME_PARTS.find((x) => x.rust === rustKey);
+      if (p) push(p.key);
+    }
+    // 2) 已启用但未记录顺序的，按兜底固定顺序补后（兼容旧配置）
+    for (const p of FILENAME_PARTS) push(p.key);
+    return result;
+  }, [settings]);
+
+  // 文件名预览（与 Rust 端 build_filename_template 拼接规则一致）
+  const filenamePreview = useMemo(() => {
+    if (orderedFilenameParts.length === 0) return "视频ID.mp4";
+    const label = (k: FilenamePartKey) =>
+      FILENAME_PARTS.find((p) => p.key === k)?.label ?? k;
+    return `${orderedFilenameParts.map(label).join("_")}.mp4`;
+  }, [orderedFilenameParts]);
+
+  // 切换下载封面（2026-12-02）
+  const toggleDownloadThumbnail = useCallback(() => {
+    updateSettings({
+      ...settings,
+      download_thumbnail: !settings.download_thumbnail,
+    });
+  }, [settings, updateSettings]);
+
   // 切换并发数
   const handleConcurrentChange = useCallback(
     (value: string) => {
@@ -1627,6 +1711,84 @@ export function VideoDownloadPage({
                 <SelectItem value="50">50 个</SelectItem>
               </SelectContent>
             </Select>
+          </div>
+
+          {/* 文件名组成六开关（2026-12-02）：拼接顺序按勾选顺序 */}
+          <div className="space-y-2">
+            <Label>文件名组成</Label>
+            <div className="grid grid-cols-3 gap-x-4 gap-y-2">
+              {FILENAME_PARTS.map((item) => {
+                const on = settings[item.key];
+                const orderNo = orderedFilenameParts.indexOf(item.key);
+                return (
+                  <div key={item.key} className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={on}
+                      onClick={() => toggleFilenamePart(item.key)}
+                      className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                        on ? "bg-primary" : "bg-muted"
+                      }`}
+                      title={`文件名包含${item.label}${item.key === "filename_include_upload_date" ? "（平台不提供上传日期时该段显示 NA）" : item.key === "filename_include_view_count" ? "（下载时播放量，平台不提供时显示 NA）" : item.key === "filename_include_platform" ? "（如 Youtube/TikTok）" : ""}`}
+                    >
+                      <span
+                        className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                          on ? "translate-x-3.5" : "translate-x-0.5"
+                        }`}
+                      />
+                    </button>
+                    <span className="text-xs text-muted-foreground">
+                      {on && orderNo >= 0 && (
+                        <span className="mr-1 font-medium text-foreground">
+                          {orderNo + 1}.
+                        </span>
+                      )}
+                      {item.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              当前文件名：{filenamePreview}
+              <span className="ml-2 opacity-70">
+                （按勾选顺序排列，先勾的排前面）
+              </span>
+              {!settings.filename_include_video_id &&
+                !settings.filename_include_title &&
+                "（无标题/ID，同名视频可能互相覆盖）"}
+            </p>
+          </div>
+
+          {/* 下载封面（2026-12-02 可选开关） */}
+          <div className="space-y-2">
+            <Label>下载封面</Label>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.download_thumbnail}
+                onClick={toggleDownloadThumbnail}
+                className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                  settings.download_thumbnail ? "bg-primary" : "bg-muted"
+                }`}
+                title="开启后同时保存视频封面（与视频同名 jpg，放同一目录）"
+              >
+                <span
+                  className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                    settings.download_thumbnail
+                      ? "translate-x-3.5"
+                      : "translate-x-0.5"
+                  }`}
+                />
+              </button>
+              <span className="text-xs text-muted-foreground">
+                {settings.download_thumbnail
+                  ? "保存封面（与视频同名 jpg）"
+                  : "不保存封面"}
+              </span>
+            </div>
           </div>
 
           {/* 下载代理 */}
@@ -2489,6 +2651,9 @@ const TaskRow = memo(function TaskRow({
             <div className="flex items-center gap-4 text-xs text-muted-foreground">
               {task.total > 0 && <span>{formatSize(task.total)}</span>}
               {task.resolution && <span>{task.resolution}</span>}
+              {task.upload_date && (
+                <span title="视频上传日期">上传 {task.upload_date}</span>
+              )}
               {formatCountShort(task.view_count) && (
                 <span title="下载时的播放量">
                   ▶ {formatCountShort(task.view_count)}

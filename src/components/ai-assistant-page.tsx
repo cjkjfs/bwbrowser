@@ -39,6 +39,8 @@ interface AgentChatStep {
   name: string;
   detail: string;
   is_error: boolean;
+  /** browser_screenshot 步骤附带的截图 data URL（前端异步填充）。 */
+  image?: string;
 }
 
 interface AgentChatReply {
@@ -71,8 +73,10 @@ const LEGACY_HISTORY_KEY = "ai-assistant-history";
 const SESSION_TITLE_MAX = 20;
 /** 单图 base64 上限（约 8MB 原图，base64 后约 10.6MB 字符）。 */
 const MAX_IMAGE_CHARS = 11_000_000;
-/** 单条消息最多附带图片数。 */
-const MAX_IMAGES_PER_MESSAGE = 4;
+/** 单条消息最多附带图片数。2026-12-02 放开：4 → 12。 */
+const MAX_IMAGES_PER_MESSAGE = 12;
+/** 单条消息最多附带视频数。2026-12-02 放开：2 → 8（视频走抽帧+转写，过多会拖慢请求）。 */
+const MAX_VIDEOS_PER_MESSAGE = 8;
 
 /** 读取 File 为 data URL（reject 时返回 null 由调用方提示）。 */
 function fileToDataUrl(file: File): Promise<string | null> {
@@ -223,6 +227,8 @@ export function AiAssistantPage({
   /** 用户通过原生选择器授权给助手的本地文件夹（只读）。 */
   const [allowedFolders, setAllowedFolders] = useState<string[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  /** 待顶部对齐的消息 id：发送后触发，滚动一次后清空（见 messages effect）。 */
+  const topAlignIdRef = useRef<string | null>(null);
 
   // 无效的 activeId 回落到第一个会话；active 是唯一消息来源。
   const active =
@@ -254,7 +260,18 @@ export function AiAssistantPage({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || messages.length === 0) return;
-    // 用户正在翻历史（离底部较远）时不自动拽底，其余情况（含新回复）贴底跟随
+    // 刚发送的消息顶到可视区最上方（2026-12-02）；其余情况维持贴底跟随：
+    // 用户翻历史（离底部较远）时不自动拽底，其余（含新回复）贴底
+    if (topAlignIdRef.current) {
+      const target = document.getElementById(`ai-msg-${topAlignIdRef.current}`);
+      topAlignIdRef.current = null;
+      if (target) {
+        requestAnimationFrame(() =>
+          target.scrollIntoView({ behavior: "smooth", block: "start" }),
+        );
+        return;
+      }
+    }
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     if (nearBottom || busy) el.scrollTop = el.scrollHeight;
   }, [messages.length, busy]);
@@ -334,7 +351,9 @@ export function AiAssistantPage({
     const fresh = vids.filter((v) => !existing.has(v));
     if (fresh.length === 0) return false;
     for (const v of fresh) existing.add(v);
-    setPendingVideos([...pendingVideosRef.current, ...fresh].slice(0, 2));
+    setPendingVideos(
+      [...pendingVideosRef.current, ...fresh].slice(0, MAX_VIDEOS_PER_MESSAGE),
+    );
     return true;
   }, []);
 
@@ -446,6 +465,8 @@ export function AiAssistantPage({
     setPendingImages([]);
     setPendingVideos([]);
     setBusy(true);
+    // 发送后把刚发的消息顶到可视区最上方（2026-12-02，对齐主流聊天体验）
+    topAlignIdRef.current = userMsg.id;
     try {
       const reply = await invoke<AgentChatReply>("ai_agent_chat", {
         messages: history.map((m) => ({
@@ -457,6 +478,24 @@ export function AiAssistantPage({
         })),
         allowedFolders,
       });
+      // 浏览器截图步骤：异步取 data URL 附到步骤上，登录过程可视
+      const steps = await Promise.all(
+        reply.steps.map(async (s) => {
+          if (s.kind !== "tool_result" || s.name !== "browser_screenshot") {
+            return s;
+          }
+          try {
+            const parsed = JSON.parse(s.detail) as { screenshot_file?: string };
+            if (!parsed.screenshot_file) return s;
+            const image = await invoke<string>("ai_agent_screenshot_data", {
+              path: parsed.screenshot_file,
+            });
+            return { ...s, image };
+          } catch {
+            return s;
+          }
+        }),
+      );
       setSessions((prev) =>
         prev.map((s) =>
           s.id === sessionId
@@ -468,7 +507,7 @@ export function AiAssistantPage({
                     id: newId(),
                     role: "assistant",
                     content: reply.reply,
-                    steps: reply.steps,
+                    steps,
                   },
                 ],
               }
@@ -696,7 +735,9 @@ export function AiAssistantPage({
                 id={`ai-msg-${m.id}`}
                 className={cn(
                   "group flex scroll-mt-2",
-                  m.role === "user" ? "justify-end" : "justify-start",
+                  // 助手消息占满整行（2026-12-02 用户反馈右侧大量空白），
+                  // 用户消息保持靠右气泡
+                  m.role === "user" ? "justify-end" : "",
                 )}
               >
                 {m.role === "user" && (
@@ -712,29 +753,40 @@ export function AiAssistantPage({
                 )}
                 <div
                   className={cn(
-                    "max-w-[85%] rounded-lg px-3 py-2 text-sm",
+                    "rounded-lg px-3 py-2 text-sm",
                     m.role === "user"
-                      ? "bg-primary text-primary-foreground"
-                      : "border border-border bg-card text-foreground",
+                      ? "max-w-[85%] bg-primary text-primary-foreground"
+                      : // 助手消息占满整行，避免宽屏下右侧大片空白
+                        "w-full border border-border bg-card text-foreground",
                   )}
                 >
                   {m.steps && m.steps.length > 0 && (
                     <div className="mb-2 flex flex-col gap-1 border-b border-border/60 pb-2">
                       {m.steps.map((s, i) => (
-                        <div key={i} className="flex items-start gap-1.5">
-                          <Badge
-                            variant={s.is_error ? "destructive" : "secondary"}
-                            className="shrink-0 text-[10px]"
-                          >
-                            {s.name}
-                          </Badge>
-                          {s.detail && (
-                            <span
-                              className="line-clamp-2 text-[11px] text-muted-foreground"
-                              title={s.detail}
+                        <div key={i} className="flex flex-col gap-1">
+                          <div className="flex items-start gap-1.5">
+                            <Badge
+                              variant={s.is_error ? "destructive" : "secondary"}
+                              className="shrink-0 text-[10px]"
                             >
-                              {s.detail}
-                            </span>
+                              {s.name}
+                            </Badge>
+                            {s.detail && (
+                              <span
+                                className="line-clamp-2 text-[11px] text-muted-foreground"
+                                title={s.detail}
+                              >
+                                {s.detail}
+                              </span>
+                            )}
+                          </div>
+                          {s.image && (
+                            // biome-ignore lint/performance/noImgElement: dynamic base64 screenshot, next/image cannot optimize data URLs
+                            <img
+                              src={s.image}
+                              alt="浏览器页面截图"
+                              className="max-h-56 max-w-full rounded-md border border-border bg-muted object-contain"
+                            />
                           )}
                         </div>
                       ))}
@@ -974,7 +1026,7 @@ export function AiAssistantPage({
               void (async () => {
                 try {
                   const paths: string[] = [];
-                  for (const f of vids.slice(0, 2)) {
+                  for (const f of vids.slice(0, MAX_VIDEOS_PER_MESSAGE)) {
                     paths.push(await materializePastedVideo(f));
                   }
                   addVideoPaths(paths);

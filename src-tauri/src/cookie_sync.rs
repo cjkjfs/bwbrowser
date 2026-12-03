@@ -840,22 +840,52 @@ pub enum CookieSelection {
   None,
 }
 
-/// 通过 CDP `Network.getAllCookies` 从运行中的浏览器导出所有 Cookie
-/// 返回 JSON 字符串（与 CookieManager::export_cookies "json" 格式兼容）
-pub async fn export_cookies_via_cdp(profile: &BrowserProfile) -> Result<String, CdpError> {
+/// 通过 CDP 从运行中的浏览器导出 Cookie，返回 JSON 字符串
+/// （与 CookieManager::export_cookies "json" 格式兼容）。
+/// match_urls 非空时走 `Network.getCookies` 按域过滤（响应小、不卡前台浏览器 UI），
+/// 为空或内核不支持时回退 `Network.getAllCookies` 全量导出。
+pub async fn export_cookies_via_cdp(
+  profile: &BrowserProfile,
+  match_urls: &[&str],
+) -> Result<String, CdpError> {
   let target = cdp_target::resolve(profile)
     .await
     .map_err(|e| CdpError::Unreachable(e.to_string()))?;
   let mut conn = target.connect().await?;
 
-  let result = conn
-    .call(100u64, "Network.getAllCookies", serde_json::json!({}))
-    .await?;
+  // 按 URL 过滤导出（Network.getCookies）可把响应从全量几千条压缩到几十条，
+  // 显著降低浏览器 DevTools/UI 线程序列化负担，避免前台指纹浏览器短暂卡 UI。
+  // match_urls 为空时回退全量导出（历史行为）。
+  let result = if match_urls.is_empty() {
+    conn
+      .call(100u64, "Network.getAllCookies", serde_json::json!({}))
+      .await?
+  } else {
+    match conn
+      .call(
+        100u64,
+        "Network.getCookies",
+        serde_json::json!({ "urls": match_urls }),
+      )
+      .await
+    {
+      Ok(v) => v,
+      // 极旧内核不支持 getCookies（方法不存在，报错含 "wasn't found"/-32601 等）时回退全量
+      Err(CdpError::Protocol(ref msg))
+        if msg.contains("-32601") || msg.contains("found") || msg.contains("Unknown") =>
+      {
+        conn
+          .call(100u64, "Network.getAllCookies", serde_json::json!({}))
+          .await?
+      }
+      Err(e) => return Err(e),
+    }
+  };
 
   let cookies = result
     .get("cookies")
     .and_then(|v| v.as_array())
-    .ok_or_else(|| CdpError::Protocol("getAllCookies response missing cookies array".into()))?;
+    .ok_or_else(|| CdpError::Protocol("cookie export response missing cookies array".into()))?;
 
   // 转换为与 SQLite 导出兼容的格式（UnifiedCookie JSON 数组）
   let unified: Vec<serde_json::Value> = cookies

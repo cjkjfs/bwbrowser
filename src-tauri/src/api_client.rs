@@ -223,6 +223,32 @@ impl ApiClient {
     Ok(())
   }
 
+  /// 从版本缓存中剔除一个版本（幽灵版本自愈）。
+  ///
+  /// 背景：版本检测用「缓存 ∪ 新清单」合并列表，清单若曾短暂登记过某版本
+  /// 后又回退（如 2026-12-02 的 wayfern 151.0.7922.76：清单副本登记了 76 但
+  /// 安装包从未上传，随后清单回退 71），合并机制会把该版本永久记住——每次
+  /// 启动都检测到「有更新」→ 下载 → 清单里没有 → WAYFERN_VERSION_NOT_AVAILABLE
+  /// 无限重复。下载方在版本不可用时调用本函数剔除幽灵版本，此后检测不再报。
+  pub fn remove_version_from_cache(&self, browser: &str, version: &str) {
+    let Some(releases) = self.load_cached_versions(browser) else {
+      return;
+    };
+    let before = releases.len();
+    let filtered: Vec<BrowserRelease> = releases
+      .into_iter()
+      .filter(|r| r.version != version)
+      .collect();
+    if filtered.len() == before {
+      return; // 缓存里本来就没有，无需写盘
+    }
+    if let Err(e) = self.save_cached_versions(browser, &filtered) {
+      log::error!("Failed to remove ghost version {version} from {browser} cache: {e}");
+    } else {
+      log::info!("Removed ghost version {version} from {browser} version cache");
+    }
+  }
+
   fn load_cached_wayfern_version(&self) -> Option<WayfernVersionInfo> {
     let cache_dir = Self::get_cache_dir().ok()?;
     let cache_file = cache_dir.join("wayfern_version.json");

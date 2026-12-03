@@ -176,11 +176,12 @@ export function useUpdateNotifications(
             description: String(downloadError),
             duration: 8000,
           });
-          throw downloadError;
+          // 不再 re-throw：唯一调用点是 checkForUpdates 里的 void handleAutoUpdate(...)，
+          // promise 被丢弃，re-throw 只会产生 unhandledRejection（2026-12-02 实测）。
+          // 失败已通过上方 toast 告知用户。
         }
       } catch (error) {
         console.error("Failed to start auto-update:", error);
-        throw error;
       } finally {
         // Clean up - remove browser type from active downloads
         activeDownloads.current.delete(browser);

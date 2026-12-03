@@ -300,7 +300,9 @@ impl CloudAuthManager {
     // otherwise gates Wayfern launch behind whichever endpoint is slowest.
     let client = Client::builder()
       .timeout(std::time::Duration::from_secs(15))
-      .connect_timeout(std::time::Duration::from_secs(5))
+      // 连接超时 10s（2026-12-02 从 5s 放宽，同 bwbrowser_cloud）：软路由
+      // fake-ip 透明代理下到自家云端实测 ~4.5s 贴线，隧道抖动即爆超时。
+      .connect_timeout(std::time::Duration::from_secs(10))
       // 云端 API 强制直连（2026-11-28，同 bwbrowser_cloud）：不受本机
       // http_proxy/https_proxy 影响，代理工具抖动不连累云端认证链路。
       .no_proxy()

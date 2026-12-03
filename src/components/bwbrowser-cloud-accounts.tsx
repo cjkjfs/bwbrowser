@@ -715,6 +715,7 @@ export function BwbrowserCloudAccountsDialog({
   const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({
     device_id: true,
     followers: true,
+    views_increment: true,
     account_name: true,
     login_account: true,
     login_password: true,
@@ -799,6 +800,93 @@ export function BwbrowserCloudAccountsDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
+  // 播放量增量列（2026-12-03）：窗口模式 24/48/72 小时，模式存云端用户 KV（换机子同步）。
+  // 数据源 bwbrowser_views_increment → 服务端 benchmark_history 快照做差
+  // （最新快照 − N小时前最近快照），快照不足两个点的账号返回里没有，显示 "-"。
+  const VIEWS_MODE_PREF_KEY = "ui_cloud_views_mode";
+  const VIEWS_MODE_CACHE_KEY = "bwbrowser_cloud_views_mode";
+  type ViewsMode = "24" | "48" | "72";
+  const [viewsMode, setViewsMode] = useState<ViewsMode>("24");
+  const [viewsData, setViewsData] = useState<
+    Record<
+      number,
+      { views: number | null; reset?: boolean; from: string; to: string }
+    >
+  >({});
+  const [viewsLoading, setViewsLoading] = useState(false);
+  // 数据实际对应的窗口小时数（服务端回显）。与 viewsMode 可能短暂不一致
+  // （切换后拉取失败保留空数据 / 请求在途），标题必须跟数据走，不能跟模式走，
+  // 否则会 出现「标题72h、数据其实是24h」的误导显示（2026-12-03 实际踩坑）。
+  const [viewsDataHours, setViewsDataHours] = useState<number | null>(null);
+  const [viewsFailed, setViewsFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void cloudPrefLoad(VIEWS_MODE_PREF_KEY).then((remote) => {
+      if (cancelled) return;
+      if (remote === "24" || remote === "48" || remote === "72") {
+        setViewsMode(remote);
+        return;
+      }
+      try {
+        const cached = localStorage.getItem(VIEWS_MODE_CACHE_KEY);
+        if (cached === "24" || cached === "48" || cached === "72") {
+          setViewsMode(cached);
+        }
+      } catch {
+        /* localStorage 不可用忽略 */
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const changeViewsMode = useCallback((m: ViewsMode) => {
+    setViewsMode(m);
+    void cloudPrefSave(VIEWS_MODE_PREF_KEY, m, VIEWS_MODE_CACHE_KEY);
+  }, []);
+  const fetchViewsIncrement = useCallback(async (hours: ViewsMode) => {
+    setViewsLoading(true);
+    try {
+      const res = await invoke<{
+        success: boolean;
+        hours?: number;
+        increments?: Record<
+          string,
+          { views: number | null; reset?: number; from: string; to: string }
+        >;
+        message?: string;
+      }>("bwbrowser_views_increment", { hours: Number(hours) });
+      if (res.success && res.increments) {
+        const map: Record<
+          number,
+          { views: number | null; reset?: boolean; from: string; to: string }
+        > = {};
+        for (const [id, v] of Object.entries(res.increments)) {
+          map[Number(id)] = {
+            views: v.views == null ? null : Number(v.views),
+            reset: v.reset === 1,
+            from: String(v.from || ""),
+            to: String(v.to || ""),
+          };
+        }
+        setViewsData(map);
+        setViewsDataHours(Number(res.hours) || Number(hours));
+        setViewsFailed(false);
+      }
+    } catch {
+      // 拉取失败：清空数据，宁可显示 "-" 也不保留旧窗口的数字误导用户
+      setViewsData({});
+      setViewsDataHours(null);
+      setViewsFailed(true);
+    } finally {
+      setViewsLoading(false);
+    }
+  }, []);
+  // 列显示且窗口模式变化时（重新）拉取
+  useEffect(() => {
+    if (!columnVisibility.views_increment) return;
+    void fetchViewsIncrement(viewsMode);
+  }, [viewsMode, columnVisibility.views_increment, fetchViewsIncrement]);
   // 文字大小三档（小/中/大）：作用域 class 挂在弹窗根节点上，由 globals.css
   // 按档位覆盖表格里所有字号工具类；2026-11-29 起存云端用户 KV（换机子同步），
   // localStorage 仅作离线缓存兜底。
@@ -1715,13 +1803,23 @@ export function BwbrowserCloudAccountsDialog({
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
     try {
+      // 播放量增量列随刷新同步更新（列隐藏时跳过）
+      if (columnVisibility.views_increment) {
+        void fetchViewsIncrement(viewsMode);
+      }
       await Promise.all([refresh(), refreshSummary()]);
     } catch (e) {
       console.error(e);
     } finally {
       setIsRefreshing(false);
     }
-  }, [refresh, refreshSummary]);
+  }, [
+    refresh,
+    refreshSummary,
+    columnVisibility.views_increment,
+    fetchViewsIncrement,
+    viewsMode,
+  ]);
 
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [addSaving, setAddSaving] = useState(false);
@@ -4108,6 +4206,78 @@ export function BwbrowserCloudAccountsDialog({
         size: 80,
       },
       {
+        accessorFn: (row) => viewsData[row.id]?.views ?? null,
+        id: "views_increment",
+        enableSorting: false,
+        header: () => {
+          const loading = viewsLoading;
+          // 标题跟「数据实际窗口」走（服务端回显），不跟当前选中模式——
+          // 模式切换后若拉取在途/失败，旧数据仍会短暂显示，标题必须一致
+          const shownHours = viewsDataHours ?? viewsMode;
+          return (
+            <div
+              className="flex items-center gap-1 text-xs font-medium"
+              title={
+                viewsFailed
+                  ? "上次拉取失败（网络/服务异常），已清空旧数据，请点击「刷新」重试"
+                  : `过去${shownHours}小时新增播放量（快照做差），窗口模式可在「列设置」切换；悬停单元格可看实际统计区间`
+              }
+            >
+              播放量({shownHours}h)
+              {viewsFailed && !loading ? (
+                <LuInfo className="h-3 w-3 text-amber-500" />
+              ) : null}
+              {loading ? (
+                <LuLoaderCircle className="h-3 w-3 animate-spin text-muted-foreground" />
+              ) : null}
+            </div>
+          );
+        },
+        cell: ({ row }) => {
+          const inc = viewsData[row.original.id];
+          if (!inc) {
+            return (
+              <div
+                className="text-xs text-muted-foreground/50"
+                title="快照数据不足两个点，暂无法计算该窗口增量"
+              >
+                -
+              </div>
+            );
+          }
+          if (inc.views == null) {
+            // reset：窗口内频道切换/数据重置，增量无意义（服务端检测负差值标记）
+            const fromShort = inc.from.slice(5, 16);
+            const toShort = inc.to.slice(5, 16);
+            return (
+              <div
+                className="text-xs text-muted-foreground/50"
+                title={`期间检测到账号数据重置/频道切换（${fromShort} → ${toShort}），不计算增量`}
+              >
+                -
+              </div>
+            );
+          }
+          const v = inc.views;
+          const fromShort = inc.from.slice(5, 16);
+          const toShort = inc.to.slice(5, 16);
+          const shownHours = viewsDataHours ?? viewsMode;
+          return (
+            <div
+              className={cn(
+                "flex items-center gap-1 text-xs tabular-nums",
+                v < 0 ? "text-red-500" : "text-muted-foreground",
+              )}
+              title={`过去${shownHours}小时窗口：${fromShort} → ${toShort}`}
+            >
+              <LuPlay className="h-3 w-3 shrink-0" />
+              {v.toLocaleString()}
+            </div>
+          );
+        },
+        size: 96,
+      },
+      {
         accessorKey: "account_name",
         header: ({ column }) => (
           <button
@@ -4976,6 +5146,11 @@ export function BwbrowserCloudAccountsDialog({
     toggleAccountExpand,
     togglePin,
     isPinned,
+    viewsData,
+    viewsLoading,
+    viewsMode,
+    viewsDataHours,
+    viewsFailed,
   ]);
 
   const table = useReactTable({
@@ -5349,6 +5524,7 @@ export function BwbrowserCloudAccountsDialog({
               {[
                 ["device_id", "手机编号"],
                 ["followers", "粉丝量"],
+                ["views_increment", "播放量"],
                 ["account_name", "账号名称"],
                 ["login_account", "登录账号"],
                 ["login_password", "登录密码"],
@@ -5382,6 +5558,28 @@ export function BwbrowserCloudAccountsDialog({
                   {label}
                 </DropdownMenuItem>
               ))}
+              <DropdownMenuSeparator />
+              <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
+                播放量窗口
+              </div>
+              <div className="flex gap-1 px-2 pb-2">
+                {(["24", "48", "72"] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={cn(
+                      "flex-1 rounded-md border px-2 py-1 text-xs transition-colors",
+                      viewsMode === m
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border hover:bg-accent",
+                    )}
+                    title={`播放量列显示过去 ${m} 小时新增`}
+                    onClick={() => changeViewsMode(m)}
+                  >
+                    {m}h
+                  </button>
+                ))}
+              </div>
               <DropdownMenuSeparator />
               <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
                 文字大小
@@ -7339,7 +7537,7 @@ export function BwbrowserCloudAccountsDialog({
                         <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
                       </TooltipTrigger>
                       <TooltipContent>
-                        开启后启用该账号浏览器的保存密码与自动登录（密码同步云端跨设备），并从云端同步书签；开启后可在下方一键导入本机浏览器的书签与密码
+                        开启后启用该账号浏览器的保存密码与自动登录（密码同步云端跨设备），并从云端同步书签与浏览历史；开启后可在下方一键导入本机浏览器的书签与密码
                       </TooltipContent>
                     </Tooltip>
                   </button>

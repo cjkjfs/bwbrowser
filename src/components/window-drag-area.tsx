@@ -206,12 +206,12 @@ export function WindowDragArea() {
         )}
         <WindowResizeHandles isMaximized={isMaximized} />
         {layout.left.length > 0 && (
-          <div className="fixed top-0 left-0 z-[100000] flex h-11 items-center select-none pointer-events-auto">
+          <div className="fixed top-0 left-0 z-[100000] flex h-14 items-center select-none pointer-events-auto">
             {layout.left.map(renderControl)}
           </div>
         )}
         {layout.right.length > 0 && (
-          <div className="fixed top-0 right-0 z-[100000] flex h-11 items-center select-none pointer-events-auto">
+          <div className="fixed top-0 right-0 z-[100000] flex h-14 items-center select-none pointer-events-auto">
             {layout.right.map(renderControl)}
           </div>
         )}
@@ -225,7 +225,7 @@ export function WindowDragArea() {
   // covering the whole width.
   return (
     <div
-      className="fixed top-0 right-0 z-50 flex h-11 items-center select-none"
+      className="fixed top-0 right-0 z-50 flex h-14 items-center select-none"
       aria-hidden="false"
     >
       {(["minimize", "maximize", "close"] as WindowControl[]).map(
