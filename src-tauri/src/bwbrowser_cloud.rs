@@ -9112,6 +9112,37 @@ async fn launch_account_impl(
       // 全量 Cookie 云备份已改为手动模式（2026-12-01）：编辑账号弹窗
       // 「数据迁移与备份」模块的「从服务器拉取导入本地」按钮负责下行，
       // 不再启动账号时自动注入。
+      // 4. 运营账号导航书签（2026-12-06）：拉取本公司 YouTube/TikTok 账号主页
+      //    列表，写入书签栏固定文件夹「运营账号导航」（子文件夹 = 归属人-账号名）。
+      //    不受账号级开关限制，每次启动对齐；失败静默，绝不阻塞启动。
+      //    复用组书签的可写性护栏（临时/加密 profile 跳过，防明文写坏密文文件）。
+      match BWBROWSER_AUTH.get_account_nav_bookmarks().await {
+        Ok(list) => {
+          let nav_bookmarks: Vec<crate::group_bookmarks::GroupBookmark> = list
+            .into_iter()
+            .filter(|b| {
+              crate::mcp_server::is_navigable_url(&b.url)
+                && !b.url.eq_ignore_ascii_case("about:blank")
+            })
+            .collect();
+          let nav_count = nav_bookmarks.len();
+          match crate::group_bookmarks::apply_nav_folder_for_profile(&profile, &nav_bookmarks) {
+            Ok(true) => log_bwbrowser(
+              "launch_account",
+              &format!("  运营账号导航已写入：{} 个账号主页", nav_count),
+            ),
+            Ok(false) => {}
+            Err(e) => log_bwbrowser(
+              "launch_account",
+              &format!("  运营账号导航写入失败（忽略）: {e}"),
+            ),
+          }
+        }
+        Err(e) => log_bwbrowser(
+          "launch_account",
+          &format!("  运营账号导航拉取失败（忽略）: {e}"),
+        ),
+      }
     }
     // 首次启动（本地无指纹）时，浏览器内核启动内部要现场生成指纹 + 探测
     // 代理地理位置，会卡在 75% 十几秒。把这两个子阶段的进度回传给前端，
@@ -11855,6 +11886,67 @@ impl BwbrowserAuthManager {
     let from_account = result["storage"].as_str() == Some("account");
     let bookmarks = result["bookmarks"].as_str().map(|s| s.to_string());
     Ok(bookmarks.map(|b| (b, from_account)))
+  }
+
+  /// 运营账号导航书签（2026-12-06）：拉取本公司 YouTube/TikTok 账号主页列表。
+  /// 服务端 bwbrowser_sync.php action=account_nav_bookmarks，返回
+  /// [{folder:"归属人-账号名", title:"YouTube"/"TikTok", url:主页链接}]。
+  pub async fn get_account_nav_bookmarks(
+    &self,
+  ) -> Result<Vec<crate::group_bookmarks::GroupBookmark>, String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let form_data = format!(
+      "action=account_nav_bookmarks&username={}&password={}",
+      urlencode(&username),
+      urlencode(&password),
+    );
+
+    let resp = self
+      .client
+      .post(BWBROWSER_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .timeout(std::time::Duration::from_secs(10))
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: serde_json::Value = parse_body("account_nav_bookmarks", &body)?;
+    if result["success"].as_bool() != Some(true) {
+      return Err(
+        result["message"]
+          .as_str()
+          .unwrap_or("服务端返回失败")
+          .to_string(),
+      );
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = result["bookmarks"].as_array() {
+      for item in arr {
+        let title = item["title"]
+          .as_str()
+          .unwrap_or_default()
+          .trim()
+          .to_string();
+        let url = item["url"].as_str().unwrap_or_default().trim().to_string();
+        if title.is_empty() || url.is_empty() {
+          continue;
+        }
+        let folder = item["folder"]
+          .as_str()
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty());
+        out.push(crate::group_bookmarks::GroupBookmark { title, url, folder });
+      }
+    }
+    Ok(out)
   }
 
   /// 更新书签（2026-11-26 起按账号分槽）。

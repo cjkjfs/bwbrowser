@@ -80,7 +80,11 @@ pub fn task_kill(pid: u32, tree: bool) -> String {
 }
 
 /// 统一处理 taskkill/kill 的输出并生成回复 JSON
-fn handle_kill_output(pid: u32, tree: bool, result: std::io::Result<std::process::Output>) -> String {
+fn handle_kill_output(
+  pid: u32,
+  tree: bool,
+  result: std::io::Result<std::process::Output>,
+) -> String {
   let kind = if tree { "进程树" } else { "进程" };
   match result {
     Ok(out) if out.status.success() => {

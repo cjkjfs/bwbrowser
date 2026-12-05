@@ -413,9 +413,9 @@ impl ProxyManager {
   pub async fn get_ip_geolocation(
     ip: &str,
   ) -> Result<(Option<String>, Option<String>, Option<String>), String> {
-    // Use ip-api.com (free, no API key required)
+    // Use ip-api.com (free, no API key required); zh-CN 使城市/国家返回中文
     let url = format!(
-      "http://ip-api.com/json/{}?fields=status,message,country,countryCode,city",
+      "http://ip-api.com/json/{}?fields=status,message,country,countryCode,city&lang=zh-CN",
       ip
     );
 

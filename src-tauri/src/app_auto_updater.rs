@@ -2123,9 +2123,7 @@ pub async fn check_for_app_updates() -> Result<Option<AppUpdateInfo>, String> {
 }
 
 #[tauri::command]
-pub async fn download_and_prepare_app_update(
-  update_info: AppUpdateInfo,
-) -> Result<(), String> {
+pub async fn download_and_prepare_app_update(update_info: AppUpdateInfo) -> Result<(), String> {
   let updater = AppAutoUpdater::instance();
   updater
     .download_and_prepare_update(&update_info)

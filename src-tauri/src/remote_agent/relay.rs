@@ -148,6 +148,16 @@ impl SessionCtx {
             .filter_map(|i| capture::display_info(i).map(|d| (i, d)))
             .map(|(i, d)| json!({"index": i, "width": d.width, "height": d.height}))
             .collect();
+          // 排障：确认被控端到底上报了几个屏（镜像/合盖时 active 列表只有 1 个）
+          crate::remote_agent::log_remote_file(&format!(
+            "viewer 鉴权通过，上报显示器 {} 个: {}",
+            displays.len(),
+            displays
+              .iter()
+              .map(|d| { format!("{}({}x{})", d["index"], d["width"], d["height"]) })
+              .collect::<Vec<_>>()
+              .join(", ")
+          ));
           replies.push(
             json!({
               "type": "auth_ok",

@@ -12,6 +12,7 @@
 - 部署：先备份 `.bak_日期`（放 /root/ 隔离区，别留 webroot），`php -l` 校验，chown www:www chmod 644
 - Magpie 面板 :3426/?k=UAPti8ayai3Ek9e7oHb74kZX（密钥在 magpie_admin.php）；网关 3425；group/group=213模型随机池
 - **nginx 坑**：PHP 发 4xx/5xx 会被 nginx 换成 HTML→客户端 JSON 解析挂，新接口一律 HTTP 200 + success=false；`_`开头拦截规则须在 enable-php-74.conf 之前
+- **宝塔 open_basedir 坑**（2026-12-05）：.user.ini（chattr +i 锁定）限 open_basedir=webroot+/tmp，webroot 外目录读写/移动全部静默失败；CLI 测试无此限制——web 接口必须真实 HTTP 验证。改法：chattr -i → 改 → chattr +i → reload php-fpm-74。伪造会话测 web：/tmp/sess_xxx 写 `user_id|i:15;` 后 chown www:www
 - binlog：/www/server/data/mysql-bin.*，mysqlbinlog 在 /www/server/mysql/bin/，解码 `--base64-output=decode-rows -v`
 - MySQL 5.7 REGEXP 不支持 `(?:)`；唯一索引不约束 NULL（channel_id=NULL 时 ON DUPLICATE 失效）
 - PHP `if(!function_exists)` 是运行时求值，条件函数定义必须放调用者之前
@@ -57,6 +58,7 @@
 - **短信系统全量切库**（2026-12-03 完结）：存储从 sms_data/ 文件日志切到 MySQL——sms_records（status 1正常0屏蔽2软删、sim_info/device/code 写入时提取）+ sms_keyword_rules（黑白名单，公司隔离，白优先→黑→放行，scope_user_id 可指定成员）；sms_api.php 重写（毫秒时间戳修复、SIM行锚点拆元数据、通话/未知用户不入库）；sms.php 规则管理卡片（manager+super）+被屏蔽列表（恢复/彻底删）；phone_code/api_phone_sms/phone_management/sms_delete 全改查库，对外接口格式不变；旧表 sms_records_bak_20261203、sms_data 打包 /root/sms_data_archive_20261203.tar.gz；本地稿 _work_sms\
 - **黑白名单单卡化**（2026-12-03）：旧「验证码提取关键字黑名单」卡片已废除，关键词迁入 sms_keyword_rules（黑+仅标记=照常显示但不提取码），site_settings 旧键已清空，有效期控件并入黑白名单卡片；sms_api 提取条件=status=1 且 hit 不以「标:」开头
 - **PHP 元数据解析坑**：SmsForwarder 内容尾部元数据（SIM→SubId→时间→设备）要用 SIM 行做锚点一次截断，尾部逐行状态机剥离会因设备行在最尾而失效
+- **员工简历+OCR**（2026-12-05 完结）：users.php 每用户「📄 简历」弹窗（JS 注入 ops-dd，uid 从 ?edit= 链接解析）；user_resume.php get/file/upload/ocr/del_file，存 /www/resume_storage（webroot 外）；OCR 走 magpie 网关视觉模型（ai_rewrite_config rewrite_llm_* + ai_key_decrypt），GD 压图1600px，输出 {fields,fulltext} JSON；PDF 仅存档不 OCR（无 Imagick）；user_resumes 表 uk_user
 
 ## 遗留待办
 - 客户端 Rust 重编译（用户自行）：ai_rewrite 三层修复 + 密码/书签/Cookie 同步 + 爆文库绑定 + 前端弹窗

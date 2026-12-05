@@ -194,7 +194,11 @@ pub async fn remote_task_list(t: FileTarget) -> Result<Value, String> {
 /// 回执 taskkill_result { pid, ok, message }
 pub async fn remote_task_kill(t: FileTarget, pid: u32, tree: bool) -> Result<Value, String> {
   let mut ws = open(&t).await?;
-  send(&mut ws, json!({ "type": "task_kill", "pid": pid, "tree": tree })).await?;
+  send(
+    &mut ws,
+    json!({ "type": "task_kill", "pid": pid, "tree": tree }),
+  )
+  .await?;
   read_until(&mut ws, &["taskkill_result"]).await
 }
 

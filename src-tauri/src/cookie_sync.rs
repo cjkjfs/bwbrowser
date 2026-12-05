@@ -1090,7 +1090,7 @@ pub async fn inject_cookies_via_cdp(
       });
     let on_target = cur_url
       .as_deref()
-      .map(|c| same_page_url(c, nav_target))
+      .map(|c| same_host_url(c, nav_target))
       .unwrap_or(false);
 
     if on_target {
@@ -1118,7 +1118,7 @@ pub async fn inject_cookies_via_cdp(
       .and_then(|pages| {
         pages
           .into_iter()
-          .find(|p| same_page_url(&p.url, nav_target))
+          .find(|p| same_host_url(&p.url, nav_target))
       })
     {
       let _ = reload_page_socket(&p.ws_url, nav_target).await;
@@ -1146,19 +1146,55 @@ pub async fn navigate_to_url(profile: &BrowserProfile, url: &str) -> Result<(), 
   ensure_docked_at_url(profile, url).await
 }
 
+/// 全量 `/json` 页面 URL 清单（不看 `webSocketDebuggerUrl`）。
+///
+/// 被其它 CDP 连接占用的页在 `/json` 里没有 `webSocketDebuggerUrl`，
+/// [`cdp_target::list_local_pages`] 会把这类页整个滤掉——但它们的 `url`
+/// 字段始终在。判断「浏览器里是否已有标签页停在目标 URL」必须数上它们：
+/// 启动页正被占用时漏判，收尾就会对着另一个标签页再 `Page.navigate` 一遍。
+/// 返回 `None` 表示清单读不到（远端会话 / 浏览器未起），由调用方兜底。
+async fn all_local_page_urls(profile: &BrowserProfile) -> Option<Vec<String>> {
+  let port = cdp_target::local_cdp_port_for(profile).await?;
+  let listing = format!("http://127.0.0.1:{port}/json");
+  let client = reqwest::Client::new();
+  let response = client
+    .get(&listing)
+    .timeout(std::time::Duration::from_secs(3))
+    .send()
+    .await
+    .ok()?;
+  let targets = response.json::<Vec<Value>>().await.ok()?;
+  Some(
+    targets
+      .iter()
+      .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+      .filter_map(|t| t.get("url").and_then(Value::as_str).map(str::to_string))
+      .collect(),
+  )
+}
+
 /// 已在目标页就不动，不在才导航。
 ///
-/// 启动链路里 `wayfern_manager` 已经把第一个标签页带到目标 URL，注入 /
-/// 收尾再来一次 `Page.navigate` 就是重复整页加载（用户实测慢一倍）。这里
-/// 先用 `list_local_pages` 读各标签页的 URL：有任何一个已经停在目标 URL
-/// （host+path 相同，忽略 query/hash/www 前缀）就直接返回；找不到才真正
-/// 导航。远端会话没有本地 `/json` 清单可读，保守起见维持原导航行为。
+/// 判定依据是 [`all_local_page_urls`]（全量页 URL，含被占用页）+ [`same_host_url`]
+/// （host 级匹配，见其注释——启动页会被平台重定向到别的 path，按 host+path
+/// 比对永远不匹配）。并给导航中的页面留约 2 秒重试窗口：启动链路刚把第一页
+/// 带到目标 URL 时，`/json` 的 `url` 字段可能还停在 about:blank/旧页，立即
+/// 判定不匹配会对同一页再 `Page.navigate` 一遍——浏览器重复整页加载。
+/// 清单完全读不到（远端会话 / 浏览器未起）时维持原语义直接导航。
 async fn ensure_docked_at_url(profile: &BrowserProfile, url: &str) -> Result<(), CdpError> {
-  if let Ok(pages) = cdp_target::list_local_pages(profile).await {
-    if pages.iter().any(|p| same_page_url(&p.url, url)) {
+  for attempt in 0..5 {
+    if attempt > 0 {
+      tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let urls = match all_local_page_urls(profile).await {
+      Some(urls) => urls,
+      // 清单读不到：远端会话没有本地 /json 可读，保守起见维持原导航行为。
+      None => break,
+    };
+    if let Some(hit) = urls.iter().find(|u| same_host_url(u, url)) {
       crate::bwbrowser_cloud::log_bwbrowser(
         "cookie_sync",
-        &format!("✓ 已有标签页停在 {}，跳过重复导航", url),
+        &format!("✓ 已有标签页停在 {}（同 host），跳过重复导航", hit),
       );
       return Ok(());
     }
@@ -1233,25 +1269,44 @@ async fn connect_page_socket(ws_url: &str) -> Result<CdpConnection, CdpError> {
 /// 忽略 query 与 fragment（平台常带 ?hl= / #tab 之类的尾参）。
 /// `www.` 前缀差异视作相同（启动页与平台 URL 常在这一点上不一致）。
 fn same_page_url(a: &str, b: &str) -> bool {
-  fn key(u: &str) -> String {
-    let u = u.trim();
-    let mut s = u.split('#').next().unwrap_or("").to_string();
-    if let Some(idx) = s.find('?') {
-      s.truncate(idx);
-    }
-    let mut s = s.trim_end_matches('/').to_lowercase();
-    for prefix in ["https://", "http://"] {
-      if let Some(rest) = s.strip_prefix(prefix) {
-        s = rest.to_string();
-        break;
-      }
-    }
-    if let Some(rest) = s.strip_prefix("www.") {
-      s = rest.to_string();
-    }
-    s
+  !page_key(a).is_empty() && page_key(a) == page_key(b)
+}
+
+/// host 级判定：只比主机名（去 scheme/www.，忽略 path/query/hash）。
+///
+/// 「使 Cookie 生效」的导航只需要有页面停在平台域名上——启动页常被平台
+/// 自己重定向到别的 path（studio.youtube.com/ 打开后跳 /channel/UC...），
+/// 按 host+path 比对会永远判「不在目标页」，然后对着同一个域名再
+/// Page.navigate 一遍 —— 浏览器重复整页加载（用户实测慢一倍）。
+fn same_host_url(a: &str, b: &str) -> bool {
+  fn host_of(u: &str) -> String {
+    page_key(u)
+      .split('/')
+      .next()
+      .unwrap_or("")
+      .to_string()
   }
-  !key(a).is_empty() && key(a) == key(b)
+  let ha = host_of(a);
+  !ha.is_empty() && ha == host_of(b)
+}
+
+fn page_key(u: &str) -> String {
+  let u = u.trim();
+  let mut s = u.split('#').next().unwrap_or("").to_string();
+  if let Some(idx) = s.find('?') {
+    s.truncate(idx);
+  }
+  let mut s = s.trim_end_matches('/').to_lowercase();
+  for prefix in ["https://", "http://"] {
+    if let Some(rest) = s.strip_prefix(prefix) {
+      s = rest.to_string();
+      break;
+    }
+  }
+  if let Some(rest) = s.strip_prefix("www.") {
+    s = rest.to_string();
+  }
+  s
 }
 
 /// Login check selectors fetched from the backend platform config.

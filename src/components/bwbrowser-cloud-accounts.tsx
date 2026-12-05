@@ -940,7 +940,6 @@ export function BwbrowserCloudAccountsDialog({
   // tanstack rowSelection 是 { rowId: true } 对象，不是 Set —— 用对象才能
   // 与 onRowSelectionChange 正确互搏（之前 Set 强转导致勾选永远无效）。
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
-  const [activeTab, setActiveTab] = useState("accounts");
 
   // Cookie 健康检测：按账号 id 存最近一次判定结果
   const [healthStates, setHealthStates] = useState<
@@ -1101,6 +1100,17 @@ export function BwbrowserCloudAccountsDialog({
     canView2FA,
     canViewSMS,
   } = useBwbrowserAccounts(selectedCompanyId);
+
+  // 切换公司时重置会跨公司裸漏的筛选（2026-12-04）：
+  // - sectorFilter 是本地 state，hook 不会重置——上个公司选过赛道，切到没该赛道账号的公司
+  //   会过滤得一个不剩；叠加「无赛道隐藏赛道栏」后连重置入口都没了（棋星文化翻车根因）
+  // - keyword 同样不持久化，切公司残留
+  // 平台/归属人筛选由 hook 按公司 localStorage 持久化（有意设计），这里不动
+  // biome-ignore lint/correctness/useExhaustiveDependencies: selectedCompanyId 变化是重置触发器（体内不引用），setSectorFilter 为稳定 setter
+  useEffect(() => {
+    setSectorFilter(null);
+    setKeyword("");
+  }, [selectedCompanyId, setSectorFilter, setKeyword]);
 
   // 从服务端 platform_config 拉全量平台中文名，用来替代散落的拼音 code 显示。
   const [, setPlatformNamesVersion] = useState(0);
@@ -2753,106 +2763,149 @@ export function BwbrowserCloudAccountsDialog({
     [proxyNodeCompanyId],
   );
 
-  // 测试单个代理健康状态
-  const testSingleProxy = useCallback(async (proxy: StoredProxy) => {
-    setProxyCheckResults((prev) => {
-      const next = new Map(prev);
-      next.set(proxy.id, { checking: true, result: null, error: null });
-      return next;
-    });
-    try {
-      const result = await invoke<ProxyCheckResult>("check_proxy_validity", {
-        proxyId: proxy.id,
-        proxySettings: proxy.proxy_settings,
-      });
-      setProxyCheckResults((prev) => {
-        const next = new Map(prev);
-        next.set(proxy.id, { checking: false, result, error: null });
-        return next;
-      });
-      return result;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setProxyCheckResults((prev) => {
-        const next = new Map(prev);
-        next.set(proxy.id, {
-          checking: false,
-          result: {
-            ip: "",
-            timestamp: Math.floor(Date.now() / 1000),
-            is_valid: false,
-          },
-          error: msg,
+  // 测试成功后把落地国家/城市/时区回传云端（云端节点列表的国家/城市列靠这个补全），
+  // 并就地更新弹窗节点列表，国家徽标立即可见
+  const syncProxyGeoToCloud = useCallback(
+    async (proxy: StoredProxy, result: ProxyCheckResult) => {
+      if (!proxy.is_cloud_managed) return;
+      const numericId = Number(proxy.id.replace(/^bwbrowser_/, ""));
+      if (!numericId) return;
+      if (!result.country && !result.city && !result.timezone) return;
+      try {
+        await invoke("bwbrowser_sync_proxy_geo", {
+          proxyId: numericId,
+          country: result.country ?? null,
+          city: result.city ?? null,
+          timezone: result.timezone ?? null,
         });
+        setCloudProxyOptions((prev) =>
+          prev.map((p) =>
+            p.id === proxy.id
+              ? {
+                  ...p,
+                  country: result.country ?? p.country,
+                  city: result.city ?? p.city,
+                }
+              : p,
+          ),
+        );
+      } catch (e) {
+        console.warn("回传节点地理信息失败:", e);
+      }
+    },
+    [],
+  );
+
+  // 测试单个代理健康状态
+  const testSingleProxy = useCallback(
+    async (proxy: StoredProxy) => {
+      setProxyCheckResults((prev) => {
+        const next = new Map(prev);
+        next.set(proxy.id, { checking: true, result: null, error: null });
         return next;
       });
-      throw e;
-    }
-  }, []);
+      try {
+        const result = await invoke<ProxyCheckResult>("check_proxy_validity", {
+          proxyId: proxy.id,
+          proxySettings: proxy.proxy_settings,
+        });
+        setProxyCheckResults((prev) => {
+          const next = new Map(prev);
+          next.set(proxy.id, { checking: false, result, error: null });
+          return next;
+        });
+        // 探测到真实落地信息（IP/城市）后回传云端并就地更新列表
+        if (result.is_valid) void syncProxyGeoToCloud(proxy, result);
+        return result;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setProxyCheckResults((prev) => {
+          const next = new Map(prev);
+          next.set(proxy.id, {
+            checking: false,
+            result: {
+              ip: "",
+              timestamp: Math.floor(Date.now() / 1000),
+              is_valid: false,
+            },
+            error: msg,
+          });
+          return next;
+        });
+        throw e;
+      }
+    },
+    [syncProxyGeoToCloud],
+  );
 
   // 批量测试代理（并发控制）
-  const batchTestProxies = useCallback(async (proxies: StoredProxy[]) => {
-    if (proxies.length === 0) return;
+  const batchTestProxies = useCallback(
+    async (proxies: StoredProxy[]) => {
+      if (proxies.length === 0) return;
 
-    // 先全部标记为测试中
-    setProxyCheckResults((prev) => {
-      const next = new Map(prev);
-      for (const p of proxies) {
-        next.set(p.id, { checking: true, result: null, error: null });
-      }
-      return next;
-    });
+      // 先全部标记为测试中
+      setProxyCheckResults((prev) => {
+        const next = new Map(prev);
+        for (const p of proxies) {
+          next.set(p.id, { checking: true, result: null, error: null });
+        }
+        return next;
+      });
 
-    // 并发控制：最多同时跑 BATCH_TEST_CONCURRENCY 个
-    let index = 0;
-    const results: Map<string, ProxyCheckResult | null> = new Map();
-    const errors: Map<string, string> = new Map();
+      // 并发控制：最多同时跑 BATCH_TEST_CONCURRENCY 个
+      let index = 0;
+      const results: Map<string, ProxyCheckResult | null> = new Map();
+      const errors: Map<string, string> = new Map();
 
-    async function worker() {
-      while (index < proxies.length) {
-        const currentIndex = index++;
-        const proxy = proxies[currentIndex];
-        try {
-          const result = await invoke<ProxyCheckResult>(
-            "check_proxy_validity",
-            {
-              proxyId: proxy.id,
-              proxySettings: proxy.proxy_settings,
-            },
-          );
-          results.set(proxy.id, result);
-          // 逐个更新 UI，显示进度
-          setProxyCheckResults((prev) => {
-            const next = new Map(prev);
-            next.set(proxy.id, { checking: false, result, error: null });
-            return next;
-          });
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          errors.set(proxy.id, msg);
-          setProxyCheckResults((prev) => {
-            const next = new Map(prev);
-            next.set(proxy.id, {
-              checking: false,
-              result: {
-                ip: "",
-                timestamp: Math.floor(Date.now() / 1000),
-                is_valid: false,
+      async function worker() {
+        while (index < proxies.length) {
+          const currentIndex = index++;
+          const proxy = proxies[currentIndex];
+          try {
+            const result = await invoke<ProxyCheckResult>(
+              "check_proxy_validity",
+              {
+                proxyId: proxy.id,
+                proxySettings: proxy.proxy_settings,
               },
-              error: msg,
+            );
+            results.set(proxy.id, result);
+            // 探测到真实落地信息（IP/城市）后回传云端并就地更新列表
+            if (result.is_valid) void syncProxyGeoToCloud(proxy, result);
+            // 逐个更新 UI，显示进度
+            setProxyCheckResults((prev) => {
+              const next = new Map(prev);
+              next.set(proxy.id, { checking: false, result, error: null });
+              return next;
             });
-            return next;
-          });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            errors.set(proxy.id, msg);
+            setProxyCheckResults((prev) => {
+              const next = new Map(prev);
+              next.set(proxy.id, {
+                checking: false,
+                result: {
+                  ip: "",
+                  timestamp: Math.floor(Date.now() / 1000),
+                  is_valid: false,
+                },
+                error: msg,
+              });
+              return next;
+            });
+          }
         }
       }
-    }
 
-    const workers = Array.from(
-      { length: Math.min(BATCH_TEST_CONCURRENCY, proxies.length) },
-      () => worker(),
-    );
-    await Promise.all(workers);
-  }, []);
+      const workers = Array.from(
+        { length: Math.min(BATCH_TEST_CONCURRENCY, proxies.length) },
+        () => worker(),
+      );
+      await Promise.all(workers);
+    },
+    [syncProxyGeoToCloud],
+  );
 
   // 创建新代理（云端）
   const handleCreateCloudProxy = useCallback(
@@ -3503,6 +3556,47 @@ export function BwbrowserCloudAccountsDialog({
   const selectedProxy = selectedProxyId
     ? cloudProxyOptions.find((p) => p.id === selectedProxyId)
     : null;
+
+  // 弹窗节点分页变化时：读本地缓存的最近探测结果预填（真实落地 IP/城市），
+  // 已测过的节点无需重测即可看到落地信息；用户手动重测会覆盖缓存值
+  useEffect(() => {
+    const ids = proxyPageData.map((p) => p.id);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      const found = await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const cached = await invoke<ProxyCheckResult | null>(
+              "get_cached_proxy_check",
+              { proxyId: id },
+            );
+            return cached?.is_valid ? ([id, cached] as const) : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (cancelled) return;
+      setProxyCheckResults((prev) => {
+        let changed = false;
+        const next = new Map(prev);
+        for (const entry of found) {
+          if (!entry || next.has(entry[0])) continue;
+          next.set(entry[0], {
+            checking: false,
+            result: entry[1],
+            error: null,
+          });
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [proxyPageData]);
 
   // 启动浏览器：有环境用环境，没环境则创建 profile + 设置代理后启动
   const [launchingIds, setLaunchingIds] = useState<Set<number>>(new Set());
@@ -5266,28 +5360,6 @@ export function BwbrowserCloudAccountsDialog({
         </div>
       </header>
 
-      {/* ========== Tab 导航 ========== */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-border bg-background/50 px-4 py-1.5">
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab("accounts");
-            setPlatformFilter("all");
-            setOwnerFilter(null);
-            setKeyword("");
-          }}
-          className={cn(
-            "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-            activeTab === "accounts"
-              ? "bg-primary text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          <LuUsers className="h-3.5 w-3.5" />
-          全部账号
-        </button>
-      </div>
-
       {/* ========== 公司切换栏（仅超级管理员可见） ========== */}
       {isSuperAdmin && companies.length > 0 && (
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/20 px-4 py-1.5">
@@ -5314,8 +5386,8 @@ export function BwbrowserCloudAccountsDialog({
         </div>
       )}
 
-      {/* ========== 赛道筛选栏（仅管理及以上角色可见） ========== */}
-      {(isManager || isSuperAdmin) && (
+      {/* ========== 赛道筛选栏（仅管理及以上角色可见；无赛道数据时整栏隐藏） ========== */}
+      {(isManager || isSuperAdmin) && allSectors.length > 0 && (
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-background/50 px-4 py-1.5">
           <button
             type="button"
@@ -5344,11 +5416,6 @@ export function BwbrowserCloudAccountsDialog({
               {s}
             </button>
           ))}
-          {allSectors.length === 0 && (
-            <span className="shrink-0 text-xs text-muted-foreground/60">
-              暂无赛道
-            </span>
-          )}
           {filterSettingsBtn(
             "sectors",
             allSectors.map((s) => ({ value: s, label: s })),
@@ -6592,9 +6659,30 @@ export function BwbrowserCloudAccountsDialog({
                                     </span>
                                   )}
                                 </div>
-                                {result.ip && (
-                                  <span className="font-mono text-[10px] text-muted-foreground">
-                                    {result.ip}
+                                {(result.ip ||
+                                  result.city ||
+                                  result.country) && (
+                                  <span
+                                    className="truncate text-[10px] text-muted-foreground"
+                                    title={
+                                      [result.isp, result.timezone]
+                                        .filter(Boolean)
+                                        .join(" · ") || undefined
+                                    }
+                                  >
+                                    {result.ip && (
+                                      <span className="font-mono">
+                                        {result.ip}
+                                      </span>
+                                    )}
+                                    {(result.city || result.country) && (
+                                      <span>
+                                        {result.ip ? " · " : ""}
+                                        {[result.city, result.country]
+                                          .filter(Boolean)
+                                          .join(", ")}
+                                      </span>
+                                    )}
                                   </span>
                                 )}
                               </div>

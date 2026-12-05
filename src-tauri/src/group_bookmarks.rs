@@ -34,6 +34,30 @@ pub const MANAGED_FOLDER_NAME: &str = "Bwbrowser Group Bookmarks";
 const MANAGED_MARKER_KEY: &str = "bwbrowser_managed_group_bookmarks";
 const MANAGED_MARKER_VALUE: &str = "1";
 
+/// One managed-folder identity: which folder in the bar Bwbrowser owns and
+/// the `meta_info` marker that keeps recognising it across renames.
+pub struct ManagedSpec {
+  pub folder_name: &'static str,
+  pub marker_key: &'static str,
+  pub marker_value: &'static str,
+}
+
+/// The group-shared bookmarks folder (original managed folder).
+pub const GROUP_SPEC: ManagedSpec = ManagedSpec {
+  folder_name: MANAGED_FOLDER_NAME,
+  marker_key: MANAGED_MARKER_KEY,
+  marker_value: MANAGED_MARKER_VALUE,
+};
+
+/// The company account-navigation folder: every operator's YouTube/TikTok
+/// account homepage, one sub-folder per account (owner-name). Written on
+/// every launch from the server's `account_nav_bookmarks` list.
+pub const NAV_SPEC: ManagedSpec = ManagedSpec {
+  folder_name: "运营账号导航",
+  marker_key: "bwbrowser_managed_nav_bookmarks",
+  marker_value: "1",
+};
+
 /// The profile subdirectory Chromium reads when no `--profile-directory` is
 /// passed. Bwbrowser never passes one.
 const INITIAL_PROFILE_DIR: &str = "Default";
@@ -119,17 +143,23 @@ fn empty_document() -> Value {
   })
 }
 
-fn is_managed_folder(node: &Value) -> bool {
+fn is_managed_folder_spec(node: &Value, spec: &ManagedSpec) -> bool {
   if node.get("type").and_then(Value::as_str) != Some("folder") {
     return false;
   }
   let marked = node
     .get("meta_info")
     .and_then(Value::as_object)
-    .and_then(|m| m.get(MANAGED_MARKER_KEY))
+    .and_then(|m| m.get(spec.marker_key))
     .and_then(Value::as_str)
-    == Some(MANAGED_MARKER_VALUE);
-  marked || node.get("name").and_then(Value::as_str) == Some(MANAGED_FOLDER_NAME)
+    == Some(spec.marker_value);
+  marked || node.get("name").and_then(Value::as_str) == Some(spec.folder_name)
+}
+
+/// Group-folder check, kept for the test suite (`#[cfg(test)]`).
+#[cfg(test)]
+fn is_managed_folder(node: &Value) -> bool {
+  is_managed_folder_spec(node, &GROUP_SPEC)
 }
 
 /// Highest numeric `id` anywhere in the document, so new nodes never collide
@@ -296,6 +326,7 @@ fn build_managed_folder(
   carried: &CarriedOver,
   ids: &mut IdSource,
   now: &str,
+  spec: &ManagedSpec,
 ) -> Value {
   let mut children: Vec<Value> = Vec::new();
   let mut folder_slots: HashMap<String, usize> = HashMap::new();
@@ -343,8 +374,8 @@ fn build_managed_folder(
     "date_modified": now,
     "guid": guid_of(carried.root.as_ref()),
     "id": ids.take(carried.root.as_ref()),
-    "meta_info": { MANAGED_MARKER_KEY: MANAGED_MARKER_VALUE },
-    "name": MANAGED_FOLDER_NAME,
+    "meta_info": { spec.marker_key: spec.marker_value },
+    "name": spec.folder_name,
     "type": "folder",
   })
 }
@@ -395,6 +426,19 @@ pub fn apply_managed_folder(
   user_data_dir: &Path,
   bookmarks: &[GroupBookmark],
 ) -> Result<bool, String> {
+  apply_managed_folder_spec(&GROUP_SPEC, user_data_dir, bookmarks)
+}
+
+/// Replace the account-navigation folder's contents inside `user_data_dir`.
+pub fn apply_nav_folder(user_data_dir: &Path, bookmarks: &[GroupBookmark]) -> Result<bool, String> {
+  apply_managed_folder_spec(&NAV_SPEC, user_data_dir, bookmarks)
+}
+
+fn apply_managed_folder_spec(
+  spec: &ManagedSpec,
+  user_data_dir: &Path,
+  bookmarks: &[GroupBookmark],
+) -> Result<bool, String> {
   let profile_dir = user_data_dir.join(INITIAL_PROFILE_DIR);
   let file = profile_dir.join("Bookmarks");
 
@@ -433,9 +477,11 @@ pub fn apply_managed_folder(
       .or_insert_with(|| json!([]))
       .as_array_mut()
       .ok_or_else(|| "Bookmarks bar children is not an array".to_string())?;
-    let slot = children.iter().position(is_managed_folder);
+    let slot = children
+      .iter()
+      .position(|child| is_managed_folder_spec(child, spec));
     let existing = slot.map(|at| children[at].clone());
-    children.retain(|child| !is_managed_folder(child));
+    children.retain(|child| !is_managed_folder_spec(child, spec));
     (existing, slot)
   };
 
@@ -448,7 +494,7 @@ pub fn apply_managed_folder(
   }
 
   let carried = carry_over(previous.as_ref());
-  let folder = build_managed_folder(bookmarks, &carried, &mut ids, &chromium_now());
+  let folder = build_managed_folder(bookmarks, &carried, &mut ids, &chromium_now(), spec);
 
   // The relaunch case: nothing about the group changed, so nothing is written
   // and the file's mtime (and its sync manifest entry) stays put.
@@ -591,6 +637,19 @@ pub fn sync_profile(profile: &BrowserProfile) -> Result<bool, String> {
     return Ok(false);
   };
   apply_managed_folder(&profile_user_data_dir(profile), &bookmarks)
+}
+
+/// Write the account-navigation folder into one profile, applying the same
+/// writability rules as group bookmarks (skip ephemeral/temporary/encrypted
+/// profiles and anything already running).
+pub fn apply_nav_folder_for_profile(
+  profile: &BrowserProfile,
+  bookmarks: &[GroupBookmark],
+) -> Result<bool, String> {
+  if !is_writable(profile) {
+    return Ok(false);
+  }
+  apply_nav_folder(&profile_user_data_dir(profile), bookmarks)
 }
 
 /// The pre-spawn write. Called once per real browser launch, before the

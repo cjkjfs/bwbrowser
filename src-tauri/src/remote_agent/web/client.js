@@ -5,6 +5,9 @@
 let ws = null;
 let screenW = 0,
   screenH = 0;
+// 多显示器：auth_ok 下发 displays 列表，切换走 set_monitor / monitor_changed
+let displays = [];
+let currentMonitor = 0;
 let mouseMode = "absolute";
 let connected = false;
 let streaming = false;
@@ -265,6 +268,8 @@ function handleTextMessage(msg) {
       document.getElementById("hostName").textContent =
         msg.hostname || "远程主机";
       document.getElementById("hostOs").textContent = msg.os || "";
+      // 多显示器：填充屏幕切换下拉（单屏/解析失败时保持隐藏）
+      applyDisplays(msg.displays || []);
       showLogin(false);
       showDesktop(true);
       applyViewMode();
@@ -281,6 +286,24 @@ function handleTextMessage(msg) {
       ws.close();
       break;
     case "heartbeat_ack":
+      break;
+    case "monitor_changed":
+      // 被控端已切屏：更新当前屏与画面尺寸（画布在下一帧按帧尺寸自适应）
+      currentMonitor = msg.monitor ?? currentMonitor;
+      if (msg.width && msg.height) {
+        screenW = msg.width;
+        screenH = msg.height;
+        applyViewMode();
+      }
+      syncMonitorSelect();
+      // 分辨率可能变化：主动销毁 H264 解码器，被控端 force_key 的下一帧
+      // IDR 带 SPS/PPS 会以新尺寸重建（避免用旧配置解新分辨率黑屏数秒）
+      if (h264State) {
+        try {
+          h264State.dec.close();
+        } catch (_) {}
+        h264State = null;
+      }
       break;
     case "capture_error":
       // 被控端截屏失败（如 BitBlt 失败、无显示器等），不再无限显示"正在连接"
@@ -537,6 +560,42 @@ function getScreenCoords(clientX, clientY) {
 
 function sendMsg(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+// ==================== 多显示器切换 ====================
+// auth_ok 下发 displays（[{index,width,height}]）：≥2 屏时显示下拉；
+// 切换发 set_monitor，被控端回 monitor_changed（带新分辨率）后画布自适应
+function applyDisplays(list) {
+  displays = Array.isArray(list) ? list : [];
+  currentMonitor = 0;
+  const sel = document.getElementById("monitorSelect");
+  if (!sel) return;
+  if (displays.length <= 1) {
+    sel.style.display = "none";
+    sel.innerHTML = "";
+    return;
+  }
+  sel.innerHTML = displays
+    .map(
+      (d) =>
+        `<option value="${d.index}">屏幕 ${d.index + 1}（${d.width}×${d.height}）</option>`,
+    )
+    .join("");
+  sel.value = "0";
+  sel.style.display = "";
+}
+
+// 下拉 onchange：请求被控端切屏
+function onMonitorChange(sel) {
+  const idx = parseInt(sel.value, 10);
+  if (!Number.isFinite(idx) || idx === currentMonitor) return;
+  sendMsg({ type: "set_monitor", monitor: idx });
+}
+
+// monitor_changed 回执后同步下拉选中项
+function syncMonitorSelect() {
+  const sel = document.getElementById("monitorSelect");
+  if (sel && displays.length > 1) sel.value = String(currentMonitor);
 }
 
 function sendMouseMove(x, y) {

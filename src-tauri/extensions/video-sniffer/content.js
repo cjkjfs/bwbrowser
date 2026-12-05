@@ -96,7 +96,7 @@
   `;
   const fab = document.createElement("button");
   fab.className = "fab";
-  fab.title = "重新识别页面视频（下载按钮已自动显示）";
+  fab.title = "重新识别页面视频（按住悬浮球可拖动到任意位置）";
   fab.textContent = "▶";
   const status = document.createElement("div");
   status.className = "status";
@@ -133,6 +133,100 @@
   shadow.appendChild(status);
   shadow.appendChild(extra);
   document.documentElement.appendChild(host);
+
+  // ---------------------------------------------- 悬浮球拖拽 + 位置记忆
+  // 固定右下角会遮挡页面自身按钮：支持按住拖到视口任意位置，位置存
+  // chrome.storage.local（跨站点记忆），换页/重启恢复；视口缩放自动夹回屏内。
+  // 拖拽与点击区分：位移 <6px 视为点击（识别/隐藏照常触发），拖完吞掉 click。
+  let fabPos = null; // {x,y} = host 左上角视口坐标；null = 默认右下角
+  const applyFabPos = () => {
+    const r = host.getBoundingClientRect();
+    const w = r.width || 150;
+    const h = r.height || 60;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let x = fabPos ? fabPos.x : vw - w - 12;
+    let y = fabPos ? fabPos.y : vh - h - 12;
+    x = Math.max(4, Math.min(x, vw - w - 4));
+    y = Math.max(4, Math.min(y, vh - h - 4));
+    host.style.left = `${x}px`;
+    host.style.top = `${y}px`;
+    host.style.right = "auto";
+    host.style.bottom = "auto";
+    // 兜底条跟随球：水平与球左缘对齐夹在屏内；垂直默认贴球上方，球太靠上则贴下方
+    const exW = extra.offsetWidth || 360;
+    extra.style.left = `${Math.max(4, Math.min(x, vw - exW - 4))}px`;
+    extra.style.right = "auto";
+    if (y > 200) {
+      extra.style.top = "auto";
+      extra.style.bottom = `${vh - y + 8}px`;
+    } else {
+      extra.style.bottom = "auto";
+      extra.style.top = `${y + h + 8}px`;
+    }
+  };
+  chrome.storage.local.get("bwvs_fab_pos", (r) => {
+    fabPos = (r && r.bwvs_fab_pos) || null;
+    applyFabPos();
+  });
+  window.addEventListener("resize", applyFabPos);
+
+  let dragState = null; // {px,py,ox,oy} 指针起点 + host 原位
+  let dragMoved = false;
+  let suppressClick = false;
+  fabRow.style.cursor = "grab";
+  fabRow.style.touchAction = "none";
+  fabRow.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const r = host.getBoundingClientRect();
+    dragState = { px: e.clientX, py: e.clientY, ox: r.left, oy: r.top };
+    dragMoved = false;
+    try {
+      fabRow.setPointerCapture(e.pointerId);
+    } catch (_e) {
+      /* ignore */
+    }
+  });
+  fabRow.addEventListener("pointermove", (e) => {
+    if (!dragState) return;
+    const dx = e.clientX - dragState.px;
+    const dy = e.clientY - dragState.py;
+    if (!dragMoved && Math.abs(dx) + Math.abs(dy) < 6) return;
+    dragMoved = true;
+    fabRow.style.cursor = "grabbing";
+    fabPos = { x: dragState.ox + dx, y: dragState.oy + dy };
+    applyFabPos();
+  });
+  const endDrag = (e) => {
+    if (!dragState) return;
+    dragState = null;
+    fabRow.style.cursor = "grab";
+    if (dragMoved) {
+      dragMoved = false;
+      suppressClick = true; // 移动后吞掉 click，防止松手误触识别/隐藏
+      try {
+        chrome.storage.local.set({ bwvs_fab_pos: fabPos });
+      } catch (_e) {
+        /* ignore */
+      }
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+    }
+  };
+  fabRow.addEventListener("pointerup", endDrag);
+  fabRow.addEventListener("pointercancel", endDrag);
+  // 捕获阶段拦截：拖拽松手后的 click 到不了 fab/cancel 的监听器
+  fabRow.addEventListener(
+    "click",
+    (e) => {
+      if (suppressClick) {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressClick = false;
+      }
+    },
+    true,
+  );
 
   // ------------------------------------------------------------ 轻提示
   const dstyle = document.createElement("style");
