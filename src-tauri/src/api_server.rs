@@ -1356,6 +1356,67 @@ pub async fn get_api_server_status() -> Result<Option<u16>, String> {
   Ok(server_guard.get_port())
 }
 
+/// 远程本地 API 开关对账（2026-12-07）：users.remote_api_enabled 下发期望状态 +
+/// companies.api_token 下发公司统一 token，由 lib.rs 的 60 秒轮询任务调用。
+/// 刻意绕开 save_app_settings —— 那条路径在关闭时会删 token 文件，远程关一次再开
+/// 就换新 token，所有写死 token 的自动化全部失效。这里只起停服务 + 落盘
+/// api_enabled，token 文件仅在「公司统一 token 与本机不一致」时对齐覆盖。
+pub async fn apply_remote_api_directive(
+  app_handle: &tauri::AppHandle,
+  want: bool,
+  remote_token: Option<&str>,
+) -> Result<(), String> {
+  let manager = crate::settings_manager::SettingsManager::instance();
+
+  // Token 对齐：鉴权中间件每次请求都重读 token 文件，覆盖后运行中的服务即时生效，
+  // 无需重启。仅在确实不一致时才写盘，避免每 60 秒做无谓 IO。
+  if let Some(t) = remote_token {
+    if !t.is_empty() {
+      let local = manager.get_api_token(app_handle).await.ok().flatten();
+      if local.as_deref() != Some(t) {
+        manager
+          .store_api_token(app_handle, t)
+          .await
+          .map_err(|e| format!("Failed to store API token: {e}"))?;
+        log::info!("[remote-api] 本机 token 已对齐公司统一 token");
+      }
+    }
+  }
+
+  let running = API_SERVER.lock().await.get_port().is_some();
+  if want == running {
+    return Ok(());
+  }
+  if want {
+    let mut settings = manager
+      .load_settings()
+      .map_err(|e| format!("Failed to load settings: {e}"))?;
+    let existing_token = manager.get_api_token(app_handle).await.ok().flatten();
+    if existing_token.is_none() {
+      manager
+        .generate_api_token(app_handle)
+        .await
+        .map_err(|e| format!("Failed to generate API token: {e}"))?;
+      log::info!("[remote-api] 无既有 token，已生成新 token");
+    }
+    let port = settings.api_port;
+    let actual = start_api_server_internal(port, app_handle).await?;
+    settings.api_enabled = true;
+    settings.api_token = None; // 不落盘明文；运行时从加密文件读
+    let _ = manager.save_settings(&settings);
+    log::info!("[remote-api] 远程指令：本地 API 已开启，端口 {actual}");
+  } else {
+    stop_api_server().await?;
+    if let Ok(mut settings) = manager.load_settings() {
+      settings.api_enabled = false;
+      settings.api_token = None;
+      let _ = manager.save_settings(&settings);
+    }
+    log::info!("[remote-api] 远程指令：本地 API 已关闭（token 保留，重开不换）");
+  }
+  Ok(())
+}
+
 // API Handlers - Profiles
 /// Maps a manager-layer error onto a consistent HTTP status: 404 for missing
 /// entities, 400 for validation/duplicate/client-input errors, 500 for

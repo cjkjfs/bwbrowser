@@ -120,9 +120,58 @@ import { useProxyEvents } from "@/hooks/use-proxy-events";
 import { translateBackendError } from "@/lib/backend-errors";
 import { CLOUD_ROOT } from "@/lib/cloud-config";
 import { cloudPrefLoad, cloudPrefSave } from "@/lib/cloud-prefs";
+import {
+  formatGoogleBackupCode,
+  joinGoogleBackupCodes,
+  joinGoogleBackupUsed,
+  parseGoogleBackupCodes,
+  parseGoogleBackupUsed,
+} from "@/lib/google-backup-codes";
+
+/** Google 账号资料扩展字段（2026-12-08）：编辑弹窗统一渲染，key 与 editForm/表列一一对应 */
+const GOOGLE_PROFILE_FIELDS: {
+  key:
+    | "aux_email"
+    | "contact_email"
+    | "aux_phone"
+    | "twostep_phone"
+    | "passkey_keys"
+    | "realname_name"
+    | "idcard_no";
+  label: string;
+  placeholder: string;
+  type?: string;
+}[] = [
+  {
+    key: "aux_email",
+    label: "辅助邮箱",
+    placeholder: "辅助邮箱地址",
+    type: "email",
+  },
+  {
+    key: "contact_email",
+    label: "联系邮箱",
+    placeholder: "联系邮箱地址",
+    type: "email",
+  },
+  { key: "aux_phone", label: "辅助电话号码", placeholder: "辅助电话号码" },
+  {
+    key: "twostep_phone",
+    label: "两步验证电话号码",
+    placeholder: "用于两步验证的电话号码",
+  },
+  {
+    key: "passkey_keys",
+    label: "通行密钥和安全密钥",
+    placeholder: "通行密钥 / 安全密钥（如已创建请描述）",
+  },
+  { key: "realname_name", label: "实名人", placeholder: "实名认证姓名" },
+  { key: "idcard_no", label: "身份证号", placeholder: "身份证号码" },
+];
+
 import { textToQrDataUrl } from "@/lib/qrcode";
 import {
-  isBarePhoneNumber,
+  extract_phone_numbers,
   isSmsTimeStale,
   normalize_sms_url,
   smsTimeShort,
@@ -556,6 +605,65 @@ function _showDevToast() {
 }
 
 // ==================== 平台徽章 ====================
+
+// 📥 可输入+可选历史值的组合输入框：手动输入照常，点右侧箭头从已设置过的值中选（AdSense 等字段复用）
+function ComboWithHistoryInput({
+  value,
+  onChange,
+  options,
+  placeholder,
+  type = "text",
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  options: string[];
+  placeholder?: string;
+  type?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const list = options.filter((o) => o !== value.trim());
+  return (
+    <div className="relative">
+      <Input
+        type={type}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="pr-8"
+      />
+      {list.length > 0 && (
+        <button
+          type="button"
+          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+          onClick={() => setOpen((o) => !o)}
+          title="选择已设置过的值"
+        >
+          <LuChevronDown className="h-4 w-4" />
+        </button>
+      )}
+      {open && list.length > 0 && (
+        <div className="absolute z-50 mt-1 max-h-40 w-full overflow-auto rounded-md border bg-popover text-popover-foreground shadow-md">
+          <div className="border-b px-2 py-1 text-[10px] text-muted-foreground">
+            已设置过的值（点击填入）
+          </div>
+          {list.map((v) => (
+            <button
+              key={v}
+              type="button"
+              className="block w-full truncate px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+              onClick={() => {
+                onChange(v);
+                setOpen(false);
+              }}
+            >
+              {v}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function PlatformBadge({ platform }: { platform: string }) {
   return (
@@ -1101,6 +1209,48 @@ export function BwbrowserCloudAccountsDialog({
     canViewSMS,
   } = useBwbrowserAccounts(selectedCompanyId);
 
+  // 💳 AdSense 全量历史值（2026-12-08）：编辑弹窗打开时从服务端拉全公司去重值。
+  // 列表分页凑不齐深页里的历史值，专用接口 bwbrowser_adsense_options 一次给全。
+  const [adsenseAllOptions, setAdsenseAllOptions] = useState<{
+    emails: string[];
+    pub_ids: string[];
+    pairs?: { email: string; pub_id: string }[];
+  }>({ emails: [], pub_ids: [] });
+
+  // 💳 AdSense 历史值（点击选择）：已加载账号页内去重 ∪ 服务端全公司去重值
+  const adsenseEmailOptions = useMemo(() => {
+    const s = new Set<string>(adsenseAllOptions.emails);
+    for (const a of accounts) {
+      const v = String(a.adsense_email ?? "").trim();
+      if (v) s.add(v);
+    }
+    return Array.from(s).sort((x, y) => x.localeCompare(y));
+  }, [accounts, adsenseAllOptions]);
+  const adsensePubIdOptions = useMemo(() => {
+    const s = new Set<string>(adsenseAllOptions.pub_ids);
+    for (const a of accounts) {
+      const v = String(a.adsense_pub_id ?? "").trim();
+      if (v) s.add(v);
+    }
+    return Array.from(s).sort((x, y) => x.localeCompare(y));
+  }, [accounts, adsenseAllOptions]);
+  // 💳 邮箱→Publisher ID 历史配对：选中历史邮箱后自动推荐对应 pub_id
+  const adsenseEmailPubMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const pr of adsenseAllOptions.pairs ?? []) {
+      if (pr.pub_id && !m.has(pr.email.toLowerCase()))
+        m.set(pr.email.toLowerCase(), pr.pub_id);
+    }
+    for (const a of accounts) {
+      const em = String(a.adsense_email ?? "")
+        .trim()
+        .toLowerCase();
+      const pb = String(a.adsense_pub_id ?? "").trim();
+      if (em && pb && !m.has(em)) m.set(em, pb);
+    }
+    return m;
+  }, [accounts, adsenseAllOptions]);
+
   // 切换公司时重置会跨公司裸漏的筛选（2026-12-04）：
   // - sectorFilter 是本地 state，hook 不会重置——上个公司选过赛道，切到没该赛道账号的公司
   //   会过滤得一个不剩；叠加「无赛道隐藏赛道栏」后连重置入口都没了（棋星文化翻车根因）
@@ -1332,6 +1482,35 @@ export function BwbrowserCloudAccountsDialog({
   // 编辑账号弹窗
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editAccount, setEditAccount] = useState<BwbrowserAccount | null>(null);
+  // 💳 编辑弹窗打开时拉取 AdSense 全量历史值（声明在上方，此处仅触发）
+  useEffect(() => {
+    if (!editAccount) return;
+    let cancelled = false;
+    invoke<{
+      emails?: string[];
+      pub_ids?: string[];
+      pairs?: { email: string; pub_id: string }[];
+    }>("bwbrowser_adsense_options", {
+      companyId: editAccount.company_id ?? selectedCompanyId,
+    })
+      .then((r) => {
+        if (cancelled) return;
+        setAdsenseAllOptions({
+          emails: (r.emails ?? []).filter(Boolean),
+          pub_ids: (r.pub_ids ?? []).filter(Boolean),
+          pairs: (r.pairs ?? []).filter((p) => p.email && p.pub_id) as {
+            email: string;
+            pub_id: string;
+          }[],
+        });
+      })
+      .catch((e) => {
+        console.warn("拉取 AdSense 历史值失败:", e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editAccount, selectedCompanyId]);
   const [editDetail, setEditDetail] = useState<BwbrowserAccount | null>(null);
   const [editLoading, setEditLoading] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
@@ -1349,6 +1528,21 @@ export function BwbrowserCloudAccountsDialog({
     bind_phone: "",
     safe_link: "",
     backup_email: "",
+    // 绑定邮箱/邮箱密码（2026-12-06，网页后台编辑详情同款）：列表不下发，
+    // 初始空串由 get_account_detail 回填（与登录密码同模式）
+    bind_email: "",
+    email_password: "",
+    // Google 备用验证码（2026-12-08）：textarea 原文（粘贴 Google 文本或每行一个码），
+    // 保存时解析成逗号分隔 8 位码；已用序号单独存 editGoogleCodesUsed
+    google_backup_codes: "",
+    // Google 账号资料扩展字段（2026-12-08）：列表不下发，先空串占位，detail 回填
+    aux_email: "",
+    contact_email: "",
+    aux_phone: "",
+    twostep_phone: "",
+    passkey_keys: "",
+    realname_name: "",
+    idcard_no: "",
     // 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，空串 = 清空
     adsense_email: "",
     adsense_pub_id: "",
@@ -1369,6 +1563,13 @@ export function BwbrowserCloudAccountsDialog({
     // 共享Cookie（云端清单为准，默认关闭）：登记进公司共享池，快照由退出自动回传保鲜
     shared_cookie: false,
   });
+  // Google 备用验证码已用序号（1 基）：detail 回填，chips 上点按切换，保存随 codes 一起上行
+  const [editGoogleCodesUsed, setEditGoogleCodesUsed] = useState<number[]>([]);
+  /** 切换某个备用验证码的已用标记 */
+  const toggleGoogleCodeUsed = (idx: number) =>
+    setEditGoogleCodesUsed((prev) =>
+      prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx],
+    );
   // ===== 编辑账号：浏览器扩展勾选（账号维度绑定，保存时按账号对齐） =====
   // checked = 该账号生效（账号限定绑定 或 归属人全局分配）；
   // locked = 仅靠归属人全局分配生效，账号侧取消无效（需在扩展管理里解绑）。
@@ -2264,6 +2465,21 @@ export function BwbrowserCloudAccountsDialog({
             : "",
         safe_link: account.safe_link ?? "",
         backup_email: account.backup_email ?? "",
+        // 绑定邮箱/邮箱密码：列表接口不下发，先空串占位，detail 回来后回填
+        bind_email:
+          (account as BwbrowserAccount & { bind_email?: string }).bind_email ??
+          "",
+        email_password: "",
+        // Google 备用验证码：列表不下发，先空串占位，detail 回来后回填
+        google_backup_codes: "",
+        // Google 账号资料扩展字段：同上，detail 回填
+        aux_email: "",
+        contact_email: "",
+        aux_phone: "",
+        twostep_phone: "",
+        passkey_keys: "",
+        realname_name: "",
+        idcard_no: "",
         adsense_email:
           (account as BwbrowserAccount & { adsense_email?: string })
             .adsense_email ?? "",
@@ -2282,6 +2498,7 @@ export function BwbrowserCloudAccountsDialog({
         bookmark_sync: false,
         shared_cookie: false,
       });
+      setEditGoogleCodesUsed([]);
       setEditStartUrls(parseAccountStartUrls(account.start_urls));
       setEditStartUrlInput("");
 
@@ -2329,6 +2546,11 @@ export function BwbrowserCloudAccountsDialog({
                 .map((t) => t.trim())
                 .filter(Boolean)
             : []);
+        // Google 备用验证码（2026-12-08）：存储串解析 → textarea 每行「8086 8007」+ 已用序号回填
+        const gCodes = parseGoogleBackupCodes(detail.google_backup_codes ?? "");
+        setEditGoogleCodesUsed(
+          parseGoogleBackupUsed(detail.google_backup_codes_used, gCodes.length),
+        );
         setEditForm((prev) => ({
           ...prev,
           account_name: detail.account_name ?? prev.account_name,
@@ -2342,6 +2564,19 @@ export function BwbrowserCloudAccountsDialog({
           bind_phone: detail.bind_phone ?? prev.bind_phone,
           safe_link: detail.safe_link ?? prev.safe_link,
           backup_email: detail.backup_email ?? prev.backup_email,
+          // 绑定邮箱/邮箱密码：detail 接口整行下发（SELECT a.*），此处回填
+          bind_email: detail.bind_email ?? prev.bind_email,
+          email_password: detail.email_password ?? prev.email_password,
+          // Google 备用验证码（2026-12-08）：每行一个格式化码回填 textarea
+          google_backup_codes: gCodes.map(formatGoogleBackupCode).join("\n"),
+          // Google 账号资料扩展字段（2026-12-08）：detail 整行下发，此处回填
+          aux_email: detail.aux_email ?? prev.aux_email,
+          contact_email: detail.contact_email ?? prev.contact_email,
+          aux_phone: detail.aux_phone ?? prev.aux_phone,
+          twostep_phone: detail.twostep_phone ?? prev.twostep_phone,
+          passkey_keys: detail.passkey_keys ?? prev.passkey_keys,
+          realname_name: detail.realname_name ?? prev.realname_name,
+          idcard_no: detail.idcard_no ?? prev.idcard_no,
           adsense_email: detail.adsense_email ?? prev.adsense_email,
           adsense_pub_id: detail.adsense_pub_id ?? prev.adsense_pub_id,
           paypal_email: detail.paypal_email ?? prev.paypal_email,
@@ -4702,9 +4937,14 @@ export function BwbrowserCloudAccountsDialog({
               cell: ({ row }: { row: { original: BwbrowserAccount } }) => {
                 const account = row.original;
                 const phone = account.bind_phone;
+                // 多手机号兼容（2026-12-08）：bind_phone 支持 "号1_号2" / "号1,号2" 等
+                // 分隔格式，只要能提取出任意合法号码即可取码
+                const extractedPhones = phone
+                  ? extract_phone_numbers(phone)
+                  : [];
                 const canFetchSms =
                   !!phone?.trim() &&
-                  (phone.startsWith("http") || isBarePhoneNumber(phone));
+                  (phone.startsWith("http") || extractedPhones.length > 0);
                 const smsState = smsCodes[account.id];
                 return (
                   <div className="inline-flex items-center gap-1">
@@ -8037,6 +8277,37 @@ export function BwbrowserCloudAccountsDialog({
                     </div>
                   )}
                 </div>
+                {/* 绑定邮箱/邮箱密码（2026-12-06）：放登录账号/登录密码正下方，管理员可改 */}
+                {editPerms.canEditAll && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium">绑定邮箱</div>
+                      <Input
+                        value={editForm.bind_email}
+                        onChange={(e) =>
+                          setEditForm((p) => ({
+                            ...p,
+                            bind_email: e.target.value,
+                          }))
+                        }
+                        placeholder="邮箱地址"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium">邮箱密码</div>
+                      <Input
+                        value={editForm.email_password}
+                        onChange={(e) =>
+                          setEditForm((p) => ({
+                            ...p,
+                            email_password: e.target.value,
+                          }))
+                        }
+                        placeholder="邮箱登录密码"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* 安全信息 */}
@@ -8046,7 +8317,9 @@ export function BwbrowserCloudAccountsDialog({
                 </div>
                 {editPerms.canEditAll && (
                   <div className="space-y-1">
-                    <div className="text-xs font-medium">安全连接 (2FA)</div>
+                    <div className="text-xs font-medium">
+                      安全连接 (2FA,身份验证器)
+                    </div>
                     <Input
                       value={editForm.safe_link}
                       onChange={(e) =>
@@ -8055,12 +8328,16 @@ export function BwbrowserCloudAccountsDialog({
                           safe_link: e.target.value,
                         }))
                       }
-                      placeholder="2FA 验证链接"
+                      placeholder="2FA 验证链接或身份验证器密钥"
                       disabled={!editPerms.canEditAll}
                       className={cn(
                         !editPerms.canEditAll && "bg-muted opacity-70",
                       )}
                     />
+                    <div className="text-[10px] text-muted-foreground">
+                      💡 粘贴完整 2FA
+                      链接，或直接填写身份验证器密钥也可以（保存后弹窗里自动算出动态验证码）
+                    </div>
                   </div>
                 )}
                 {editPerms.canEditAll && (
@@ -8097,6 +8374,131 @@ export function BwbrowserCloudAccountsDialog({
                     </div>
                   </div>
                 )}
+                {/* 🔑 Google 备用验证码（2026-12-08）：粘贴原文自动提取 8 位码，
+                    点码复制、点「已用」标记消耗；每个码只能用一次 */}
+                {editPerms.canEditAll && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-medium">
+                        🔑 Google 备用验证码
+                      </div>
+                      {parseGoogleBackupCodes(editForm.google_backup_codes)
+                        .length > 0 && (
+                        <span className="text-[10px] text-muted-foreground">
+                          已用 {editGoogleCodesUsed.length}/
+                          {
+                            parseGoogleBackupCodes(editForm.google_backup_codes)
+                              .length
+                          }{" "}
+                          · 点码复制 · 点「已用」标记
+                        </span>
+                      )}
+                    </div>
+                    <Textarea
+                      value={editForm.google_backup_codes}
+                      onChange={(e) => {
+                        // 手动改粘贴内容 = 换新码组，已用标记全部重置
+                        setEditGoogleCodesUsed([]);
+                        setEditForm((p) => ({
+                          ...p,
+                          google_backup_codes: e.target.value,
+                        }));
+                      }}
+                      rows={4}
+                      placeholder={
+                        "粘贴 Google 下发的完整备用验证码文本（自动提取 8 位码），每行一个也可\n例：\n1. 8086 8007    6. 4216 0716\n2. 3400 2648    7. 5642 9149"
+                      }
+                      className="font-mono text-xs"
+                    />
+                    {parseGoogleBackupCodes(editForm.google_backup_codes)
+                      .length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {parseGoogleBackupCodes(
+                          editForm.google_backup_codes,
+                        ).map((code, i) => {
+                          const used = editGoogleCodesUsed.includes(i + 1);
+                          return (
+                            <span
+                              key={`${code}-${i}`}
+                              className="inline-flex items-center gap-1.5 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
+                            >
+                              <button
+                                type="button"
+                                className={cn(
+                                  "cursor-pointer",
+                                  used
+                                    ? "text-muted-foreground line-through"
+                                    : "hover:text-primary",
+                                )}
+                                onClick={() => {
+                                  navigator.clipboard.writeText(code);
+                                  showSuccessToast(
+                                    `已复制 ${formatGoogleBackupCode(code)}`,
+                                  );
+                                }}
+                                title="点击复制"
+                              >
+                                {formatGoogleBackupCode(code)}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleGoogleCodeUsed(i + 1)}
+                                className={cn(
+                                  "cursor-pointer text-[10px]",
+                                  used
+                                    ? "text-orange-500"
+                                    : "text-muted-foreground hover:text-orange-500",
+                                )}
+                                title={
+                                  used ? "标记为未使用" : "标记为已使用（消耗）"
+                                }
+                              >
+                                {used ? "已用" : "未用"}
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {/* 📇 Google 账号资料扩展字段（2026-12-08）：辅助/联系邮箱、辅助/两步验证电话、
+                    通行密钥、实名人/身份证；备用邮箱已在上方网格，不重复 */}
+                {editPerms.canEditAll && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      📇 Google 账号资料
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      {GOOGLE_PROFILE_FIELDS.map((f) => (
+                        <div
+                          key={f.key}
+                          className={
+                            f.key === "passkey_keys"
+                              ? "col-span-2"
+                              : "space-y-1"
+                          }
+                        >
+                          <div className="text-xs font-medium">{f.label}</div>
+                          <Input
+                            type={f.type ?? "text"}
+                            value={editForm[f.key]}
+                            onChange={(e) =>
+                              setEditForm(
+                                (p) =>
+                                  ({
+                                    ...p,
+                                    [f.key]: e.target.value,
+                                  }) as typeof p,
+                              )
+                            }
+                            placeholder={f.placeholder}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {/* 💳 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，清空保存 = 删除 */}
                 {editPerms.canEditAll && (
                   <div className="grid grid-cols-2 gap-3">
@@ -8104,15 +8506,23 @@ export function BwbrowserCloudAccountsDialog({
                       <div className="text-xs font-medium">
                         💳 支付宝/AdSense 邮箱
                       </div>
-                      <Input
+                      <ComboWithHistoryInput
                         type="email"
                         value={editForm.adsense_email}
-                        onChange={(e) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            adsense_email: e.target.value,
-                          }))
+                        onChange={(v) =>
+                          setEditForm((p) => {
+                            // 💳 选中历史邮箱后自动推荐配对的 Publisher ID（pub_id 为空才回填，不覆盖已填值）
+                            const paired = adsenseEmailPubMap.get(
+                              v.trim().toLowerCase(),
+                            );
+                            const next: typeof p = { ...p, adsense_email: v };
+                            if (paired && !p.adsense_pub_id.trim()) {
+                              next.adsense_pub_id = paired;
+                            }
+                            return next;
+                          })
                         }
+                        options={adsenseEmailOptions}
                         placeholder="用于结算的 AdSense 邮箱（清空 = 删除）"
                       />
                     </div>
@@ -8120,14 +8530,15 @@ export function BwbrowserCloudAccountsDialog({
                       <div className="text-xs font-medium">
                         💳 AdSense Publisher ID
                       </div>
-                      <Input
+                      <ComboWithHistoryInput
                         value={editForm.adsense_pub_id}
-                        onChange={(e) =>
+                        onChange={(v) =>
                           setEditForm((p) => ({
                             ...p,
-                            adsense_pub_id: e.target.value,
+                            adsense_pub_id: v,
                           }))
                         }
+                        options={adsensePubIdOptions}
                         placeholder="格式: pub-0000000000000000（清空 = 删除）"
                       />
                     </div>
@@ -8369,6 +8780,15 @@ export function BwbrowserCloudAccountsDialog({
                                     {smsTimeShort(qrSms.time)}
                                   </span>
                                 )}
+                                {/* 2026-12-08 多手机号：取到码也保留手动刷新入口 */}
+                                <button
+                                  type="button"
+                                  onClick={fetchQrSms}
+                                  disabled={qrSmsLoading}
+                                  className="rounded border px-2 py-0.5 text-[11px] hover:bg-muted disabled:opacity-50"
+                                >
+                                  {qrSmsLoading ? "刷新中..." : "刷新"}
+                                </button>
                               </>
                             ) : (
                               <button
@@ -8649,6 +9069,46 @@ export function BwbrowserCloudAccountsDialog({
                       : null,
                     backupEmail: editPerms.canEditAll
                       ? editForm.backup_email.trim()
+                      : null,
+                    // Google 备用验证码（2026-12-08）：解析成逗号 8 位码保存（空 = 清空）；
+                    // 已用序号一起上行
+                    googleBackupCodes: editPerms.canEditAll
+                      ? joinGoogleBackupCodes(
+                          parseGoogleBackupCodes(editForm.google_backup_codes),
+                        )
+                      : null,
+                    googleBackupCodesUsed: editPerms.canEditAll
+                      ? joinGoogleBackupUsed(editGoogleCodesUsed)
+                      : null,
+                    // Google 账号资料扩展字段（2026-12-08）：显式发送（含空串清空）；
+                    // 注意 Tauri 参数须 camelCase（snake 会被当作未传 → None 丢数据）
+                    auxEmail: editPerms.canEditAll
+                      ? editForm.aux_email.trim()
+                      : null,
+                    contactEmail: editPerms.canEditAll
+                      ? editForm.contact_email.trim()
+                      : null,
+                    auxPhone: editPerms.canEditAll
+                      ? editForm.aux_phone.trim()
+                      : null,
+                    twostepPhone: editPerms.canEditAll
+                      ? editForm.twostep_phone.trim()
+                      : null,
+                    passkeyKeys: editPerms.canEditAll
+                      ? editForm.passkey_keys.trim()
+                      : null,
+                    realnameName: editPerms.canEditAll
+                      ? editForm.realname_name.trim()
+                      : null,
+                    idcardNo: editPerms.canEditAll
+                      ? editForm.idcard_no.trim()
+                      : null,
+                    // 绑定邮箱/邮箱密码（2026-12-06）：管理员可改；空串也发送 = 清空
+                    bindEmail: editPerms.canEditAll
+                      ? editForm.bind_email.trim()
+                      : null,
+                    emailPassword: editPerms.canEditAll
+                      ? editForm.email_password.trim()
                       : null,
                     // 支付信息（2026-12-01）：管理员可改；空串也发送 = 清空删除
                     adsenseEmail: editPerms.canEditAll
@@ -9294,15 +9754,20 @@ export function BwbrowserCloudAccountsDialog({
                 />
               </div>
               <div className="space-y-1">
-                <div className="text-xs font-medium">安全连接 (2FA)</div>
+                <div className="text-xs font-medium">
+                  安全连接 (2FA,身份验证器)
+                </div>
                 <Input
                   value={addForm.safe_link}
                   onChange={(e) =>
                     setAddForm((p) => ({ ...p, safe_link: e.target.value }))
                   }
-                  placeholder="2FA 验证链接"
+                  placeholder="2FA 验证链接或身份验证器密钥"
                   className="h-8 text-xs"
                 />
+                <div className="text-[10px] text-muted-foreground">
+                  💡 粘贴完整 2FA 链接，或直接填写身份验证器密钥也可以
+                </div>
               </div>
             </div>
             <div className="space-y-1">

@@ -37,8 +37,32 @@ function strip86(p: string): string {
  * - 提取不到 → 空串
  */
 export function extract_phone_number(raw: string): string {
+  return extract_phone_numbers(raw)[0] || "";
+}
+
+/**
+ * 2026-12-08 多手机号支持：从 bind_phone 提取全部纯手机号。
+ * 分隔符：下划线 / 半角逗号 / 全角逗号 / 分号 / 竖线 / 空白；
+ * 每个分段按 extract_phone_number 的规则归一化（纯数字去 86 / URL 取 phone 参数），
+ * 去重保序；与 Rust 侧 extract_phone_numbers_from_bind_phone 行为对齐。
+ */
+export function extract_phone_numbers(raw: string): string[] {
   const s = (raw || "").trim();
-  if (!s) return "";
+  if (!s) return [];
+  const parts = s
+    .split(/[_，,;；|\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  for (const p of parts) {
+    const v = extract_phone_number_single(p);
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+/** 单段提取（extract_phone_number 的原始单值逻辑） */
+function extract_phone_number_single(s: string): string {
   if (isBarePhoneNumber(s)) return strip86(s);
   if (/^https?:\/\//i.test(s)) {
     try {
@@ -64,6 +88,16 @@ export function extract_phone_number(raw: string): string {
 export function normalize_sms_url(raw: string): string {
   const s = (raw || "").trim();
   if (!s) return "";
+  // 2026-12-08 多手机号：全部分段都是裸号码时（_ 或 , 分隔），把整组号码
+  // 逗号串传给 phone_code.php（服务端任一 SIM 匹配取最新码）
+  const parts = s
+    .split(/[_，,;；|\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length > 1 && parts.every((p) => isBarePhoneNumber(p))) {
+    const list = [...new Set(parts.map(strip86))];
+    return `https://${CLOUD_DOMAIN}/tk/phone_code.php?k=${PHONE_CODE_ACCESS_KEY}&phone=${list.join(",")}`;
+  }
   if (isBarePhoneNumber(s)) {
     return `https://${CLOUD_DOMAIN}/tk/phone_code.php?k=${PHONE_CODE_ACCESS_KEY}&phone=${strip86(s)}`;
   }

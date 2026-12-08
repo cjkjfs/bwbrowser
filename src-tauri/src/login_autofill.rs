@@ -246,15 +246,25 @@ pub async fn watch_profile(profile_id: &str) {
       .and_then(crate::totp::generate_totp)
       .unwrap_or_default();
     // 短信验证码实时拉取（逗哥配音等手机号登录平台）：方案里带 sms 步骤
-    // 且凭据有手机号才拉，避免无关账号每 1.5s 白打一次服务端
+    // 且凭据有手机号才拉，避免无关账号每 1.5s 白打一次服务端。
+    // 2026-12-08 多手机号：取码用 phones 全集（逗号串），任一 SIM 收到都算；
+    // phones 缺省（旧 profile）回落单号 phone。
     let mut sms_code = String::new();
-    let has_phone = credentials.phone.as_deref().is_some_and(|s| !s.is_empty());
+    let sms_phones: Vec<String> = credentials
+      .phones
+      .clone()
+      .filter(|v| !v.is_empty())
+      .unwrap_or_else(|| credentials.phone.clone().into_iter().collect())
+      .into_iter()
+      .filter(|s| !s.is_empty())
+      .collect();
+    let has_phone = !sms_phones.is_empty();
     let needs_sms = has_phone
       && plans
         .iter()
         .any(|p| p.steps.iter().any(|s| s.role == "sms"));
     if needs_sms {
-      sms_code = crate::bwbrowser_cloud::fetch_sms_code(credentials.phone.as_deref().unwrap_or(""))
+      sms_code = crate::bwbrowser_cloud::fetch_sms_code(&sms_phones.join(","))
         .await
         .unwrap_or_default();
     }

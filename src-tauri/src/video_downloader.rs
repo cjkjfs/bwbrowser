@@ -2332,7 +2332,12 @@ async fn run_single_download_inner<R: Runtime>(
           let has_platform_cookie = (needs_douyin
             && cookie_content.to_lowercase().contains("douyin.com"))
             || (needs_tiktok && cookie_content.to_lowercase().contains("tiktok.com"))
-            || (needs_bilibili && cookie_content.to_lowercase().contains("bilibili.com"))
+            // bilibili 与提取链 platform_check 同规则：必须有 SESSDATA 登录会话，
+            // 游客 Cookie（bilibili.com 域但无登录态）不算数——否则 YouTube 窗口
+            // 的杂烩导出会被误判为有效来源（2026-12-06 实测踩坑）
+            || (needs_bilibili
+              && cookie_content.to_lowercase().contains("bilibili.com")
+              && cookie_content.to_lowercase().contains("sessdata"))
             || (needs_youtube
               && (cookie_content.to_lowercase().contains("youtube.com")
                 || cookie_content.to_lowercase().contains("google.com")))
@@ -2868,6 +2873,29 @@ async fn run_single_download_inner<R: Runtime>(
             }
           }
           read_info_from_file(&info_file, task_id, dl, app).await;
+        }
+      }
+
+      // 看门狗：进程已退出但管道 EOF 迟迟不来（ffmpeg 等孙进程继承写句柄、
+      // PyInstaller onefile 子进程也可能持有写端），reader 线程永远等不到
+      // EOF，channel 不关闭，任务就卡死在「等待中」（实测：B 站版权番 CDN
+      // 超时重试期间 yt-dlp 退出后任务仍挂起）。5 秒无输出探一次进程状态，
+      // 已退出就强制收尾，退出码和已收到的输出照常走下面的完成逻辑。
+      _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+        if child.try_wait().is_ok_and(|s| s.is_some()) {
+          let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| {
+              use std::io::Write;
+              writeln!(
+                f,
+                "[诊断] 看门狗：进程已退出但管道未 EOF（疑似孙进程持有写句柄），强制收尾"
+              )?;
+              Ok(())
+            });
+          break;
         }
       }
 
@@ -4466,6 +4494,24 @@ struct CookieExportOutcome {
   source_desc: String,
 }
 
+/// 候选账号来源的登录态把关：bilibili 任务的 Cookie 文件必须同时含
+/// bilibili.com 域与 SESSDATA（B 站登录会话）——账号 profile 全量导出 /
+/// 服务端快照里混着的游客 Cookie（buvid3 之类）对下载毫无价值，却会把
+/// 真正有登录态的候选账号挡在后面（2026-12-06 实测踩坑：YouTube 窗口的
+/// 游客 Cookie 被当成有效 B 站来源）。其它平台维持原逻辑（YouTube 的
+/// 游客提示在外层 has_youtube_login 处理）。
+fn platform_login_cookie_ok(platform_tag: &str, cookie_path: &std::path::Path) -> bool {
+  if platform_tag != "bilibili" {
+    return true;
+  }
+  std::fs::read_to_string(cookie_path)
+    .map(|c| {
+      let c = c.to_lowercase();
+      c.contains("bilibili.com") && c.contains("sessdata")
+    })
+    .unwrap_or(false)
+}
+
 /// 拉取账号的「人可读」标识：手机编号 + 账号名称 + 归属人（数据库 id 用户看不到，
 /// 任务日志/状态文案里必须显示这几样）。缓存进传入的 map：同一次下载任务里
 /// 同一账号只拉一次详情（该函数在一次任务里可能被调用多次——本地 profile、
@@ -4596,12 +4642,18 @@ async fn export_vps_cookies_to_file<R: Runtime>(
     let has_domain = match platform_tag {
       "douyin" => lower.contains("douyin.com"),
       "tiktok" => lower.contains("tiktok.com"),
-      "bilibili" => lower.contains("bilibili.com"),
+      // bilibili：必须有 SESSDATA（B 站登录会话标志）才算平台 Cookie——
+      // 只查域名会把窗口 profile 里浏览过 B 站留下的游客 Cookie 当成有效
+      // 来源（如 YouTube 窗口的杂烩导出），挡住候选账号链里真正的 B 站
+      // 登录 Cookie，登录态路由直接失灵（2026-12-06 实测踩坑）。
+      "bilibili" => lower.contains("bilibili.com") && lower.contains("sessdata"),
       _ => lower.contains("youtube.com") || lower.contains("google.com"),
     };
     // YouTube 游客 cookie 必触发人机验证，必须有登录会话（SID 系）才值得用
-    if platform_tag == "youtube" {
-      has_domain && (lower.contains("psid") || lower.contains("sapisid"))
+    // bilibili 同理：游客 cookie 下不了登录/大会员内容，必须 SESSDATA 才算数
+    if platform_tag == "youtube" || platform_tag == "bilibili" {
+      has_domain
+        && (lower.contains("psid") || lower.contains("sapisid") || lower.contains("sessdata"))
     } else {
       has_domain
     }
@@ -4816,6 +4868,16 @@ async fn export_vps_cookies_to_file<R: Runtime>(
       .await
       {
         Ok(()) => {
+          if !platform_login_cookie_ok(platform_tag, &cookie_path) {
+            let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
+            log::info!(
+              "[video_download] 账号 {aid} 本地 profile 无 B 站登录 Cookie（SESSDATA 缺失），试下一个候选"
+            );
+            log_task(&format!(
+              "✗ {acc_label} 本地 profile 无 B 站登录态（SESSDATA 缺失），切换下一个候选账号"
+            ));
+            continue 'next_account;
+          }
           log::info!("[video_download] Cookie 来自指定账号 {aid} 本地 profile（{platform_tag}）");
           log_task(&format!(
             "✓ Cookie 来自 {acc_label} 的本地 profile「{}」（实时导出成功）",
@@ -4850,6 +4912,16 @@ async fn export_vps_cookies_to_file<R: Runtime>(
     }
     match export_account_cookies_to_file(*aid, &cookie_path).await {
       Ok(true) => {
+        if !platform_login_cookie_ok(platform_tag, &cookie_path) {
+          let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
+          log::info!(
+            "[video_download] 账号 {aid} 服务端快照无 B 站登录 Cookie（SESSDATA 缺失），试下一个候选"
+          );
+          log_task(&format!(
+            "✗ {acc_label} 服务端快照无 B 站登录态（SESSDATA 缺失），切换下一个候选账号"
+          ));
+          continue 'next_account;
+        }
         dl.set_last_cookie_time(now_secs()).await;
         let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
         log::info!("[video_download] Cookie 来自指定账号 {aid}（{platform_tag}）");

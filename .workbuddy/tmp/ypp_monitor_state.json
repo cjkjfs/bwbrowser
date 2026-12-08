@@ -1,0 +1,18 @@
+{
+  "channels": {
+    "UClme08534rcpj0raPO5IK1A": {
+      "label": "Hardwood",
+      "status": null,
+      "final": null,
+      "port": "64816",
+      "updatedAt": "2026-12-07T14:01:36.143Z"
+    },
+    "UCSS8uvVa9kqhEOJAQzh0qaA": {
+      "label": "fengf2522@gmail.com_047",
+      "status": "正在进行",
+      "final": null,
+      "port": "62848",
+      "updatedAt": "2026-12-07T14:01:36.143Z"
+    }
+  }
+}

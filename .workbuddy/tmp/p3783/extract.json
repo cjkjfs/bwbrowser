@@ -1,0 +1,5 @@
+{
+  "code": "WAYFERN_152_REQUIRED",
+  "version": "151.0.7922.71",
+  "message": "This tool requires Wayfern 152 or newer; the profile runs 151.0.7922.71. Update the profile's browser, or use the selector and index tools."
+}

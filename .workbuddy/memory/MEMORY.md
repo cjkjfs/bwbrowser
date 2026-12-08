@@ -39,6 +39,7 @@
 ## 洗稿配套表/接口
 - viral_points 爆点库；ai_rewrite_tasks 任务表
 - cron 网关 ai_agent_cron_api.php：video_single/video_data 返回 play_count/digg_count/comment_count
+- **账号详情编辑补字段**（2026-12-08 完结）：account_detail_admin.php 编辑详情已含 Google 备用码/已用序号+7 资料字段全链路（SELECT/输出/POST 解析/UPDATE/审计/表单/JS 回填）；⚠️ google_backup_codes_used 列 NOT NULL，空值落 '' 别落 NULL；detail 接口带 company_id 隔离，127.0.0.1 测试须 Host 头
 
 ## 客户端机制（多数待重编译）
 - **爆文库入口**：左上角按钮=启动归属人绑定账号（tiktok_accounts.vps_bind，每 owner 唯一）；服务端 bwbrowser_accounts.php（.bak_20261120_vpsbind）
@@ -59,8 +60,10 @@
 - **黑白名单单卡化**（2026-12-03）：旧「验证码提取关键字黑名单」卡片已废除，关键词迁入 sms_keyword_rules（黑+仅标记=照常显示但不提取码），site_settings 旧键已清空，有效期控件并入黑白名单卡片；sms_api 提取条件=status=1 且 hit 不以「标:」开头
 - **PHP 元数据解析坑**：SmsForwarder 内容尾部元数据（SIM→SubId→时间→设备）要用 SIM 行做锚点一次截断，尾部逐行状态机剥离会因设备行在最尾而失效
 - **员工简历+OCR**（2026-12-05 完结）：users.php 每用户「📄 简历」弹窗（JS 注入 ops-dd，uid 从 ?edit= 链接解析）；user_resume.php get/file/upload/ocr/del_file，存 /www/resume_storage（webroot 外）；OCR 走 magpie 网关视觉模型（ai_rewrite_config rewrite_llm_* + ai_key_decrypt），GD 压图1600px，输出 {fields,fulltext} JSON；PDF 仅存档不 OCR（无 Imagick）；user_resumes 表 uk_user
+- **弱密码强制改密**（2026-12-07 完结）：config.php is_weak_password()（<6位/纯数字/黑名单35项/重复字符结尾）+ check_auth() 全局拦截（session 标记→GET 跳 profile.php?force_pwd=1，放行 profile/logout/AJAX/POST）+ login.php completeLogin() 检测（plain_password 优先，空则 bcrypt 字典兜底）+ profile.php 警告条/弱新密码拒绝/成功清标记；备份 .bak_20261206_weakpwd
+- **远程本地API开关**（2026-12-07 服务端完结，客户端待重编译）：users.remote_api_enabled 列+me 下发+toggle 白名单+用户列表徽章「远程API」点按切换（备份 /root/tk_bak_20261207/）；客户端 me 5分钟轮询对账（lib.rs）→ apply_remote_api_directive（api_server.rs）起停本地 API；⚠️ 绕开 save_app_settings（它关闭时删 token，重开会换 token）；远程指令赢本地设置页；供 WorkBuddy 定时任务操控指纹浏览器（REST 10108+api_token，agent perceive/type/click 全套，extract 需浏览器152）
 
 ## 遗留待办
-- 客户端 Rust 重编译（用户自行）：ai_rewrite 三层修复 + 密码/书签/Cookie 同步 + 爆文库绑定 + 前端弹窗
+- 客户端 Rust 重编译（用户自行）：ai_rewrite 三层修复 + 密码/书签/Cookie 同步 + 爆文库绑定 + 前端弹窗 + 绑定邮箱字段 + 远程本地API开关轮询（2026-12-07）+ adsense 历史值下拉（2026-12-08）
 - 前端待清理诊断代码：qrDebug/浮层/版本探针
 - 账号 #1302/#1416 脏值清洗

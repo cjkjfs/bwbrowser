@@ -174,10 +174,15 @@
   let dragState = null; // {px,py,ox,oy} 指针起点 + host 原位
   let dragMoved = false;
   let suppressClick = false;
+  // pointerdown 时的真实命中元素：Chrome 里 fabRow.setPointerCapture 会把后续
+  // click 重定向到 fabRow 自己（chromium issue 40840691），e.target 不再是按钮，
+  // 只能靠这个记录还原用户点的是 ▶ 识别还是「隐藏」
+  let downTarget = null;
   fabRow.style.cursor = "grab";
   fabRow.style.touchAction = "none";
   fabRow.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    downTarget = e.target; // 真实命中元素，供 click 委托还原点击目标
     const r = host.getBoundingClientRect();
     dragState = { px: e.clientX, py: e.clientY, ox: r.left, oy: r.top };
     dragMoved = false;
@@ -215,14 +220,25 @@
   };
   fabRow.addEventListener("pointerup", endDrag);
   fabRow.addEventListener("pointercancel", endDrag);
-  // 捕获阶段拦截：拖拽松手后的 click 到不了 fab/cancel 的监听器
+  // 捕获阶段统一处理点击：Chrome 里 fabRow 捕获指针后 click 会被重定向到
+  // fabRow 自己（chromium issue 40840691），fab / 隐藏按钮各自的 click 监听
+  // 永远收不到事件——所以点击动作统一在这里按 pointerdown 记录的真实目标派发
+  // （Firefox/Safari click 正常落在子按钮上再冒泡上来，同样走这一个监听）。
   fabRow.addEventListener(
     "click",
     (e) => {
+      const t = downTarget;
+      downTarget = null;
       if (suppressClick) {
         e.preventDefault();
         e.stopPropagation();
         suppressClick = false;
+        return;
+      }
+      if (t === fab) {
+        triggerRescan();
+      } else if (t === cancelAllBtn && !cancelAllBtn.disabled) {
+        triggerCancelAll();
       }
     },
     true,
@@ -927,8 +943,10 @@
   };
 
   // 悬浮球：手动「重新识别」——清掉现有按钮整体重扫（自动扫描的兜底手段，
-  // 比如主视频切换、动态播放器重建后想立刻刷新按钮位置/地址时用）
-  fab.addEventListener("click", async () => {
+  // 比如主视频切换、动态播放器重建后想立刻刷新按钮位置/地址时用）。
+  // 注意：点击入口统一在 fabRow 捕获层（见上方 click 委托），这里只留动作本体——
+  // 直接挂在 fab 上的 click 监听在 Chrome 里因指针捕获重定向永远收不到事件。
+  const triggerRescan = async () => {
     canceledAll = false; // 重新识别 → 恢复被「取消下载」隐藏的按钮
     fab.classList.add("active");
     status.textContent = "…";
@@ -936,16 +954,16 @@
     status.textContent = "";
     fab.classList.remove("active");
     if (ok) showTip("已重新识别 ✓", true);
-  });
+  };
 
   // 全局「取消下载」：清空并锁定——当前页面所有下载按钮消失，自动扫描不再补，
   // 只有再点悬浮球识别才恢复。
-  cancelAllBtn.addEventListener("click", () => {
+  const triggerCancelAll = () => {
     canceledAll = true;
     dispose();
     cancelAllBtn.disabled = true;
     showTip("已取消下载按钮，点 ▶ 重新识别", false);
-  });
+  };
 
   // 有叠加按钮时点亮「取消下载」，全部清空后置灰
   const refreshCancelState = () => {

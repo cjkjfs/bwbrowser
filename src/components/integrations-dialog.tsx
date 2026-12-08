@@ -1022,6 +1022,24 @@ export function IntegrationsDialog({
                             />
                           </div>
                         </div>
+
+                        <div className="flex flex-col gap-2 rounded-md border bg-card p-4">
+                          <div className="flex items-center justify-between">
+                            <Label className="text-[10px] tracking-wide text-muted-foreground uppercase">
+                              {`复制给 AI 助手（WorkBuddy 等）`}
+                            </Label>
+                            <CopyToClipboard
+                              text={`我的 bwbrowser 本地API地址是 http://127.0.0.1:${apiServerPort ?? settings.api_port}，Token 是 ${settings.api_token ?? "${TOKEN}"}，请用它操控我的指纹浏览器。接口说明可通过 GET http://127.0.0.1:${apiServerPort ?? settings.api_port}/openapi.json（Bearer 认证）获取。`}
+                              successMessage={t("common.buttons.copied")}
+                            />
+                          </div>
+                          <pre className="overflow-x-auto rounded bg-background p-3 font-mono text-[11px] whitespace-pre">
+                            {`我的 bwbrowser 本地API地址是 http://127.0.0.1:${apiServerPort ?? settings.api_port}，Token 是 ${settings.api_token ? settings.api_token.slice(0, 6) + "…" : "${TOKEN}"}，请用它操控我的指纹浏览器。`}
+                          </pre>
+                          <span className="text-[10px] text-muted-foreground">
+                            {`复制上面这段话，粘贴到 WorkBuddy 聊天框即可开始指挥。Token 会完整复制（预览中打码）。`}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="flex flex-col gap-2 rounded-md border bg-card p-4">

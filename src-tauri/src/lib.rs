@@ -3724,6 +3724,36 @@ pub fn run_with_builder(
         }
       });
 
+      // 远程本地 API 开关轮询（2026-12-07）：users.remote_api_enabled 下发期望状态
+      // + companies.api_token 下发公司统一 token，每 60 秒对账一次（me 走 token
+      // 免密通道，开销可忽略）；未登录云端账号或网络失败时保持本地现状不动。
+      // 对账函数内部自判「是否有事可做」，每轮调用开销极小。
+      let app_handle_remote_api = app.handle().clone();
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        loop {
+          match bwbrowser_cloud::bwbrowser_get_current_management_user().await {
+            Ok(user) if user.success && user.id > 0 => {
+              let want = user.remote_api_enabled;
+              let remote_token = user.api_token.as_deref();
+              if let Err(e) =
+                api_server::apply_remote_api_directive(&app_handle_remote_api, want, remote_token)
+                  .await
+              {
+                log::error!("[remote-api] 应用远程指令失败: {e}");
+              }
+            }
+            Ok(_) => {
+              // 未登录云端账号：不动本地状态
+            }
+            Err(e) => {
+              log::warn!("[remote-api] 拉取远程开关失败（保持现状）: {e}");
+            }
+          }
+          tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+      });
+
       // Start sync subscription and scheduler if configured
       let app_handle_sync = app.handle().clone();
       tauri::async_runtime::spawn(async move {
@@ -4148,6 +4178,7 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_set_vps_proxy,
       bwbrowser_cloud::bwbrowser_delete_vps_data,
       bwbrowser_cloud::bwbrowser_list_accounts,
+      bwbrowser_cloud::bwbrowser_adsense_options,
       bwbrowser_cloud::bwbrowser_get_account_health_states,
       bwbrowser_cloud::bwbrowser_check_account_cookie_health,
       bwbrowser_cloud::bwbrowser_get_account_summary,

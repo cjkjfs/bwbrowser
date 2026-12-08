@@ -2376,6 +2376,11 @@ pub struct BwbrowserAccount {
   pub safe_link: Option<String>,
   #[serde(default)]
   pub bind_phone: Option<String>,
+  /// AdSense 结算信息（2026-12-08：列表返回，供编辑弹窗历史值下拉）
+  #[serde(default)]
+  pub adsense_email: Option<String>,
+  #[serde(default)]
+  pub adsense_pub_id: Option<String>,
   /// 绑定爆文库（2026-11-20）：每归属人唯一，编辑账号开关维护；1=该账号是归属人的爆文库入口
   #[serde(default)]
   pub vps_bind: Option<i32>,
@@ -2455,6 +2460,38 @@ pub struct BwbrowserAccount {
   pub tags_list: Option<Vec<String>>,
   #[serde(default)]
   pub backup_email: Option<String>,
+  /// 绑定邮箱（2026-12-06，网页后台「账号详情管理」同款字段）：
+  /// detail/list 接口下发（SELECT a.* 直出），编辑账号随 update_account_info 写回。
+  /// 注意不可加 ad_bind_email alias——detail 查询 SELECT a.*, a.bind_email as ad_bind_email
+  /// 两键同帧返回，serde alias 会触发 duplicate field
+  #[serde(default)]
+  pub bind_email: Option<String>,
+  /// 邮箱密码（绑定邮箱的登录密码），同上
+  #[serde(default)]
+  pub email_password: Option<String>,
+  /// Google 备用验证码（2026-12-08）：逗号分隔 8 位码（10 个一组，每个用一次），
+  /// detail 接口下发（SELECT a.* 直出），编辑账号随 update_account_info 写回
+  #[serde(default)]
+  pub google_backup_codes: Option<String>,
+  /// 备用验证码已用序号（1 基，逗号分隔如 "1,3"），空串 = 全部未用
+  #[serde(default)]
+  pub google_backup_codes_used: Option<String>,
+  /// Google 账号资料扩展字段（2026-12-08）：辅助邮箱/联系邮箱/辅助电话/
+  /// 两步验证电话/通行密钥和安全密钥/实名人/身份证号，detail 下发、编辑写回
+  #[serde(default)]
+  pub aux_email: Option<String>,
+  #[serde(default)]
+  pub contact_email: Option<String>,
+  #[serde(default)]
+  pub aux_phone: Option<String>,
+  #[serde(default)]
+  pub twostep_phone: Option<String>,
+  #[serde(default)]
+  pub passkey_keys: Option<String>,
+  #[serde(default)]
+  pub realname_name: Option<String>,
+  #[serde(default)]
+  pub idcard_no: Option<String>,
   /// 账户余额（PayPal 等）：客户端自动抓取（paypal_scrape）或编辑账号手动维护，
   /// 服务端 decimal(12,2) JSON 里为字符串（如 "1118.50"）
   #[serde(default)]
@@ -2653,6 +2690,47 @@ pub async fn bwbrowser_list_accounts(
 
   // 服务端已按普通员工、可管理小组、管理员三种范围完成 SQL 过滤和分页。
   Ok(result)
+}
+
+/// 💳 AdSense 历史值（2026-12-08）：编辑弹窗「选择已设置过的值」下拉数据源。
+/// 服务端全公司去重返回，避免客户端分页列表凑不齐深页里的历史值。
+#[tauri::command]
+pub async fn bwbrowser_adsense_options(
+  company_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+  let (username, password) = BWBROWSER_AUTH
+    .get_credentials()
+    .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+  let mut form_data = format!(
+    "action=adsense_options&username={}&password={}",
+    urlencode(&username),
+    urlencode(&password),
+  );
+  if let Some(cid) = company_id {
+    form_data.push_str(&format!("&company_id={}", cid));
+  }
+  let resp = BWBROWSER_AUTH
+    .http()
+    .post(SIMPRINT_ACCOUNTS_URL)
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .body(form_data)
+    .send()
+    .await
+    .map_err(|e| format!("请求失败: {}", e))?;
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {}", e))?;
+  let parsed: serde_json::Value = parse_body("adsense_options", &body)?;
+  if !parsed["success"].as_bool().unwrap_or(false) {
+    return Err(
+      parsed["message"]
+        .as_str()
+        .unwrap_or("获取 AdSense 历史值失败")
+        .to_string(),
+    );
+  }
+  Ok(parsed)
 }
 
 /// Crosswalk account → its reused local profile → last saved health verdict,
@@ -5119,6 +5197,21 @@ pub async fn bwbrowser_update_account_info(
   bind_phone: Option<String>,
   safe_link: Option<String>,
   backup_email: Option<String>,
+  // 绑定邮箱/邮箱密码（2026-12-06）：Some = 覆盖（含空串清空）；None = 不动。服务端 isset 语义。
+  bind_email: Option<String>,
+  email_password: Option<String>,
+  // Google 备用验证码（2026-12-08）：Some = 覆盖（空串清空）；None = 不动。服务端 isset 语义。
+  google_backup_codes: Option<String>,
+  google_backup_codes_used: Option<String>,
+  // Google 账号资料扩展字段（2026-12-08）：Some = 覆盖（空串清空）；None = 不动。服务端 isset 语义。
+  aux_email: Option<String>,
+  contact_email: Option<String>,
+  aux_phone: Option<String>,
+  twostep_phone: Option<String>,
+  passkey_keys: Option<String>,
+  realname_name: Option<String>,
+  idcard_no: Option<String>,
+  // YouTube 频道 ID（UC 开头）：launch_account 会话解析后回写；编辑账号可改
   channel_id: Option<String>,
   start_urls: Option<String>,
   gpu_acceleration: Option<bool>,
@@ -5126,6 +5219,10 @@ pub async fn bwbrowser_update_account_info(
   parent_id: Option<i64>,
   // 账户余额（PayPal 等）：Some = 覆盖（数字串或空串清零）；None = 不动。服务端数值校验。
   balance: Option<String>,
+  // 💳 支付信息（2026-12-08 修复：前端一直在发，Rust 却没有参数被静默丢弃）：Some = 覆盖（空串清空）；None = 不动。服务端 isset 语义。
+  adsense_email: Option<String>,
+  adsense_pub_id: Option<String>,
+  paypal_email: Option<String>,
 ) -> Result<(), String> {
   let (username, password) = BWBROWSER_AUTH
     .get_credentials()
@@ -5177,6 +5274,39 @@ pub async fn bwbrowser_update_account_info(
   if let Some(v) = backup_email {
     params.push(format!("backup_email={}", urlencode(&v)));
   }
+  if let Some(v) = bind_email {
+    params.push(format!("bind_email={}", urlencode(&v)));
+  }
+  if let Some(v) = email_password {
+    params.push(format!("email_password={}", urlencode(&v)));
+  }
+  if let Some(v) = google_backup_codes {
+    params.push(format!("google_backup_codes={}", urlencode(&v)));
+  }
+  if let Some(v) = google_backup_codes_used {
+    params.push(format!("google_backup_codes_used={}", urlencode(&v)));
+  }
+  if let Some(v) = aux_email {
+    params.push(format!("aux_email={}", urlencode(&v)));
+  }
+  if let Some(v) = contact_email {
+    params.push(format!("contact_email={}", urlencode(&v)));
+  }
+  if let Some(v) = aux_phone {
+    params.push(format!("aux_phone={}", urlencode(&v)));
+  }
+  if let Some(v) = twostep_phone {
+    params.push(format!("twostep_phone={}", urlencode(&v)));
+  }
+  if let Some(v) = passkey_keys {
+    params.push(format!("passkey_keys={}", urlencode(&v)));
+  }
+  if let Some(v) = realname_name {
+    params.push(format!("realname_name={}", urlencode(&v)));
+  }
+  if let Some(v) = idcard_no {
+    params.push(format!("idcard_no={}", urlencode(&v)));
+  }
   if let Some(v) = channel_id {
     params.push(format!("channel_id={}", urlencode(&v)));
   }
@@ -5188,6 +5318,15 @@ pub async fn bwbrowser_update_account_info(
   }
   if let Some(v) = balance {
     params.push(format!("balance={}", urlencode(&v)));
+  }
+  if let Some(v) = adsense_email {
+    params.push(format!("adsense_email={}", urlencode(&v)));
+  }
+  if let Some(v) = adsense_pub_id {
+    params.push(format!("adsense_pub_id={}", urlencode(&v)));
+  }
+  if let Some(v) = paypal_email {
+    params.push(format!("paypal_email={}", urlencode(&v)));
   }
   if let Some(v) = gpu_acceleration {
     params.push(format!("gpu_acceleration={}", if v { 1 } else { 0 }));
@@ -8677,13 +8816,14 @@ async fn launch_account_impl(
         new_creds.totp_secret = totp_secret.clone();
       }
       // 2026-11-29：bind_phone 兼容两种写法（纯手机号 / 完整短信链接）。
-      // profile.phone 只存纯号码——自动填表 fetch_sms_code 会把它传给
-      // api_phone_sms.php 的 phone 参数，完整 URL 传过去会被服务端
+      // 2026-12-08 多手机号：bind_phone 可绑多个号码（_ 或 , 分隔）。
+      // profile.phone 只存第一个纯号码——自动填表 phone 步骤填登录框用；
+      // profile.phones 存全部号码——取验证码整组传给 api_phone_sms.php
+      // （服务端 IN 匹配任一 SIM），完整 URL 传过去会被服务端
       // preg_replace('/\D/') 提取出错误数字导致永远匹配不到 SIM 号。
-      new_creds.phone = Some(extract_phone_number_from_bind_phone(
-        bind_phone.as_deref().unwrap_or(""),
-      ))
-      .filter(|s| !s.is_empty());
+      let bind_phones = extract_phone_numbers_from_bind_phone(bind_phone.as_deref().unwrap_or(""));
+      new_creds.phone = bind_phones.first().cloned().filter(|s| !s.is_empty());
+      new_creds.phones = (!bind_phones.is_empty()).then_some(bind_phones);
       match pm.update_profile_login_credentials(
         &app_handle,
         &profile.id.to_string(),
@@ -9568,8 +9708,25 @@ async fn launch_account_impl(
           None,
           None,
           None,
+          None,
+          None,
+          // google_backup_codes / google_backup_codes_used + 账号资料扩展 7 字段（2026-12-08）：
+          // 本次只回写频道信息，均不动
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
           send_id.clone(),
           None,
+          None,
+          None,
+          None,
+          // 💳 adsense_email / adsense_pub_id / paypal_email（2026-12-08）：本次只回写频道信息，均不动
           None,
           None,
           None,
@@ -10146,7 +10303,7 @@ pub fn parse_autofill(v: &serde_json::Value) -> Option<AutofillPlan> {
 
 /// 从云端账号 bind_phone 提取纯手机号（2026-11-29）。
 ///
-/// bind_phone 兼容两种写法：
+/// bind_phone 兼容写法：
 /// - 纯手机号（13938923130 / 8613938923130）→ 去掉 86 前缀直接返回
 /// - 完整链接（https://yacm.xin/tk/phone_code.php?...&phone=13938923130）→
 ///   取 phone 参数；取不到时回退整个串里的第一个 11 位手机号
@@ -10199,6 +10356,26 @@ pub fn extract_phone_number_from_bind_phone(raw: &str) -> String {
     }
   }
   String::new()
+}
+
+/// bind_phone → 全部纯手机号（2026-12-08 多手机号支持）。
+/// 分隔符：下划线 / 半角逗号 / 全角逗号 / 分号 / 竖线 / 空白；
+/// 每个分段按 extract_phone_number_from_bind_phone 的规则归一化
+/// （纯数字去 86 前缀 / URL 取 phone= 参数），去重保序。
+/// 「编辑账号」绑多个手机号后，取码把整组号码传服务端任一匹配。
+pub fn extract_phone_numbers_from_bind_phone(raw: &str) -> Vec<String> {
+  let s = raw.trim();
+  if s.is_empty() {
+    return Vec::new();
+  }
+  let mut out: Vec<String> = Vec::new();
+  for part in s.split(['_', ',', '，', ';', '；', '|', ' ', '\t']) {
+    let v = extract_phone_number_from_bind_phone(part.trim());
+    if !v.is_empty() && !out.contains(&v) {
+      out.push(v);
+    }
+  }
+  out
 }
 
 /// 按手机号拉取最新短信验证码（逗哥配音等「手机号+短信验证码」登录用）。
@@ -11700,6 +11877,14 @@ pub struct CurrentManagementUser {
   /// 内容 md5，客户端「内容变了才弹」的版本依据
   #[serde(default)]
   pub login_prompt_version: String,
+  /// 远程本地 API 开关（2026-12-07）：users.remote_api_enabled，服务端下发的期望状态，
+  /// lib.rs 轮询任务每 60 秒对账一次（true=自动拉起本地自动化 API）
+  #[serde(default)]
+  pub remote_api_enabled: bool,
+  /// 公司统一本地 API token（2026-12-07）：仅 remote_api_enabled=1 时随 me 下发，
+  /// 客户端据此对齐本机 api_token.dat——全公司一个 token，WorkBuddy 任务配置通用
+  #[serde(default)]
+  pub api_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -11782,6 +11967,8 @@ impl BwbrowserAuthManager {
         login_prompt_enabled: false,
         login_prompt_text: String::new(),
         login_prompt_version: String::new(),
+        remote_api_enabled: false,
+        api_token: None,
       });
     };
     let mut result: CurrentManagementUser =

@@ -36,6 +36,11 @@ pub struct LoginCredentials {
   /// 短信验证码不落盘——watcher 每轮从服务端 api_phone_sms.php 实时拉取
   #[serde(default)]
   pub phone: Option<String>,
+  /// 绑定手机号全集（2026-12-08 多手机号支持）：bind_phone 绑了多个号码时
+  /// 存全部号码；取验证码把整组号码（逗号串）传给 api_phone_sms.php，
+  /// 任一 SIM 收到都算。phone 只存第一个（登录框填号用），此字段是取码用
+  #[serde(default)]
+  pub phones: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

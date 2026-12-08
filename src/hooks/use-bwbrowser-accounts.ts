@@ -60,6 +60,28 @@ export interface BwbrowserAccount {
   company_id?: number;
 
   backup_email?: string;
+  /** Google 备用验证码（2026-12-08）：逗号分隔 8 位码（10 个一组，每个用一次），detail 下发、编辑账号维护 */
+  google_backup_codes?: string | null;
+  /** 备用验证码已用序号（1 基，逗号分隔如 "1,3"），空串 = 全部未用 */
+  google_backup_codes_used?: string | null;
+  /** Google 账号资料扩展字段（2026-12-08）：detail 下发、编辑账号维护 */
+  aux_email?: string | null;
+  /** 联系邮箱 */
+  contact_email?: string | null;
+  /** 辅助电话号码 */
+  aux_phone?: string | null;
+  /** 用于两步验证的电话号码 */
+  twostep_phone?: string | null;
+  /** 通行密钥和安全密钥 */
+  passkey_keys?: string | null;
+  /** 实名人 */
+  realname_name?: string | null;
+  /** 身份证号 */
+  idcard_no?: string | null;
+  /** 绑定邮箱（2026-12-06）：detail 接口下发，编辑账号维护（网页后台「账号详情管理」同款字段） */
+  bind_email?: string;
+  /** 邮箱密码：绑定邮箱的登录密码，detail 接口下发，编辑账号维护 */
+  email_password?: string;
   /** 账户余额（PayPal 等，decimal 字符串如 "1118.50"）：自动抓取或编辑账号手动维护 */
   balance?: string | number | null;
   /** 最近一次余额自动抓取时间 */
