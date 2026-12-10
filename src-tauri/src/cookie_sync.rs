@@ -1280,11 +1280,7 @@ fn same_page_url(a: &str, b: &str) -> bool {
 /// Page.navigate 一遍 —— 浏览器重复整页加载（用户实测慢一倍）。
 fn same_host_url(a: &str, b: &str) -> bool {
   fn host_of(u: &str) -> String {
-    page_key(u)
-      .split('/')
-      .next()
-      .unwrap_or("")
-      .to_string()
+    page_key(u).split('/').next().unwrap_or("").to_string()
   }
   let ha = host_of(a);
   !ha.is_empty() && ha == host_of(b)

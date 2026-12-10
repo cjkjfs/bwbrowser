@@ -1612,6 +1612,12 @@ export function BwbrowserCloudAccountsDialog({
   // ===== 编辑账号：📱 扫码到手机（登录账号/密码二维码内联展开 + 2FA/短信自动刷新） =====
   // 折叠开关（默认收起）
   const [editQrFolded, setEditQrFolded] = useState(true);
+  // 2026-12-10 折叠改造（默认收起，点标题展开）：启动网址/功能开关/浏览器扩展/安全信息/📇Google资料
+  const [editStartUrlsFolded, setEditStartUrlsFolded] = useState(true);
+  const [editTogglesFolded, setEditTogglesFolded] = useState(true);
+  const [editExtsFolded, setEditExtsFolded] = useState(true);
+  const [editSecurityFolded, setEditSecurityFolded] = useState(true);
+  const [editGoogleProfileFolded, setEditGoogleProfileFolded] = useState(true);
   // 二维码区展开开关（null = 收起；2026-11-29 改内联展示，不再用弹窗；
   // 账号+密码合并出码，URL 直接在 img src 里拼，无需单独 state）
   const [qrField, setQrField] = useState<{
@@ -4988,6 +4994,24 @@ export function BwbrowserCloudAccountsDialog({
                         <span className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium text-blue-600">
                           已绑定
                         </span>
+                      ) : extractedPhones.length >= 2 ? (
+                        // 多手机号（2026-12-09）：每个号码独立一行，各自可点复制
+                        <div className="flex flex-col items-start gap-0.5">
+                          {Array.from(new Set(extractedPhones)).map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              className="inline-flex items-center rounded bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium text-blue-600 cursor-pointer hover:bg-blue-500/20"
+                              onClick={() => {
+                                navigator.clipboard.writeText(p);
+                                showSuccessToast("手机号已复制");
+                              }}
+                              title={p}
+                            >
+                              {p}
+                            </button>
+                          ))}
+                        </div>
                       ) : (
                         <button
                           type="button"
@@ -7592,362 +7616,420 @@ export function BwbrowserCloudAccountsDialog({
                     )}
                   </div>
                 )}
-                <div className="space-y-2">
-                  <div className="text-xs font-medium">启动网址</div>
+                <div className="space-y-2 rounded-md border border-dashed p-2.5">
                   <button
                     type="button"
-                    className="flex items-center gap-2"
-                    onClick={() =>
-                      setEditStartUrls((p) => ({
-                        ...p,
-                        includePlatform: !p.includePlatform,
-                      }))
-                    }
+                    className="flex w-full items-center gap-1.5 text-left"
+                    onClick={() => setEditStartUrlsFolded((p) => !p)}
                   >
-                    <Checkbox
-                      checked={editStartUrls.includePlatform}
-                      onCheckedChange={(v) =>
-                        setEditStartUrls((p) => ({
-                          ...p,
-                          includePlatform: v === true,
-                        }))
-                      }
+                    <LuChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                        editStartUrlsFolded && "-rotate-90",
+                      )}
                     />
-                    <span className="text-xs">打开默认平台网址</span>
+                    <span className="text-xs font-medium">🚀 启动网址</span>
                   </button>
-                  {editStartUrls.urls.length > 0 && (
-                    <div className="space-y-1.5">
-                      {editStartUrls.urls.map((url) => (
-                        <div
-                          key={url}
-                          className="flex items-center gap-2 rounded border px-2 py-1.5"
+                  {!editStartUrlsFolded && (
+                    <>
+                      <button
+                        type="button"
+                        className="flex items-center gap-2"
+                        onClick={() =>
+                          setEditStartUrls((p) => ({
+                            ...p,
+                            includePlatform: !p.includePlatform,
+                          }))
+                        }
+                      >
+                        <Checkbox
+                          checked={editStartUrls.includePlatform}
+                          onCheckedChange={(v) =>
+                            setEditStartUrls((p) => ({
+                              ...p,
+                              includePlatform: v === true,
+                            }))
+                          }
+                        />
+                        <span className="text-xs">打开默认平台网址</span>
+                      </button>
+                      {editStartUrls.urls.length > 0 && (
+                        <div className="space-y-1.5">
+                          {editStartUrls.urls.map((url) => (
+                            <div
+                              key={url}
+                              className="flex items-center gap-2 rounded border px-2 py-1.5"
+                            >
+                              <span
+                                className="min-w-0 flex-1 truncate text-xs"
+                                title={url}
+                              >
+                                {url}
+                              </span>
+                              <button
+                                type="button"
+                                className="text-muted-foreground transition-colors hover:text-destructive"
+                                onClick={() =>
+                                  setEditStartUrls((p) => ({
+                                    ...p,
+                                    urls: p.urls.filter((u) => u !== url),
+                                  }))
+                                }
+                                title="删除该网址"
+                              >
+                                <LuTrash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        {COMMON_START_URLS.map((c) => {
+                          const added = editStartUrls.urls.includes(c.url);
+                          return (
+                            <button
+                              key={c.url}
+                              type="button"
+                              className={cn(
+                                "rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                                added
+                                  ? "border-primary/40 bg-primary/10 text-primary"
+                                  : "text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                              )}
+                              onClick={() =>
+                                setEditStartUrls((p) =>
+                                  added
+                                    ? p
+                                    : { ...p, urls: [...p.urls, c.url] },
+                                )
+                              }
+                              disabled={added}
+                              title={c.url}
+                            >
+                              {added ? "已添加 · " : "+ "}
+                              {c.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={editStartUrlInput}
+                          onChange={(e) => setEditStartUrlInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addEditStartUrl();
+                            }
+                          }}
+                          placeholder="输入网址，如 https://www.example.com"
+                          className="h-8 text-xs"
+                        />
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 shrink-0 text-xs"
+                          onClick={addEditStartUrl}
+                          disabled={!editStartUrlInput.trim()}
                         >
-                          <span
-                            className="min-w-0 flex-1 truncate text-xs"
-                            title={url}
-                          >
-                            {url}
-                          </span>
-                          <button
-                            type="button"
-                            className="text-muted-foreground transition-colors hover:text-destructive"
-                            onClick={() =>
-                              setEditStartUrls((p) => ({
+                          <LuPlus className="mr-1 h-3.5 w-3.5" />
+                          添加
+                        </Button>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        启动浏览器时同时打开这些网址，保存后云端生效（对所有设备）
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="space-y-2 rounded-md border border-dashed p-2.5">
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-1.5 text-left"
+                    onClick={() => setEditTogglesFolded((p) => !p)}
+                  >
+                    <LuChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                        editTogglesFolded && "-rotate-90",
+                      )}
+                    />
+                    <span className="text-xs font-medium">
+                      ⚙️ 功能开关（硬件加速 / 视频嗅探 / Cookie / 用户数据）
+                    </span>
+                  </button>
+                  {!editTogglesFolded && (
+                    <div className="grid grid-cols-3 gap-3">
+                      <button
+                        type="button"
+                        className="flex items-center gap-2"
+                        onClick={() =>
+                          setEditForm((p) => ({
+                            ...p,
+                            gpu_acceleration: !p.gpu_acceleration,
+                          }))
+                        }
+                      >
+                        <Checkbox
+                          checked={editForm.gpu_acceleration}
+                          onCheckedChange={(v) =>
+                            setEditForm((p) => ({
+                              ...p,
+                              gpu_acceleration: v === true,
+                            }))
+                          }
+                        />
+                        <span className="text-xs">硬件加速</span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            启动时开启合成/光栅化加速（滚动、视频更流畅）；WebGL
+                            仍走指纹伪装的软件渲染，防关联不受影响；保存后云端生效（对所有设备）
+                          </TooltipContent>
+                        </Tooltip>
+                      </button>
+                      <button
+                        type="button"
+                        className="flex items-center gap-2"
+                        onClick={() =>
+                          setEditForm((p) => ({
+                            ...p,
+                            video_sniffer: !p.video_sniffer,
+                          }))
+                        }
+                      >
+                        <Checkbox
+                          checked={editForm.video_sniffer}
+                          onCheckedChange={(v) =>
+                            setEditForm((p) => ({
+                              ...p,
+                              video_sniffer: v === true,
+                            }))
+                          }
+                        />
+                        <span className="text-xs">视频嗅探</span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            开启后该账号浏览器注入嗅探扩展，页面右下角出现视频下载按钮。默认关闭，云端保存、即时生效
+                          </TooltipContent>
+                        </Tooltip>
+                      </button>
+                      {/* Cookie 来源 + 提取Cookie到服务器（同一格：开关在左，提取在其右侧） */}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          className="flex items-center gap-2"
+                          onClick={() =>
+                            setEditForm((p) => ({
+                              ...p,
+                              cookie_source: !p.cookie_source,
+                            }))
+                          }
+                        >
+                          <Checkbox
+                            checked={editForm.cookie_source}
+                            onCheckedChange={(v) =>
+                              setEditForm((p) => ({
                                 ...p,
-                                urls: p.urls.filter((u) => u !== url),
+                                cookie_source: v === true,
                               }))
                             }
-                            title="删除该网址"
-                          >
-                            <LuTrash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap gap-1.5">
-                    {COMMON_START_URLS.map((c) => {
-                      const added = editStartUrls.urls.includes(c.url);
-                      return (
-                        <button
-                          key={c.url}
-                          type="button"
-                          className={cn(
-                            "rounded-full border px-2 py-0.5 text-[11px] transition-colors",
-                            added
-                              ? "border-primary/40 bg-primary/10 text-primary"
-                              : "text-muted-foreground hover:border-primary/40 hover:text-foreground",
-                          )}
-                          onClick={() =>
-                            setEditStartUrls((p) =>
-                              added ? p : { ...p, urls: [...p.urls, c.url] },
-                            )
-                          }
-                          disabled={added}
-                          title={c.url}
-                        >
-                          {added ? "已添加 · " : "+ "}
-                          {c.label}
+                          />
+                          <span className="text-xs">Cookie 来源</span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              作为视频下载的 Cookie
+                              来源账号。可开启多个，按开启先后作为优先级，前面取不到
+                              Cookie 自动回退到下一个。开启后该浏览器的所有网站
+                              Cookie
+                              会自动备份到云端，换电脑启动时自动恢复登录态
+                              （本地有 Cookie
+                              时以本地为准）。默认关闭，云端保存、即时生效
+                            </TooltipContent>
+                          </Tooltip>
                         </button>
-                      );
-                    })}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Input
-                      value={editStartUrlInput}
-                      onChange={(e) => setEditStartUrlInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          addEditStartUrl();
-                        }
-                      }}
-                      placeholder="输入网址，如 https://www.example.com"
-                      className="h-8 text-xs"
-                    />
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8 shrink-0 text-xs"
-                      onClick={addEditStartUrl}
-                      disabled={!editStartUrlInput.trim()}
-                    >
-                      <LuPlus className="mr-1 h-3.5 w-3.5" />
-                      添加
-                    </Button>
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    启动浏览器时同时打开这些网址，保存后云端生效（对所有设备）
-                  </div>
-                </div>
-                <div className="grid grid-cols-3 gap-3">
-                  <button
-                    type="button"
-                    className="flex items-center gap-2"
-                    onClick={() =>
-                      setEditForm((p) => ({
-                        ...p,
-                        gpu_acceleration: !p.gpu_acceleration,
-                      }))
-                    }
-                  >
-                    <Checkbox
-                      checked={editForm.gpu_acceleration}
-                      onCheckedChange={(v) =>
-                        setEditForm((p) => ({
-                          ...p,
-                          gpu_acceleration: v === true,
-                        }))
-                      }
-                    />
-                    <span className="text-xs">硬件加速</span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        启动时开启合成/光栅化加速（滚动、视频更流畅）；WebGL
-                        仍走指纹伪装的软件渲染，防关联不受影响；保存后云端生效（对所有设备）
-                      </TooltipContent>
-                    </Tooltip>
-                  </button>
-                  <button
-                    type="button"
-                    className="flex items-center gap-2"
-                    onClick={() =>
-                      setEditForm((p) => ({
-                        ...p,
-                        video_sniffer: !p.video_sniffer,
-                      }))
-                    }
-                  >
-                    <Checkbox
-                      checked={editForm.video_sniffer}
-                      onCheckedChange={(v) =>
-                        setEditForm((p) => ({
-                          ...p,
-                          video_sniffer: v === true,
-                        }))
-                      }
-                    />
-                    <span className="text-xs">视频嗅探</span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        开启后该账号浏览器注入嗅探扩展，页面右下角出现视频下载按钮。默认关闭，云端保存、即时生效
-                      </TooltipContent>
-                    </Tooltip>
-                  </button>
-                  {/* Cookie 来源 + 提取Cookie到服务器（同一格：开关在左，提取在其右侧） */}
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="flex items-center gap-2"
-                      onClick={() =>
-                        setEditForm((p) => ({
-                          ...p,
-                          cookie_source: !p.cookie_source,
-                        }))
-                      }
-                    >
-                      <Checkbox
-                        checked={editForm.cookie_source}
-                        onCheckedChange={(v) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            cookie_source: v === true,
-                          }))
-                        }
-                      />
-                      <span className="text-xs">Cookie 来源</span>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          作为视频下载的 Cookie
-                          来源账号。可开启多个，按开启先后作为优先级，前面取不到
-                          Cookie 自动回退到下一个。开启后该浏览器的所有网站
-                          Cookie 会自动备份到云端，换电脑启动时自动恢复登录态
-                          （本地有 Cookie
-                          时以本地为准）。默认关闭，云端保存、即时生效
-                        </TooltipContent>
-                      </Tooltip>
-                    </button>
-                    <span className="h-3 w-3 shrink-0 bg-border" />
-                    {/* 共享Cookie（登记式：开关=进公司共享池，快照由退出自动回传保鲜） */}
-                    <button
-                      type="button"
-                      className="flex items-center gap-2"
-                      onClick={() =>
-                        setEditForm((p) => ({
-                          ...p,
-                          shared_cookie: !p.shared_cookie,
-                        }))
-                      }
-                    >
-                      <Checkbox
-                        checked={editForm.shared_cookie}
-                        onCheckedChange={(v) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            shared_cookie: v === true,
-                          }))
-                        }
-                      />
-                      <span className="text-xs">共享Cookie</span>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          开启后该账号登记进公司共享池（按公司×平台隔离）：
-                          其他成员视频下载没有可用 Cookie
-                          时自动借用该账号的云端登录态（走该账号的代理节点）。
-                          Cookie 由浏览器退出自动回传持续保鲜，无需手动上传；
-                          被借用失败时会标记该账号，下次打开浏览器自动强制回传修复。
-                        </TooltipContent>
-                      </Tooltip>
-                    </button>
-                  </div>
-                  {/* 用户数据（密码管理工具 + 书签同步合并总开关，两者一并切换） */}
-                  <button
-                    type="button"
-                    className="flex items-center gap-2"
-                    onClick={() => {
-                      const next = !(
-                        editForm.password_manager || editForm.bookmark_sync
-                      );
-                      setEditForm((p) => ({
-                        ...p,
-                        password_manager: next,
-                        bookmark_sync: next,
-                      }));
-                    }}
-                  >
-                    <Checkbox
-                      checked={
-                        editForm.password_manager || editForm.bookmark_sync
-                      }
-                      onCheckedChange={(v) =>
-                        setEditForm((p) => ({
-                          ...p,
-                          password_manager: v === true,
-                          bookmark_sync: v === true,
-                        }))
-                      }
-                    />
-                    <span className="text-xs">用户数据</span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        开启后启用该账号浏览器的保存密码与自动登录（密码同步云端跨设备），并从云端同步书签与浏览历史；开启后可在下方一键导入本机浏览器的书签与密码
-                      </TooltipContent>
-                    </Tooltip>
-                  </button>
-                </div>
-                {/* 浏览器扩展（按账号勾选，保存时与主保存一起提交） */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-medium">浏览器扩展</span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        勾选的扩展将注入该账号的浏览器（下次启动生效），保存并同步云端。视频嗅探由上方开关单独控制。
-                      </TooltipContent>
-                    </Tooltip>
-                    {editExtsLoading && (
-                      <span className="text-xs text-muted-foreground">
-                        加载中…
-                      </span>
-                    )}
-                  </div>
-                  {editAccountExts.length === 0 && !editExtsLoading ? (
-                    <div className="text-xs text-muted-foreground">
-                      扩展库里还没有可分配的扩展，去「扩展管理」添加
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                      {editAccountExts.map((e) => (
+                        <span className="h-3 w-3 shrink-0 bg-border" />
+                        {/* 共享Cookie（登记式：开关=进公司共享池，快照由退出自动回传保鲜） */}
                         <button
-                          key={e.id}
                           type="button"
-                          className="flex items-center gap-1.5 text-xs"
+                          className="flex items-center gap-2"
                           onClick={() =>
-                            setEditAccountExts((p) =>
-                              p.map((x) =>
-                                x.id === e.id
-                                  ? { ...x, checked: !x.checked }
-                                  : x,
-                              ),
-                            )
+                            setEditForm((p) => ({
+                              ...p,
+                              shared_cookie: !p.shared_cookie,
+                            }))
                           }
                         >
-                          {e.icon ? (
-                            // biome-ignore lint/performance/noImgElement: base64 data URI 图标无法用 next/image
-                            <img
-                              src={e.icon}
-                              alt=""
-                              className="h-4 w-4 shrink-0 rounded-sm object-contain"
-                            />
-                          ) : (
-                            // 无图标时用扩展名首字符占位，保持对齐
-                            <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm bg-muted text-[9px] font-medium text-muted-foreground">
-                              {e.name.charAt(0)}
-                            </span>
-                          )}
                           <Checkbox
-                            checked={e.checked}
-                            disabled={e.locked || editExtsLoading}
+                            checked={editForm.shared_cookie}
                             onCheckedChange={(v) =>
-                              setEditAccountExts((p) =>
-                                p.map((x) =>
-                                  x.id === e.id
-                                    ? { ...x, checked: v === true }
-                                    : x,
-                                ),
-                              )
+                              setEditForm((p) => ({
+                                ...p,
+                                shared_cookie: v === true,
+                              }))
                             }
                           />
-                          <span
-                            className={cn(e.locked && "text-muted-foreground")}
-                          >
-                            {e.name}
-                          </span>
-                          {e.locked && (
-                            <span className="text-[10px] text-muted-foreground">
-                              （归属人全局分配，取消请到扩展管理）
-                            </span>
-                          )}
+                          <span className="text-xs">共享Cookie</span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              开启后该账号登记进公司共享池（按公司×平台隔离）：
+                              其他成员视频下载没有可用 Cookie
+                              时自动借用该账号的云端登录态（走该账号的代理节点）。
+                              Cookie
+                              由浏览器退出自动回传持续保鲜，无需手动上传；
+                              被借用失败时会标记该账号，下次打开浏览器自动强制回传修复。
+                            </TooltipContent>
+                          </Tooltip>
                         </button>
-                      ))}
+                      </div>
+                      {/* 用户数据（密码管理工具 + 书签同步合并总开关，两者一并切换） */}
+                      <button
+                        type="button"
+                        className="flex items-center gap-2"
+                        onClick={() => {
+                          const next = !(
+                            editForm.password_manager || editForm.bookmark_sync
+                          );
+                          setEditForm((p) => ({
+                            ...p,
+                            password_manager: next,
+                            bookmark_sync: next,
+                          }));
+                        }}
+                      >
+                        <Checkbox
+                          checked={
+                            editForm.password_manager || editForm.bookmark_sync
+                          }
+                          onCheckedChange={(v) =>
+                            setEditForm((p) => ({
+                              ...p,
+                              password_manager: v === true,
+                              bookmark_sync: v === true,
+                            }))
+                          }
+                        />
+                        <span className="text-xs">用户数据</span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            开启后启用该账号浏览器的保存密码与自动登录（密码同步云端跨设备），并从云端同步书签与浏览历史；开启后可在下方一键导入本机浏览器的书签与密码
+                          </TooltipContent>
+                        </Tooltip>
+                      </button>
                     </div>
+                  )}
+                </div>
+                {/* 浏览器扩展（按账号勾选，保存时与主保存一起提交） */}
+                <div className="space-y-1.5 rounded-md border border-dashed p-2.5">
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-1.5 text-left"
+                    onClick={() => setEditExtsFolded((p) => !p)}
+                  >
+                    <LuChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                        editExtsFolded && "-rotate-90",
+                      )}
+                    />
+                    <span className="text-xs font-medium">🧩 浏览器扩展</span>
+                  </button>
+                  {!editExtsFolded && (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-medium">浏览器扩展</span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            勾选的扩展将注入该账号的浏览器（下次启动生效），保存并同步云端。视频嗅探由上方开关单独控制。
+                          </TooltipContent>
+                        </Tooltip>
+                        {editExtsLoading && (
+                          <span className="text-xs text-muted-foreground">
+                            加载中…
+                          </span>
+                        )}
+                      </div>
+                      {editAccountExts.length === 0 && !editExtsLoading ? (
+                        <div className="text-xs text-muted-foreground">
+                          扩展库里还没有可分配的扩展，去「扩展管理」添加
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                          {editAccountExts.map((e) => (
+                            <button
+                              key={e.id}
+                              type="button"
+                              className="flex items-center gap-1.5 text-xs"
+                              onClick={() =>
+                                setEditAccountExts((p) =>
+                                  p.map((x) =>
+                                    x.id === e.id
+                                      ? { ...x, checked: !x.checked }
+                                      : x,
+                                  ),
+                                )
+                              }
+                            >
+                              {e.icon ? (
+                                // biome-ignore lint/performance/noImgElement: base64 data URI 图标无法用 next/image
+                                <img
+                                  src={e.icon}
+                                  alt=""
+                                  className="h-4 w-4 shrink-0 rounded-sm object-contain"
+                                />
+                              ) : (
+                                // 无图标时用扩展名首字符占位，保持对齐
+                                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm bg-muted text-[9px] font-medium text-muted-foreground">
+                                  {e.name.charAt(0)}
+                                </span>
+                              )}
+                              <Checkbox
+                                checked={e.checked}
+                                disabled={e.locked || editExtsLoading}
+                                onCheckedChange={(v) =>
+                                  setEditAccountExts((p) =>
+                                    p.map((x) =>
+                                      x.id === e.id
+                                        ? { ...x, checked: v === true }
+                                        : x,
+                                    ),
+                                  )
+                                }
+                              />
+                              <span
+                                className={cn(
+                                  e.locked && "text-muted-foreground",
+                                )}
+                              >
+                                {e.name}
+                              </span>
+                              {e.locked && (
+                                <span className="text-[10px] text-muted-foreground">
+                                  （归属人全局分配，取消请到扩展管理）
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
                 {/* 📥 数据迁移与备份（本机浏览器数据导入 + 全量 Cookie 云端上传/拉取；开启「用户数据」后才可见；默认折叠，点标题展开） */}
@@ -8309,314 +8391,366 @@ export function BwbrowserCloudAccountsDialog({
                   </div>
                 )}
               </div>
-
-              {/* 安全信息 */}
-              <div className="space-y-2 pt-2 border-t">
-                <div className="text-xs font-semibold text-muted-foreground">
-                  安全信息
-                </div>
-                {editPerms.canEditAll && (
-                  <div className="space-y-1">
-                    <div className="text-xs font-medium">
-                      安全连接 (2FA,身份验证器)
-                    </div>
-                    <Input
-                      value={editForm.safe_link}
-                      onChange={(e) =>
-                        setEditForm((p) => ({
-                          ...p,
-                          safe_link: e.target.value,
-                        }))
-                      }
-                      placeholder="2FA 验证链接或身份验证器密钥"
-                      disabled={!editPerms.canEditAll}
+              {/* 安全信息（单列；2026-12-10 默认折叠，归属人/账号数据留在折叠外） */}
+              <div className="space-y-4 min-w-0">
+                <div className="space-y-2 rounded-md border border-dashed p-2.5">
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-1.5 text-left"
+                    onClick={() => setEditSecurityFolded((p) => !p)}
+                  >
+                    <LuChevronDown
                       className={cn(
-                        !editPerms.canEditAll && "bg-muted opacity-70",
+                        "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                        editSecurityFolded && "-rotate-90",
                       )}
                     />
-                    <div className="text-[10px] text-muted-foreground">
-                      💡 粘贴完整 2FA
-                      链接，或直接填写身份验证器密钥也可以（保存后弹窗里自动算出动态验证码）
-                    </div>
-                  </div>
-                )}
-                {editPerms.canEditAll && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">绑定手机号</div>
-                      <Input
-                        value={editForm.bind_phone}
-                        onChange={(e) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            bind_phone: e.target.value,
-                          }))
-                        }
-                        placeholder="手机号（13800000000）或短信链接"
-                        className={cn(
-                          !editPerms.canEditAll && "bg-muted opacity-70",
-                        )}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">备用邮箱</div>
-                      <Input
-                        type="email"
-                        value={editForm.backup_email}
-                        onChange={(e) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            backup_email: e.target.value,
-                          }))
-                        }
-                        placeholder="备用邮箱地址"
-                      />
-                    </div>
-                  </div>
-                )}
-                {/* 🔑 Google 备用验证码（2026-12-08）：粘贴原文自动提取 8 位码，
-                    点码复制、点「已用」标记消耗；每个码只能用一次 */}
-                {editPerms.canEditAll && (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="text-xs font-medium">
-                        🔑 Google 备用验证码
-                      </div>
-                      {parseGoogleBackupCodes(editForm.google_backup_codes)
-                        .length > 0 && (
-                        <span className="text-[10px] text-muted-foreground">
-                          已用 {editGoogleCodesUsed.length}/
-                          {
-                            parseGoogleBackupCodes(editForm.google_backup_codes)
-                              .length
-                          }{" "}
-                          · 点码复制 · 点「已用」标记
-                        </span>
-                      )}
-                    </div>
-                    <Textarea
-                      value={editForm.google_backup_codes}
-                      onChange={(e) => {
-                        // 手动改粘贴内容 = 换新码组，已用标记全部重置
-                        setEditGoogleCodesUsed([]);
-                        setEditForm((p) => ({
-                          ...p,
-                          google_backup_codes: e.target.value,
-                        }));
-                      }}
-                      rows={4}
-                      placeholder={
-                        "粘贴 Google 下发的完整备用验证码文本（自动提取 8 位码），每行一个也可\n例：\n1. 8086 8007    6. 4216 0716\n2. 3400 2648    7. 5642 9149"
-                      }
-                      className="font-mono text-xs"
-                    />
-                    {parseGoogleBackupCodes(editForm.google_backup_codes)
-                      .length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {parseGoogleBackupCodes(
-                          editForm.google_backup_codes,
-                        ).map((code, i) => {
-                          const used = editGoogleCodesUsed.includes(i + 1);
-                          return (
-                            <span
-                              key={`${code}-${i}`}
-                              className="inline-flex items-center gap-1.5 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
-                            >
-                              <button
-                                type="button"
-                                className={cn(
-                                  "cursor-pointer",
-                                  used
-                                    ? "text-muted-foreground line-through"
-                                    : "hover:text-primary",
-                                )}
-                                onClick={() => {
-                                  navigator.clipboard.writeText(code);
-                                  showSuccessToast(
-                                    `已复制 ${formatGoogleBackupCode(code)}`,
-                                  );
-                                }}
-                                title="点击复制"
-                              >
-                                {formatGoogleBackupCode(code)}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => toggleGoogleCodeUsed(i + 1)}
-                                className={cn(
-                                  "cursor-pointer text-[10px]",
-                                  used
-                                    ? "text-orange-500"
-                                    : "text-muted-foreground hover:text-orange-500",
-                                )}
-                                title={
-                                  used ? "标记为未使用" : "标记为已使用（消耗）"
-                                }
-                              >
-                                {used ? "已用" : "未用"}
-                              </button>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {/* 📇 Google 账号资料扩展字段（2026-12-08）：辅助/联系邮箱、辅助/两步验证电话、
-                    通行密钥、实名人/身份证；备用邮箱已在上方网格，不重复 */}
-                {editPerms.canEditAll && (
-                  <div className="space-y-2">
-                    <div className="text-xs font-semibold text-muted-foreground">
-                      📇 Google 账号资料
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      {GOOGLE_PROFILE_FIELDS.map((f) => (
-                        <div
-                          key={f.key}
-                          className={
-                            f.key === "passkey_keys"
-                              ? "col-span-2"
-                              : "space-y-1"
-                          }
-                        >
-                          <div className="text-xs font-medium">{f.label}</div>
+                    <span className="text-xs font-semibold text-muted-foreground">
+                      🔐 安全信息（2FA / 手机号 / 备用邮箱 / 备用码 / 谷歌资料 /
+                      支付）
+                    </span>
+                  </button>
+                  {!editSecurityFolded && (
+                    <>
+                      {editPerms.canEditAll && (
+                        <div className="space-y-1">
+                          <div className="text-xs font-medium">
+                            安全连接 (2FA,身份验证器)
+                          </div>
                           <Input
-                            type={f.type ?? "text"}
-                            value={editForm[f.key]}
+                            value={editForm.safe_link}
                             onChange={(e) =>
-                              setEditForm(
-                                (p) =>
-                                  ({
-                                    ...p,
-                                    [f.key]: e.target.value,
-                                  }) as typeof p,
-                              )
+                              setEditForm((p) => ({
+                                ...p,
+                                safe_link: e.target.value,
+                              }))
                             }
-                            placeholder={f.placeholder}
+                            placeholder="2FA 验证链接或身份验证器密钥"
+                            disabled={!editPerms.canEditAll}
+                            className={cn(
+                              !editPerms.canEditAll && "bg-muted opacity-70",
+                            )}
                           />
+                          <div className="text-[10px] text-muted-foreground">
+                            💡 粘贴完整 2FA
+                            链接，或直接填写身份验证器密钥也可以（保存后弹窗里自动算出动态验证码）
+                          </div>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {/* 💳 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，清空保存 = 删除 */}
-                {editPerms.canEditAll && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">
-                        💳 支付宝/AdSense 邮箱
-                      </div>
-                      <ComboWithHistoryInput
-                        type="email"
-                        value={editForm.adsense_email}
-                        onChange={(v) =>
-                          setEditForm((p) => {
-                            // 💳 选中历史邮箱后自动推荐配对的 Publisher ID（pub_id 为空才回填，不覆盖已填值）
-                            const paired = adsenseEmailPubMap.get(
-                              v.trim().toLowerCase(),
-                            );
-                            const next: typeof p = { ...p, adsense_email: v };
-                            if (paired && !p.adsense_pub_id.trim()) {
-                              next.adsense_pub_id = paired;
-                            }
-                            return next;
-                          })
-                        }
-                        options={adsenseEmailOptions}
-                        placeholder="用于结算的 AdSense 邮箱（清空 = 删除）"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">
-                        💳 AdSense Publisher ID
-                      </div>
-                      <ComboWithHistoryInput
-                        value={editForm.adsense_pub_id}
-                        onChange={(v) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            adsense_pub_id: v,
-                          }))
-                        }
-                        options={adsensePubIdOptions}
-                        placeholder="格式: pub-0000000000000000（清空 = 删除）"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">💳 绑定的贝宝</div>
-                      <Input
-                        type="email"
-                        value={editForm.paypal_email}
-                        onChange={(e) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            paypal_email: e.target.value,
-                          }))
-                        }
-                        placeholder="PayPal 邮箱（清空 = 删除）"
-                      />
-                    </div>
-                    <div />
-                  </div>
-                )}
-                {editPerms.canEditAll && editForm.platform === "paypal" && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">
-                        余额（US$，PayPal 自动抓取）
-                      </div>
-                      <Input
-                        inputMode="decimal"
-                        value={editForm.balance}
-                        onChange={(e) =>
-                          setEditForm((p) => ({
-                            ...p,
-                            balance: e.target.value,
-                          }))
-                        }
-                        placeholder="如 1118.50（留空则不修改余额）"
-                      />
-                      <div className="text-[10px] text-muted-foreground">
-                        {editDetail?.balance_scraped_at
-                          ? `最近自动抓取：${editDetail.balance_scraped_at}`
-                          : "启动该账号浏览器后自动抓取（受收益抓取开关控制）"}
-                      </div>
-                    </div>
-                    <div />
-                  </div>
-                )}
-                {editDetail && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium">归属人</div>
-                      {editPerms.canEditAll ? (
-                        <select
-                          value={editForm.owner_id || 0}
-                          onChange={(e) =>
-                            setEditForm((p) => ({
-                              ...p,
-                              owner_id: Number(e.target.value),
-                            }))
-                          }
-                          className="w-full rounded-md border bg-transparent px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
-                        >
-                          <option value={0}>未指定</option>
-                          {users.map((u) => (
-                            <option key={u.id} value={u.id}>
-                              {u.real_name || u.username || `用户${u.id}`}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <Input
-                          value={editDetail.owner_name || "-"}
-                          disabled
-                          className="bg-muted"
-                        />
                       )}
+                      {editPerms.canEditAll && (
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium">
+                              绑定手机号
+                            </div>
+                            <Input
+                              value={editForm.bind_phone}
+                              onChange={(e) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  bind_phone: e.target.value,
+                                }))
+                              }
+                              placeholder="手机号（13800000000）或短信链接"
+                              className={cn(
+                                !editPerms.canEditAll && "bg-muted opacity-70",
+                              )}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium">备用邮箱</div>
+                            <Input
+                              type="email"
+                              value={editForm.backup_email}
+                              onChange={(e) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  backup_email: e.target.value,
+                                }))
+                              }
+                              placeholder="备用邮箱地址"
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {/* 🔑 Google 备用验证码（2026-12-08）：粘贴原文自动提取 8 位码，
+                    点码复制、点「已用」标记消耗；每个码只能用一次 */}
+                      {editPerms.canEditAll && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <div className="text-xs font-medium">
+                              🔑 Google 备用验证码
+                            </div>
+                            {parseGoogleBackupCodes(
+                              editForm.google_backup_codes,
+                            ).length > 0 && (
+                              <span className="text-[10px] text-muted-foreground">
+                                已用 {editGoogleCodesUsed.length}/
+                                {
+                                  parseGoogleBackupCodes(
+                                    editForm.google_backup_codes,
+                                  ).length
+                                }{" "}
+                                · 点码复制 · 点「已用」标记
+                              </span>
+                            )}
+                          </div>
+                          <Textarea
+                            value={editForm.google_backup_codes}
+                            onChange={(e) => {
+                              // 手动改粘贴内容 = 换新码组，已用标记全部重置
+                              setEditGoogleCodesUsed([]);
+                              setEditForm((p) => ({
+                                ...p,
+                                google_backup_codes: e.target.value,
+                              }));
+                            }}
+                            rows={4}
+                            placeholder={
+                              "粘贴 Google 下发的完整备用验证码文本（自动提取 8 位码），每行一个也可\n例：\n1. 8086 8007    6. 4216 0716\n2. 3400 2648    7. 5642 9149"
+                            }
+                            className="font-mono text-xs"
+                          />
+                          {parseGoogleBackupCodes(editForm.google_backup_codes)
+                            .length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {parseGoogleBackupCodes(
+                                editForm.google_backup_codes,
+                              ).map((code, i) => {
+                                const used = editGoogleCodesUsed.includes(
+                                  i + 1,
+                                );
+                                return (
+                                  <span
+                                    key={`${code}-${i}`}
+                                    className="inline-flex items-center gap-1.5 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs"
+                                  >
+                                    <button
+                                      type="button"
+                                      className={cn(
+                                        "cursor-pointer",
+                                        used
+                                          ? "text-muted-foreground line-through"
+                                          : "hover:text-primary",
+                                      )}
+                                      onClick={() => {
+                                        navigator.clipboard.writeText(code);
+                                        showSuccessToast(
+                                          `已复制 ${formatGoogleBackupCode(code)}`,
+                                        );
+                                      }}
+                                      title="点击复制"
+                                    >
+                                      {formatGoogleBackupCode(code)}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        toggleGoogleCodeUsed(i + 1)
+                                      }
+                                      className={cn(
+                                        "cursor-pointer text-[10px]",
+                                        used
+                                          ? "text-orange-500"
+                                          : "text-muted-foreground hover:text-orange-500",
+                                      )}
+                                      title={
+                                        used
+                                          ? "标记为未使用"
+                                          : "标记为已使用（消耗）"
+                                      }
+                                    >
+                                      {used ? "已用" : "未用"}
+                                    </button>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {/* 📇 Google 账号资料扩展字段（2026-12-08）：辅助/联系邮箱、辅助/两步验证电话、
+                    通行密钥、实名人/身份证；备用邮箱已在上方网格，不重复 */}
+                      {editPerms.canEditAll && (
+                        <div className="space-y-2 rounded-md border border-dashed p-2.5">
+                          <button
+                            type="button"
+                            className="flex w-full items-center gap-1.5 text-left"
+                            onClick={() =>
+                              setEditGoogleProfileFolded((p) => !p)
+                            }
+                          >
+                            <LuChevronDown
+                              className={cn(
+                                "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                                editGoogleProfileFolded && "-rotate-90",
+                              )}
+                            />
+                            <span className="text-xs font-semibold text-muted-foreground">
+                              📇 Google 账号资料
+                            </span>
+                          </button>
+                          {!editGoogleProfileFolded && (
+                            <div className="grid grid-cols-2 gap-3">
+                              {GOOGLE_PROFILE_FIELDS.map((f) => (
+                                <div
+                                  key={f.key}
+                                  className={
+                                    f.key === "passkey_keys"
+                                      ? "col-span-2"
+                                      : "space-y-1"
+                                  }
+                                >
+                                  <div className="text-xs font-medium">
+                                    {f.label}
+                                  </div>
+                                  <Input
+                                    type={f.type ?? "text"}
+                                    value={editForm[f.key]}
+                                    onChange={(e) =>
+                                      setEditForm(
+                                        (p) =>
+                                          ({
+                                            ...p,
+                                            [f.key]: e.target.value,
+                                          }) as typeof p,
+                                      )
+                                    }
+                                    placeholder={f.placeholder}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {/* 💳 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，清空保存 = 删除 */}
+                      {editPerms.canEditAll && (
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium">
+                              💳 支付宝/AdSense 邮箱
+                            </div>
+                            <ComboWithHistoryInput
+                              type="email"
+                              value={editForm.adsense_email}
+                              onChange={(v) =>
+                                setEditForm((p) => {
+                                  // 💳 选中历史邮箱后自动推荐配对的 Publisher ID（pub_id 为空才回填，不覆盖已填值）
+                                  const paired = adsenseEmailPubMap.get(
+                                    v.trim().toLowerCase(),
+                                  );
+                                  const next: typeof p = {
+                                    ...p,
+                                    adsense_email: v,
+                                  };
+                                  if (paired && !p.adsense_pub_id.trim()) {
+                                    next.adsense_pub_id = paired;
+                                  }
+                                  return next;
+                                })
+                              }
+                              options={adsenseEmailOptions}
+                              placeholder="用于结算的 AdSense 邮箱（清空 = 删除）"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium">
+                              💳 AdSense Publisher ID
+                            </div>
+                            <ComboWithHistoryInput
+                              value={editForm.adsense_pub_id}
+                              onChange={(v) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  adsense_pub_id: v,
+                                }))
+                              }
+                              options={adsensePubIdOptions}
+                              placeholder="格式: pub-0000000000000000（清空 = 删除）"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs font-medium">
+                              💳 绑定的贝宝
+                            </div>
+                            <Input
+                              type="email"
+                              value={editForm.paypal_email}
+                              onChange={(e) =>
+                                setEditForm((p) => ({
+                                  ...p,
+                                  paypal_email: e.target.value,
+                                }))
+                              }
+                              placeholder="PayPal 邮箱（清空 = 删除）"
+                            />
+                          </div>
+                          <div />
+                        </div>
+                      )}
+                      {editPerms.canEditAll &&
+                        editForm.platform === "paypal" && (
+                          <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <div className="text-xs font-medium">
+                                余额（US$，PayPal 自动抓取）
+                              </div>
+                              <Input
+                                inputMode="decimal"
+                                value={editForm.balance}
+                                onChange={(e) =>
+                                  setEditForm((p) => ({
+                                    ...p,
+                                    balance: e.target.value,
+                                  }))
+                                }
+                                placeholder="如 1118.50（留空则不修改余额）"
+                              />
+                              <div className="text-[10px] text-muted-foreground">
+                                {editDetail?.balance_scraped_at
+                                  ? `最近自动抓取：${editDetail.balance_scraped_at}`
+                                  : "启动该账号浏览器后自动抓取（受收益抓取开关控制）"}
+                              </div>
+                            </div>
+                            <div />
+                          </div>
+                        )}
+                    </>
+                  )}
+                  {editDetail && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <div className="text-xs font-medium">归属人</div>
+                        {editPerms.canEditAll ? (
+                          <select
+                            value={editForm.owner_id || 0}
+                            onChange={(e) =>
+                              setEditForm((p) => ({
+                                ...p,
+                                owner_id: Number(e.target.value),
+                              }))
+                            }
+                            className="w-full rounded-md border bg-transparent px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            <option value={0}>未指定</option>
+                            {users.map((u) => (
+                              <option key={u.id} value={u.id}>
+                                {u.real_name || u.username || `用户${u.id}`}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <Input
+                            value={editDetail.owner_name || "-"}
+                            disabled
+                            className="bg-muted"
+                          />
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
 
               {/* 标签 */}
@@ -8902,109 +9036,7 @@ export function BwbrowserCloudAccountsDialog({
                 )}
               </div>
 
-              {/* 账号数据 */}
-              {editDetail && (
-                <div className="space-y-2 pt-2 border-t">
-                  <div className="text-xs font-semibold text-muted-foreground">
-                    账号数据
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">粉丝数</span>
-                      <span className="font-medium">
-                        {editDetail.followers?.toLocaleString() ?? 0}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">关注数</span>
-                      <span className="font-medium">
-                        {editDetail.likes?.toLocaleString() ?? 0}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">视频数</span>
-                      <span className="font-medium">
-                        {editDetail.video_count?.toLocaleString() ?? 0}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">总播放</span>
-                      <span className="font-medium">
-                        {editDetail.total_views?.toLocaleString() ?? 0}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 更多信息 */}
-              {editDetail && (
-                <div className="space-y-2 pt-2 border-t">
-                  <div className="text-xs font-semibold text-muted-foreground">
-                    更多信息
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">环境绑定</span>
-                      <span
-                        className={cn(
-                          editDetail.env_uuid
-                            ? "text-success"
-                            : "text-muted-foreground",
-                        )}
-                      >
-                        {editDetail.env_uuid ? "已绑定" : "未绑定"}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">可见性</span>
-                      <span>{editDetail.visibility || "-"}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">认证</span>
-                      <span
-                        className={cn(
-                          editDetail.verified
-                            ? "text-success"
-                            : "text-muted-foreground",
-                        )}
-                      >
-                        {editDetail.verified ? "已认证" : "未认证"}
-                      </span>
-                    </div>
-                    <div className="col-span-2 flex justify-between">
-                      <span className="text-muted-foreground">Cookie 更新</span>
-                      <span>
-                        {editDetail.cookie_updated_at
-                          ? new Date(
-                              editDetail.cookie_updated_at,
-                            ).toLocaleString()
-                          : "-"}
-                      </span>
-                    </div>
-                    <div className="col-span-2 flex justify-between">
-                      <span className="text-muted-foreground">指纹更新</span>
-                      <span>
-                        {editDetail.fingerprint_updated_at
-                          ? new Date(
-                              editDetail.fingerprint_updated_at,
-                            ).toLocaleString()
-                          : "-"}
-                      </span>
-                    </div>
-                    <div className="col-span-2 flex justify-between">
-                      <span className="text-muted-foreground">创建时间</span>
-                      <span>
-                        {editDetail.created_at
-                          ? new Date(
-                              Number(editDetail.created_at) * 1000,
-                            ).toLocaleString()
-                          : "-"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
+              {/* 账号数据/更多信息区已移除（2026-12-10 用户要求，纯展示无编辑功能） */}
             </>
           )}
         </div>
@@ -9645,8 +9677,8 @@ export function BwbrowserCloudAccountsDialog({
                     className="h-8 w-full justify-between px-3 text-xs font-normal"
                   >
                     <span className="truncate">
-                      {PLATFORM_LABELS[addForm.platform] ??
-                        remotePlatformLabels[addForm.platform] ??
+                      {remotePlatformLabels[addForm.platform] ??
+                        PLATFORM_LABELS[addForm.platform] ??
                         addForm.platform ??
                         "选择平台"}
                     </span>
@@ -9662,10 +9694,13 @@ export function BwbrowserCloudAccountsDialog({
                     <CommandList>
                       <CommandEmpty>未找到平台</CommandEmpty>
                       <CommandGroup>
-                        {Object.entries({
-                          ...PLATFORM_LABELS,
-                          ...remotePlatformLabels,
-                        })
+                        {Object.entries(
+                          // 平台列表以服务端 platform_config.json 动态映射为准（2026-12-10，
+                          // 与网页后台账号管理一致）；服务端拉取失败时退回本地写死表兜底
+                          Object.keys(remotePlatformLabels).length > 0
+                            ? remotePlatformLabels
+                            : PLATFORM_LABELS,
+                        )
                           .sort((a, b) =>
                             zhCollator.compare(String(a[1]), String(b[1])),
                           )

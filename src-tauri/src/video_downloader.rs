@@ -1331,11 +1331,11 @@ impl VideoDownloader {
             task_url,
             if is_youtube {
               match attempt {
-                1 => "web+mweb",
-                2 => "web",
-                3 => "mweb",
-                4 => "tv",
-                5 => "web_embedded",
+                1 => "mweb",
+                2 => "web_embedded",
+                3 => "tv",
+                4 => "web+mweb",
+                5 => "web",
                 _ => "默认",
               }
             } else {
@@ -1653,7 +1653,12 @@ impl VideoDownloader {
         Some(mut e) => {
           // 如果自动刷新 cookie 重试过还是失败，加上提示
           if cookie_refreshed {
-            let hint = if is_youtube {
+            let lower_err = e.to_lowercase();
+            let hint = if lower_err.contains("requested format is not available") {
+              // 2026-12-11：该错误多为 Cookie 会话被 YouTube 降级（空格式集），
+              // 提示换源而不是误导用户「没登录」
+              "该 Cookie 会话已被 YouTube 限制（格式被撤下）：换一个已登录的账号窗口再试，或让当前账号重新登录刷新会话".to_string()
+            } else if is_youtube {
               "请确认浏览器已登录 YouTube".to_string()
             } else {
               "网页源需要登录：请在该 Cookie 源账号的浏览器里重新登录视频来源网站后再试".to_string()
@@ -2190,17 +2195,21 @@ async fn run_single_download_inner<R: Runtime>(
     args.push("Origin:https://www.youtube.com".to_string());
 
     // attempt 0: 默认（不传 player_client，让 yt-dlp 自己选）
-    // attempt 1: web + mweb
-    // attempt 2: web
-    // attempt 3: mweb
-    // attempt 4: tv
-    // attempt 5: web_embedded
+    // 2026-12-11 实测（yt-dlp 2026.12.06，带登录 Cookie）：
+    //   mweb ✓ / web_embedded ✓ / tv 时好时坏（报「页面需刷新」）/ web、web+mweb
+    //   触发 yt-dlp 内部 bug（new_player_ytcfg）→ 把实测能出的 client 放前面，
+    //   必挂的 web 系列放最后兜底
+    // attempt 1: mweb
+    // attempt 2: web_embedded
+    // attempt 3: tv
+    // attempt 4: web + mweb
+    // attempt 5: web
     let player_clients = match attempt {
-      1 => "web,mweb",
-      2 => "web",
-      3 => "mweb",
-      4 => "tv",
-      5 => "web_embedded",
+      1 => "mweb",
+      2 => "web_embedded",
+      3 => "tv",
+      4 => "web,mweb",
+      5 => "web",
       _ => "",
     };
     if !player_clients.is_empty() {
@@ -3302,6 +3311,13 @@ fn is_cookie_error(error_msg: &str) -> bool {
     || lower.contains("consent")
     || lower.contains("age verification")
     || lower.contains("unable to extract")
+    // 2026-12-11 实测补充：带登录 Cookie 时 YouTube 对被降级/风控的会话
+    // 常返回空格式集（只给需要 PO Token 的流）→ 同一份 Cookie 换 client
+    // 硬试无意义，应归为 Cookie 类错误触发刷新 Cookie / 共享池换源重试
+    || lower.contains("requested format is not available")
+    // yt-dlp(2026.12.06) web client 登录态内部 bug（new_player_ytcfg 未定义），
+    // 同会话下换 client 或换 Cookie 源都可能救回
+    || lower.contains("new_player_ytcfg")
 }
 
 /// 判断是否为 401 鉴权错误：网页源需要登录态（Cookie 源账号在源站的

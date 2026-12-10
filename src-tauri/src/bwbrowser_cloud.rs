@@ -10788,11 +10788,27 @@ async fn prefetch_cloud_cookies(
         .await
         {
           Ok(Some((crate::cookie_health::HealthStatus::Expired, msg))) => {
-            log_bwbrowser(
-              "inject_cookies",
-              &format!("⚠ 预取：云端 Cookie 探测已失效（{}），不注入", msg),
-            );
-            cloud_probe_expired = true;
+            // CookieMismatch 不否决注入（2026-12-10 Mobile Dtac_1292）：
+            // 手动登录刚回传的 365 分活 cookie 也被过渡态 mismatch 误杀，
+            // 导致「云端明明有活 cookie 却不注入」。mismatch 是模糊信号
+            // （真死会话与登录后会话建立过渡态都报它），这里只否决明确
+            // 未登录信号（session cookies missing 等）；注入后由等待循环
+            // 的 URL 铁证复核裁决 —— 活 cookie 命中频道即确认登录并回传，
+            // 死 cookie 落登录页等手动登录，无死循环风险。
+            if msg.contains("Cookie mismatch") {
+              log_bwbrowser(
+                "inject_cookies",
+                &format!(
+                  "预取：云端 Cookie 探测报 Cookie mismatch（模糊信号，不否决注入，注入后由 URL 铁证裁决）: {msg}"
+                ),
+              );
+            } else {
+              log_bwbrowser(
+                "inject_cookies",
+                &format!("⚠ 预取：云端 Cookie 探测已失效（{msg}），不注入"),
+              );
+              cloud_probe_expired = true;
+            }
           }
           Ok(Some((verdict, msg))) => {
             log_bwbrowser(
@@ -11218,14 +11234,27 @@ async fn inject_cloud_cookies_after_launch(
         .await
         {
           Ok(Some((crate::cookie_health::HealthStatus::Expired, msg))) => {
-            log_bwbrowser(
-              "inject_cookies",
-              &format!(
-                "⚠ 云端 Cookie HTTP 探测已失效（{}），跳过注入，会话需重新登录",
-                msg
-              ),
-            );
-            should_inject = false;
+            // CookieMismatch 不否决注入（2026-12-10 Mobile Dtac_1292，与预取
+            // 路径同规则）：手动登录刚回传的活 cookie 也会被过渡态 mismatch
+            // 误杀（365 分确定登录=true 却「跳过注入，会话需重新登录」）。
+            // mismatch 是模糊信号，只否决明确未登录信号；注入后由等待循环
+            // 的 URL 铁证复核裁决，无死循环风险。
+            if msg.contains("Cookie mismatch") {
+              log_bwbrowser(
+                "inject_cookies",
+                &format!(
+                  "云端 Cookie HTTP 探测报 Cookie mismatch（模糊信号，不否决注入，注入后由 URL 铁证裁决）: {msg}"
+                ),
+              );
+            } else {
+              log_bwbrowser(
+                "inject_cookies",
+                &format!(
+                  "⚠ 云端 Cookie HTTP 探测已失效（{msg}），跳过注入，会话需重新登录"
+                ),
+              );
+              should_inject = false;
+            }
           }
           Ok(Some((verdict, msg))) => {
             log_bwbrowser(
@@ -11378,6 +11407,14 @@ async fn inject_cloud_cookies_after_launch(
   // 正在登录的正常状态，不触发放弃。
   const MAX_DEAD_PROBES: u32 = 3;
   let mut dead_probe_count: u32 = 0;
+  // CookieMismatch 豁免计数（2026-12-10）：手动登录刚完成时 Google 新会话仍在
+  // 服务间建立，探针会短暂撞上 /CookieMismatch 重定向（BallerArchive_313：
+  // 评分 378 确定登录=true、页面亲证 LOGGED_IN=true，却因 3 次探针 mismatch
+  // 在 12 秒内被放弃回传）。本地评分铁证在手时豁免不计死亡；豁免有上限
+  // （×3s ≈ 3 分钟），真正的死会话（注入死 cookie 后持续 mismatch）不会
+  // 永久空转，超限后按死亡处理。
+  const MAX_MISMATCH_FREE: u32 = 60;
+  let mut mismatch_free_count: u32 = 0;
 
   loop {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -11466,6 +11503,32 @@ async fn inject_cloud_cookies_after_launch(
         // expected state; bailing out after ~10 seconds here was exactly
         // the "first manual login never uploads" bug.
         if score.definite_logged_in {
+          // CookieMismatch 豁免：评分铁证在手时，mismatch 是登录后过渡态的
+          // 常见探针结论（见上方 MAX_MISMATCH_FREE 注释），不计死亡次数；
+          // 豁免超限（≈3 分钟仍持续 mismatch）则视为真死会话，按死亡处理。
+          // 铁证回传本体在 cookie_health::gate_youtube_probe_with_cdp 的
+          // CookieMismatch URL 复核（2026-12-10 用户定案：铁证=网址+频道ID），
+          // URL 命中频道时探针直接翻 Valid 落穿到下方回传段，无需等豁免。
+          if msg.contains("Cookie mismatch") && mismatch_free_count < MAX_MISMATCH_FREE {
+            mismatch_free_count += 1;
+            log_bwbrowser(
+              "inject_cookies",
+              &format!(
+                "健康检查报 Cookie mismatch 但本地评分 {} 分确定登录=true（过渡态，URL 复核未命中频道），豁免不计死亡（{}/{}），继续等待",
+                score.total, mismatch_free_count, MAX_MISMATCH_FREE
+              ),
+            );
+            continue;
+          }
+          if msg.contains("Cookie mismatch") {
+            log_bwbrowser(
+              "inject_cookies",
+              &format!(
+                "Cookie mismatch 持续超 {MAX_MISMATCH_FREE} 轮（≈{} 分钟）且评分铁证未让探针通过，按死会话处理",
+                MAX_MISMATCH_FREE * 3 / 60
+              ),
+            );
+          }
           dead_probe_count += 1;
           log_bwbrowser(
             "inject_cookies",
@@ -11484,6 +11547,7 @@ async fn inject_cloud_cookies_after_launch(
           if dead_probe_count >= MAX_DEAD_PROBES {
             break;
           }
+          continue;
         } else {
           log_bwbrowser(
             "inject_cookies",
@@ -11492,8 +11556,8 @@ async fn inject_cloud_cookies_after_launch(
               verdict, msg
             ),
           );
+          continue;
         }
-        continue;
       }
       Some(Ok(None)) => {
         log_bwbrowser(

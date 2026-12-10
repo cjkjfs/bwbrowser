@@ -1413,15 +1413,19 @@ async fn run_network_probe(
   // Check for redirect to login.
   if (300..399).contains(&status) {
     let loc_lower = location.to_lowercase();
-    // Google shows /CookieMismatch when a stored session cookie disagrees
-    // with the current device, but the session itself is often still alive
-    // on the account side. Judging it expired would burn a working cookie
-    // and block the push-back, so treat it as valid and let the caller
-    // upload the current cookies to the cloud.
+    // Google shows /CookieMismatch when the stored session cookies are
+    // rejected outright — the session cannot be established (stale/revoked
+    // cookies; cookie_sync.rs documents the same: injecting stale Google
+    // auth cookies causes accounts.google.com/CookieMismatch). The old
+    // "treat as valid" branch here kept dead cloud cookies looping forever:
+    // inject → page lands on signin → Expired → re-inject (barlup
+    // Provence_1784, 2026-12-09; same root cause as the 2026-12-01 loop).
+    // Judge it Expired so the cloud-injection path skips and the autofill
+    // login flow takes over instead of refreshing endlessly.
     if loc_lower.contains("cookiemismatch") {
       return (
-        HealthStatus::Valid,
-        "Cookie mismatch page detected; treating session as valid".to_string(),
+        HealthStatus::Expired,
+        "Cookie mismatch page detected (session cookies rejected)".to_string(),
       );
     }
     if rule
@@ -2055,6 +2059,31 @@ pub async fn gate_youtube_probe_with_cdp(
   }
   let (status, msg) = verdict?;
   if status != HealthStatus::Valid {
+    // CookieMismatch 专项 URL 复核（2026-12-10 用户定案：铁证=网址+频道ID）：
+    // 手动登录刚完成时 Google 新会话仍在服务间建立，HTTP 探针会短暂撞上
+    // /CookieMismatch 被判 Expired（BallerArchive_313 / Mobile Dtac_1292：
+    // 评分 371 铁证在手、页面亲证 LOGGED_IN=true，却因探针 mismatch 12 秒内
+    // 被放弃回传）。此时跑 URL 重定向探针——302 落 /channel/UCxxx 命中频道
+    // ID 即登录铁证，推翻 Expired 判 Valid，等待循环落穿到回传段直接回传；
+    // 落到 Google 登录页或不可判定则维持原 Expired（死会话防线不变）。
+    if msg.contains("Cookie mismatch") {
+      return match probe_youtube_login_via_page_urls(profile).await {
+        YoutubeRedirectProbe::LoggedIn(cid) => {
+          crate::bwbrowser_cloud::log_bwbrowser(
+            "inject_cookies",
+            &format!(
+              "URL 重定向探针命中频道 {cid}（登录铁证），推翻 CookieMismatch 的 Expired，回传放行: {msg}"
+            ),
+          );
+          Some((
+            HealthStatus::Valid,
+            format!("{msg}；URL探针命中频道 {cid}，CookieMismatch 被铁证推翻"),
+          ))
+        }
+        YoutubeRedirectProbe::NotLoggedIn => Some((status, msg)),
+        YoutubeRedirectProbe::Unknown => Some((status, msg)),
+      };
+    }
     return Some((status, msg));
   }
   match youtube_logged_in_via_cdp(profile).await {

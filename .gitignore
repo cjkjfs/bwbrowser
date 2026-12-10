@@ -136,3 +136,6 @@ test-output.txt
 
 # Windows reserved device-name file accidentally created (cannot delete via normal APIs)
 /nul
+
+# WorkBuddy host runtime temp artifacts (never tracked)
+/.workbuddy/tmp/
