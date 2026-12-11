@@ -2194,6 +2194,14 @@ async fn run_single_download_inner<R: Runtime>(
     args.push("--add-header".to_string());
     args.push("Origin:https://www.youtube.com".to_string());
 
+    // n-challenge JS 运行时（QuickJS）：显式传路径，不依赖用户机 PATH 里有没有
+    // deno/node（用户机不可能装）。缺失时 challenge 解不了 → 只返回图片格式 →
+    //「Requested format is not available」（2026-12-11 用户机日志定位的根因）。
+    if let Some((rt, rp)) = ensure_js_runtime(app).await {
+      args.push("--js-runtimes".to_string());
+      args.push(format!("{rt}:{}", rp.display()));
+    }
+
     // attempt 0: 默认（不传 player_client，让 yt-dlp 自己选）
     // 2026-12-11 实测（yt-dlp 2026.12.06，带登录 Cookie）：
     //   mweb ✓ / web_embedded ✓ / tv 时好时坏（报「页面需刷新」）/ web、web+mweb
@@ -3457,6 +3465,14 @@ pub async fn download_audio_for_asr<R: Runtime>(
     if let Some(proxy_url) = effective_proxy_url(&settings, cookie_provider).await {
       common.push("--proxy".to_string());
       common.push(proxy_url);
+    }
+  }
+
+  // YouTube n-challenge JS 运行时（QuickJS），与视频下载路径同规则
+  if url.contains("youtube.com") || url.contains("youtu.be") {
+    if let Some((rt, rp)) = ensure_js_runtime(app).await {
+      common.push("--js-runtimes".to_string());
+      common.push(format!("{rt}:{}", rp.display()));
     }
   }
 
@@ -6409,6 +6425,109 @@ fn ffmpeg_download_url() -> &'static str {
   #[cfg(target_os = "linux")]
   {
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+  }
+}
+
+/// QuickJS（quickjs-ng）可执行文件名 —— yt-dlp EJS n-challenge 的 JS 运行时。
+/// 仅 1-2MB 单文件，用户零安装（程序自动备好），比 deno（约 100MB）轻得多。
+/// 2026-12-11 实测：--no-js-runtimes --js-runtimes quickjs:<path> 单独用它
+/// 完整解出 n-challenge（136+251 解析成功）。
+fn quickjs_filename() -> &'static str {
+  #[cfg(target_os = "windows")]
+  {
+    "qjs.exe"
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    "qjs"
+  }
+}
+
+/// QuickJS 下载 URL（按平台，quickjs-ng 官方 releases 原生单文件二进制，
+/// 与 ffmpeg 同走 GitHub，不新增托管面）。
+fn quickjs_download_url() -> &'static str {
+  #[cfg(target_os = "windows")]
+  {
+    "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe"
+  }
+  #[cfg(target_os = "macos")]
+  {
+    #[cfg(target_arch = "aarch64")]
+    {
+      "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-darwin-arm64"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+      "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-darwin-x86_64"
+    }
+  }
+  #[cfg(target_os = "linux")]
+  {
+    #[cfg(target_arch = "aarch64")]
+    {
+      "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-aarch64"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+      "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-x86_64"
+    }
+  }
+}
+
+/// 确保 QuickJS（yt-dlp n-challenge 的 JS 运行时）就绪。
+/// 2026-12-11 用户机日志实锤：没有 JS 运行时时 YouTube 的 n challenge
+/// 解不了 →「Only images are available」→「Requested format is not available」，
+/// 换多好的 Cookie 都没用。用户机不可能装 node/deno，程序自己备好 qjs。
+/// 返回 (运行时名, 路径)，传给 yt-dlp --js-runtimes。
+/// 注意：本机已装 deno/node 的环境不受影响——它们默认启用且优先级更高，
+/// 这里显式补 quickjs 只为没有运行时的机器兜底。
+/// 失败不阻塞下载（退回旧行为，由日志告警）。
+async fn ensure_js_runtime<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<(String, PathBuf)> {
+  let dir = tools_dir();
+  let qjs_path = dir.join(quickjs_filename());
+  if qjs_path.exists() {
+    return Some(("quickjs".to_string(), qjs_path));
+  }
+  let dl = get_downloader();
+  if !dl.begin_tool_download("quickjs").await {
+    log::info!("[video_download] quickjs 已在下载中，跳过");
+    return None;
+  }
+  let result = ensure_quickjs_inner(app, &dir, &qjs_path).await;
+  dl.end_tool_download("quickjs").await;
+  result
+}
+
+async fn ensure_quickjs_inner<R: Runtime>(
+  app: &tauri::AppHandle<R>,
+  _dir: &std::path::Path,
+  qjs_path: &std::path::Path,
+) -> Option<(String, PathBuf)> {
+  let url = quickjs_download_url();
+  let target = qjs_path.to_path_buf();
+  log::info!("[video_download] 下载 QuickJS（yt-dlp n-challenge JS 运行时，约 2MB）...");
+  // quickjs-ng 的 release 资产是原生二进制本体（非压缩包），直接下载落位
+  if let Err(e) = download_file_with_progress(url, &target, app, "quickjs").await {
+    log::warn!(
+      "[video_download] QuickJS 下载失败（{e}），本次跳过（n-challenge 将无法求解，YouTube 可能只返回图片格式）"
+    );
+    let _ = std::fs::remove_file(&target);
+    return None;
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+  }
+  if qjs_path.exists() {
+    log::info!("[video_download] QuickJS 就绪: {}", qjs_path.display());
+    Some(("quickjs".to_string(), qjs_path.to_path_buf()))
+  } else {
+    log::warn!(
+      "[video_download] QuickJS 下载后未找到 {}，本次跳过",
+      qjs_path.display()
+    );
+    None
   }
 }
 
