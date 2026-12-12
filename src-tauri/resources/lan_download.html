@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>视频下载站</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --card2: #273449; --border: #334155;
+    --text: #e2e8f0; --dim: #94a3b8; --accent: #3b82f6; --ok: #22c55e;
+    --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center; padding: 24px 16px;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 20px; text-align: center; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; width: 100%; max-width: 860px; margin-bottom: 16px;
+  }
+  textarea {
+    width: 100%; height: 90px; background: var(--card2); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); padding: 10px; font-size: 14px; resize: vertical;
+  }
+  textarea:focus, input:focus { outline: none; border-color: var(--accent); }
+  .row { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+  button {
+    background: var(--accent); color: #fff; border: none; border-radius: 8px;
+    padding: 9px 18px; font-size: 14px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { opacity: 0.88; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.ghost { background: var(--card2); color: var(--dim); padding: 6px 12px; font-size: 13px; }
+  button.danger { background: transparent; color: var(--err); border: 1px solid var(--err); padding: 5px 10px; font-size: 12px; }
+  button.warn { background: transparent; color: var(--warn); border: 1px solid var(--warn); padding: 5px 10px; font-size: 12px; }
+  .stats { color: var(--dim); font-size: 13px; }
+  .toast {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+    background: var(--card2); border: 1px solid var(--border); padding: 10px 18px;
+    border-radius: 8px; font-size: 14px; display: none; z-index: 99;
+  }
+  .task { border-top: 1px solid var(--border); padding: 12px 4px; }
+  .task:first-child { border-top: none; }
+  .t-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .t-title { font-size: 14px; font-weight: 600; word-break: break-all; flex: 1; min-width: 200px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
+  .b-wait { background: #334155; color: var(--dim); }
+  .b-dl { background: #1d4ed8; color: #dbeafe; }
+  .b-done { background: #14532d; color: #bbf7d0; }
+  .b-err { background: #7f1d1d; color: #fecaca; }
+  .b-pause { background: #78350f; color: #fde68a; }
+  .b-cancel { background: #3f3f46; color: #d4d4d8; }
+  .b-lan { background: #4c1d95; color: #ddd6fe; }
+  .t-url { color: var(--dim); font-size: 12px; margin-top: 4px; word-break: break-all; }
+  .t-err { color: var(--err); font-size: 12px; margin-top: 4px; }
+  .bar-wrap { background: var(--card2); border-radius: 6px; height: 8px; margin-top: 8px; overflow: hidden; }
+  .bar { height: 100%; background: var(--accent); border-radius: 6px; transition: width .4s; }
+  .bar.done { background: var(--ok); }
+  .t-meta { display: flex; justify-content: space-between; color: var(--dim); font-size: 12px; margin-top: 6px; flex-wrap: wrap; gap: 6px; }
+  .t-actions { display: flex; gap: 6px; margin-top: 8px; }
+  .dl {
+    display: inline-block; background: var(--ok); color: #052e16; text-decoration: none;
+    border-radius: 8px; padding: 6px 14px; font-size: 13px; font-weight: 600;
+  }
+  a.dl:hover, span.dl:hover { opacity: 0.88; }
+  span.dl { cursor: pointer; }
+  span.saved {
+    display: inline-block; background: #14532d; color: #bbf7d0;
+    border-radius: 8px; padding: 6px 14px; font-size: 13px; font-weight: 600;
+    cursor: default; white-space: nowrap;
+  }
+  .empty { text-align: center; color: var(--dim); padding: 30px 0; font-size: 14px; }
+  .tip { color: var(--dim); font-size: 12px; margin-top: 8px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<h1>视频下载站</h1>
+<div class="sub">粘贴视频链接，由主机下载完成后点「保存到我的电脑」，文件自动存入你浏览器的下载位置</div>
+<div class="card">
+  <textarea id="urlBox" placeholder="每行一个视频链接，可粘贴多行批量提交&#10;支持 YouTube / TikTok / 抖音 / B站 / 分享链接等"></textarea>
+  <div class="row">
+    <button id="submitBtn" onclick="submitUrls()">提交下载</button>
+    <button class="ghost" id="saveAllBtn" onclick="saveAll()">⬇ 保存全部未保存</button>
+    <button class="ghost" onclick="document.getElementById('urlBox').value=''">清空</button>
+    <span class="stats" id="stats"></span>
+  </div>
+</div>
+<div class="card" id="taskCard">
+  <div id="taskList"><div class="empty">暂无任务</div></div>
+  <div class="tip">💡 保存说明：点「保存到我的电脑」文件自动存到浏览器设置的下载位置（不弹选择框），按钮转为「✓ 已保存」；多个文件可用顶部「保存全部未保存」一键批量保存（浏览器首次会询问允许下载多个文件，选允许即可）。想存到桌面：浏览器 → 设置 → 下载 → 位置改为桌面，并关闭「每次下载前询问保存位置」。</div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+let pollTimer = null;
+let currentTasks = [];
+// 已保存的任务 id（localStorage 持久，刷新/重开页面不丢）
+const SAVED_KEY = "lan_dl_saved";
+let savedIds = new Set(JSON.parse(localStorage.getItem(SAVED_KEY) || "[]"));
+function persistSaved() {
+  localStorage.setItem(SAVED_KEY, JSON.stringify([...savedIds]));
+}
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => (t.style.display = "none"), 2600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("请求失败 " + res.status));
+  return data;
+}
+
+async function submitUrls() {
+  const box = document.getElementById("urlBox");
+  const lines = box.value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (!lines.length) { showToast("请先粘贴视频链接"); return; }
+  const btn = document.getElementById("submitBtn");
+  btn.disabled = true; btn.textContent = "提交中...";
+  try {
+    const data = await api("/api/download", { method: "POST", body: JSON.stringify({ urls: lines }) });
+    const ok = data.results.filter(r => r.task_id).length;
+    const bad = data.results.filter(r => r.error);
+    showToast(`已提交 ${ok} 个任务${bad.length ? `，${bad.length} 个链接无效` : ""}`);
+    if (bad.length) {
+      console.warn("无效链接:", bad.map(b => `${b.url}: ${b.error}`));
+      showToast(`已提交 ${ok} 个任务；无效: ${bad.slice(0, 2).map(b => b.url.slice(0, 40)).join(" / ")}${bad.length > 2 ? " ..." : ""}`);
+    }
+    box.value = "";
+    refreshTasks();
+  } catch (e) { showToast(e.message); }
+  btn.disabled = false; btn.textContent = "提交下载";
+}
+
+// 触发浏览器下载（同源 + download 属性：不弹另存为，自动存入浏览器下载位置）
+function triggerDownload(id) {
+  const a = document.createElement("a");
+  a.href = `/api/file/${id}`;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function markSaved(id) {
+  savedIds.add(id);
+  persistSaved();
+}
+
+// 单个保存：按钮点击后立即转为「已保存」
+function saveOne(id) {
+  markSaved(id);
+  triggerDownload(id);
+  refreshTasks();
+}
+
+// 批量保存：逐个触发（间隔给浏览器消化时间），全部标记已保存
+async function saveAll() {
+  const pending = currentTasks.filter(
+    t => t.status === "completed" && t.filename && !savedIds.has(t.id)
+  );
+  if (!pending.length) { showToast("没有未保存的已完成文件"); return; }
+  const btn = document.getElementById("saveAllBtn");
+  btn.disabled = true; btn.textContent = `保存中 0/${pending.length}`;
+  showToast(`开始保存 ${pending.length} 个文件（浏览器可能询问「允许下载多个文件」，选允许）`);
+  let done = 0;
+  for (const t of pending) {
+    triggerDownload(t.id);
+    markSaved(t.id);
+    done++;
+    btn.textContent = `保存中 ${done}/${pending.length}`;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  btn.disabled = false; btn.textContent = "⬇ 保存全部未保存";
+  showToast(`已保存 ${done} 个文件，请到浏览器下载记录查看`);
+  refreshTasks();
+}
+
+const STATUS_MAP = {
+  waiting: ["排队中", "b-wait"], downloading: ["下载中", "b-dl"],
+  paused: ["已暂停", "b-pause"], completed: ["已完成", "b-done"],
+  error: ["失败", "b-err"], cancelled: ["已取消", "b-cancel"],
+};
+function fmtSize(b) {
+  if (!b) return "";
+  const units = ["B", "KB", "MB", "GB"];
+  let v = b, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + " " + units[i];
+}
+
+async function refreshTasks() {
+  let tasks;
+  try { tasks = (await api("/api/tasks")).tasks; }
+  catch (e) { showToast(e.message); return; }
+  currentTasks = tasks;
+  // 清理已删除任务的保存记录（避免集合无限膨胀）
+  savedIds = new Set([...savedIds].filter(id => tasks.some(t => t.id === id)));
+  persistSaved();
+  const savedCount = tasks.filter(t => t.status === "completed" && savedIds.has(t.id)).length;
+  const pendingCount = tasks.filter(t => t.status === "completed" && t.filename && !savedIds.has(t.id)).length;
+  const saveAllBtn = document.getElementById("saveAllBtn");
+  if (saveAllBtn && !(saveAllBtn.disabled && saveAllBtn.textContent.startsWith("保存中"))) {
+    saveAllBtn.disabled = pendingCount === 0;
+    saveAllBtn.textContent = pendingCount
+      ? `⬇ 保存全部未保存 (${pendingCount})`
+      : "✓ 全部已保存";
+  }
+  const list = document.getElementById("taskList");
+  if (!tasks.length) { list.innerHTML = '<div class="empty">暂无任务</div>'; return; }
+  const lanCount = tasks.filter(t => t.source === "lan").length;
+  const active = tasks.filter(t => ["waiting", "downloading"].includes(t.status)).length;
+  document.getElementById("stats").textContent = `${tasks.length} 个任务（局域网提交 ${lanCount}）· 进行中 ${active} · 已保存 ${savedCount}`;
+  list.innerHTML = tasks.map(t => {
+    const [label, cls] = STATUS_MAP[t.status] || [t.status, "b-wait"];
+    const prog = Math.min(100, Math.max(0, t.progress || 0));
+    const meta = [];
+    if (t.speed_text) meta.push(t.speed_text);
+    if (t.downloaded) meta.push(fmtSize(t.downloaded) + (t.total ? " / " + fmtSize(t.total) : ""));
+    if (t.resolution) meta.push(t.resolution);
+    if (t.upload_date) meta.push(t.upload_date);
+    const isLan = t.source === "lan";
+    const canOp = ["waiting", "downloading", "paused"].includes(t.status);
+    const canRetry = ["error", "cancelled", "paused"].includes(t.status);
+    let actions = "";
+    if (canOp) actions += `<button class="warn" onclick="taskOp('${t.id}','cancel')">取消</button>`;
+    if (canRetry) actions += `<button class="warn" onclick="taskOp('${t.id}','retry')">重试</button>`;
+    actions += `<button class="danger" onclick="taskOp('${t.id}','delete')">删除</button>`;
+    // 已保存过的显示绿色「✓ 已保存」；未保存的是可点击的保存按钮
+    const isSaved = savedIds.has(t.id);
+    const fileLink = t.status === "completed" && t.filename
+      ? isSaved
+        ? `<span class="saved">✓ 已保存</span>`
+        : `<span class="dl" role="button" title="点击保存到浏览器下载位置" onclick="saveOne('${t.id}')">⬇ 保存到我的电脑</span>`
+      : "";
+    return `<div class="task">
+      <div class="t-head">
+        <span class="t-title">${escapeHtml(t.title || t.filename || t.url)}</span>
+        ${isLan ? '<span class="badge b-lan">局域网</span>' : ""}
+        <span class="badge ${cls}">${label}</span>
+      </div>
+      ${t.title ? `<div class="t-url">${escapeHtml(t.url)}</div>` : ""}
+      ${t.error_msg ? `<div class="t-err">✗ ${escapeHtml(t.error_msg)}</div>` : (t.status_text && t.status !== "completed" ? `<div class="t-url">${escapeHtml(t.status_text)}</div>` : "")}
+      ${["downloading", "paused", "completed"].includes(t.status) ? `<div class="bar-wrap"><div class="bar ${t.status === "completed" ? "done" : ""}" style="width:${prog}%"></div></div>` : ""}
+      <div class="t-meta"><span>${meta.join(" · ")}</span></div>
+      <div class="t-actions">${fileLink}${actions}</div>
+    </div>`;
+  }).join("");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function taskOp(id, op) {
+  try {
+    await api(`/api/task/${id}/${op}`, { method: "POST" });
+    showToast(op === "delete" ? "已删除" : op === "cancel" ? "已取消" : "已重新排队");
+    refreshTasks();
+  } catch (e) { showToast(e.message); }
+}
+
+refreshTasks().catch(() => {});
+pollTimer = setInterval(refreshTasks, 2000);
+</script>
+</body>
+</html>

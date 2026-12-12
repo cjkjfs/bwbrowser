@@ -146,6 +146,7 @@ mod cookie_sync;
 pub mod events;
 mod full_cookie_sync;
 mod history_sync;
+mod lan_download_server;
 mod login_autofill;
 #[cfg(all(target_os = "macos", feature = "coreml"))]
 mod macos_link_stub;
@@ -3804,6 +3805,18 @@ pub fn run_with_builder(
         if settings.auto_paste_download {
           dl.start_clipboard_monitor(app_handle_vd.clone()).await;
         }
+        // 局域网下载站：开关开启时随客户端自动起服务
+        //（上次运行中配置过的站点重启后自动恢复，网页用户无感知）
+        if settings.lan_server_enabled {
+          if let Err(e) = lan_download_server::LanDownloadServer::start(
+            app_handle_vd.clone(),
+            settings.lan_server_port,
+          )
+          .await
+          {
+            log::warn!("[lan_download] 自动启动失败: {e}");
+          }
+        }
       });
 
       // 监听 try-start-next 事件（打破 try_start_next 递归 async fn 的 Send 推断循环）
@@ -4257,6 +4270,9 @@ pub fn run_with_builder(
       video_downloader::video_download_get_settings,
       video_downloader::video_download_list_proxies,
       video_downloader::video_download_update_settings,
+      lan_download_server::lan_download_server_start,
+      lan_download_server::lan_download_server_stop,
+      lan_download_server::lan_download_server_status,
       video_downloader::video_download_set_yt_dlp_path,
       video_downloader::video_download_check_tools,
       video_downloader::video_download_tools_exist,

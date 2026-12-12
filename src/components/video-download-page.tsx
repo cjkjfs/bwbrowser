@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   LuCheck,
   LuChevronsUpDown,
+  LuCopy,
   LuDownload,
   LuFileText,
   LuFolderOpen,
@@ -1294,6 +1295,130 @@ export function VideoDownloadPage({
     });
   }, [settings, updateSettings]);
 
+  // ===== 局域网下载站（2026-12-12）：局域网同事通过网页提交下载任务 =====
+  interface LanServerStatus {
+    running: boolean;
+    port: number;
+    addresses: string[];
+  }
+
+  const [lanServerStatus, setLanServerStatus] =
+    useState<LanServerStatus | null>(null);
+  const [lanPortInput, setLanPortInput] = useState("10130");
+  const [lanToggling, setLanToggling] = useState(false);
+  // 用户正在编辑端口时，不让 settings 回流覆盖输入框
+  const lanInputsDirtyRef = useRef(false);
+
+  // settings 从后端加载完成后同步本地输入框（仅在用户未编辑时）
+  useEffect(() => {
+    if (!lanInputsDirtyRef.current) {
+      setLanPortInput(String(settings.lan_server_port || 10130));
+    }
+  }, [settings]);
+
+  const refreshLanServerStatus = useCallback(async () => {
+    try {
+      const s = await invoke<LanServerStatus>("lan_download_server_status");
+      setLanServerStatus(s);
+    } catch (_e) {
+      setLanServerStatus(null);
+    }
+  }, []);
+
+  // 页面挂载时查一次运行状态（后端重启会自动恢复站点）
+  useEffect(() => {
+    void refreshLanServerStatus();
+  }, [refreshLanServerStatus]);
+
+  const parseLanConfig = useCallback((): number | null => {
+    const port = Number.parseInt(lanPortInput, 10);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      toast.error("端口需为 1024-65535 之间的数字");
+      return null;
+    }
+    return port;
+  }, [lanPortInput]);
+
+  // 开/关站：开站先保存设置再启动服务；关站直接停止
+  const toggleLanServer = useCallback(async () => {
+    if (lanToggling) return;
+    setLanToggling(true);
+    try {
+      if (settings.lan_server_enabled) {
+        await invoke("lan_download_server_stop");
+        updateSettings({ ...settings, lan_server_enabled: false });
+        toast.success("局域网下载站已停止");
+      } else {
+        const port = parseLanConfig();
+        if (port === null) return;
+        await updateSettings({
+          ...settings,
+          lan_server_enabled: true,
+          lan_server_port: port,
+        });
+        await invoke("lan_download_server_start", { port });
+        toast.success(`局域网下载站已启动（端口 ${port}）`);
+      }
+      await refreshLanServerStatus();
+    } catch (e) {
+      console.error("[lan_download] 启停失败:", e);
+      toast.error(`操作失败：${String(e)}`);
+    } finally {
+      setLanToggling(false);
+    }
+  }, [
+    lanToggling,
+    parseLanConfig,
+    refreshLanServerStatus,
+    settings,
+    updateSettings,
+  ]);
+
+  // 修改端口后应用：保存设置；站点运行中则重启生效
+  const applyLanConfig = useCallback(async () => {
+    const port = parseLanConfig();
+    if (port === null) return;
+    try {
+      await updateSettings({
+        ...settings,
+        lan_server_port: port,
+      });
+      lanInputsDirtyRef.current = false;
+      if (lanServerStatus?.running) {
+        await invoke("lan_download_server_stop");
+        await invoke("lan_download_server_start", { port });
+        toast.success("端口已应用，下载站已重启");
+      } else {
+        toast.success("配置已保存");
+      }
+      await refreshLanServerStatus();
+    } catch (e) {
+      console.error("[lan_download] 应用配置失败:", e);
+      toast.error(`操作失败：${String(e)}`);
+    }
+  }, [
+    lanServerStatus?.running,
+    parseLanConfig,
+    refreshLanServerStatus,
+    settings,
+    updateSettings,
+  ]);
+
+  // 复制局域网地址（发给同事）
+  const copyLanAddresses = useCallback(async () => {
+    const list = lanServerStatus?.addresses ?? [];
+    if (list.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(list.join("\n"));
+      toast.success(`已复制 ${list.length} 个局域网地址`);
+    } catch (_e) {
+      toast.error("复制失败，请手动选择地址复制");
+    }
+  }, [lanServerStatus]);
+
+  const lanConfigDirty =
+    lanPortInput !== String(settings.lan_server_port || 10130);
+
   // 切换并发数
   const handleConcurrentChange = useCallback(
     (value: string) => {
@@ -1789,6 +1914,121 @@ export function VideoDownloadPage({
                   : "不保存封面"}
               </span>
             </div>
+          </div>
+
+          {/* 局域网下载站（2026-12-12）：同事通过网页提交下载任务，用这台机器下载后直接传回 */}
+          <div className="space-y-3 border-t pt-4">
+            <div className="flex items-center justify-between">
+              <Label>局域网下载站</Label>
+              <div className="flex items-center gap-2">
+                {lanServerStatus?.running && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">
+                    <span className="size-1.5 rounded-full bg-primary" />
+                    运行中 · 端口 {lanServerStatus.port}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.lan_server_enabled}
+                disabled={lanToggling}
+                onClick={() => void toggleLanServer()}
+                className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                  settings.lan_server_enabled ? "bg-primary" : "bg-muted"
+                }`}
+                title={
+                  settings.lan_server_enabled
+                    ? "点击停止局域网下载站"
+                    : "点击启动局域网下载站"
+                }
+              >
+                <span
+                  className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                    settings.lan_server_enabled
+                      ? "translate-x-3.5"
+                      : "translate-x-0.5"
+                  }`}
+                />
+              </button>
+              <span className="text-xs text-muted-foreground">
+                {lanToggling
+                  ? "正在切换..."
+                  : settings.lan_server_enabled
+                    ? lanServerStatus?.running
+                      ? "同事可在浏览器打开下方地址提交下载"
+                      : "已开启（等待服务启动，或重启应用恢复）"
+                    : "关闭（开启后占用一个局域网端口）"}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              开启后，同一局域网的同事用浏览器打开下方地址，粘贴视频链接（可批量），任务进入和本机一致的下载队列；完成后在网页里点「保存到我的电脑」，文件自动存入同事浏览器的下载位置（浏览器设置里可改为桌面）。局域网环境免登录，无访问码。
+            </p>
+            <div className="flex items-center gap-2">
+              <span className="w-24 shrink-0 text-xs text-muted-foreground">
+                端口
+              </span>
+              <Input
+                className="h-8 w-28"
+                value={lanPortInput}
+                onChange={(e) => {
+                  lanInputsDirtyRef.current = true;
+                  setLanPortInput(e.target.value);
+                }}
+                placeholder="10130"
+                inputMode="numeric"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              {lanConfigDirty && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7"
+                  onClick={() => void applyLanConfig()}
+                >
+                  应用配置
+                </Button>
+              )}
+            </div>
+            {lanServerStatus?.running &&
+              (lanServerStatus.addresses?.length ?? 0) > 0 && (
+                <div className="space-y-1.5 rounded-md border bg-muted/40 p-2.5">
+                  <p className="text-xs font-medium">局域网访问地址</p>
+                  {lanServerStatus.addresses.map((addr) => (
+                    <div
+                      key={addr}
+                      className="flex items-center gap-2 font-mono text-xs"
+                    >
+                      <span className="min-w-0 flex-1 truncate">{addr}</span>
+                      <button
+                        type="button"
+                        className="shrink-0 text-muted-foreground transition-colors hover:text-primary"
+                        title="复制地址"
+                        onClick={() => {
+                          void navigator.clipboard
+                            .writeText(addr)
+                            .then(() => toast.success(`已复制 ${addr}`))
+                            .catch(() => toast.error("复制失败"));
+                        }}
+                      >
+                        <LuCopy className="size-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 mt-1 w-full"
+                    onClick={() => void copyLanAddresses()}
+                  >
+                    <LuCopy className="mr-1 size-3.5" />
+                    复制全部地址发给同事
+                  </Button>
+                </div>
+              )}
           </div>
 
           {/* 下载代理 */}

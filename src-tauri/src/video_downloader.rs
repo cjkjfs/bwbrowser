@@ -73,6 +73,10 @@ pub struct DownloadTask {
   /// 窗口的登录态）。手填 URL/主页批量等入口为 None，直接走候选账号链。
   #[serde(default)]
   pub sniffer_profile_id: Option<String>,
+  /// 任务来源（2026-12-12 局域网下载站）：Some("lan") = 局域网网页提交；
+  /// None = 本机入口（嗅探/手动/批量）。任务列表展示来源标识。
+  #[serde(default)]
+  pub source: Option<String>,
 }
 
 impl DownloadTask {
@@ -106,6 +110,7 @@ impl DownloadTask {
       comment_count: None,
       upload_date: None,
       sniffer_profile_id,
+      source: None,
     }
   }
 }
@@ -147,6 +152,17 @@ pub struct DownloadSettings {
   /// 有 ffmpeg 时转 jpg，封面与视频同名放同一目录。默认关。
   #[serde(default)]
   pub download_thumbnail: bool,
+  /// 局域网下载站（2026-12-12）：局域网用户经网页提交下载、完成后传输文件。
+  /// 默认关；开 = 随客户端启动自动起服务。
+  #[serde(default)]
+  pub lan_server_enabled: bool,
+  /// 局域网下载站端口（0.0.0.0 监听）
+  #[serde(default = "default_lan_server_port")]
+  pub lan_server_port: u16,
+}
+
+fn default_lan_server_port() -> u16 {
+  10130
 }
 
 fn default_true() -> bool {
@@ -154,7 +170,7 @@ fn default_true() -> bool {
 }
 
 /// 默认下载目录：桌面/downloadvideo（不存在时自动创建）。
-fn default_download_dir() -> PathBuf {
+pub(crate) fn default_download_dir() -> PathBuf {
   let base = dirs::desktop_dir()
     .or_else(dirs::download_dir)
     .unwrap_or_else(|| PathBuf::from("."));
@@ -181,6 +197,8 @@ impl Default for DownloadSettings {
       filename_include_platform: false,
       filename_order: Vec::new(),
       download_thumbnail: false,
+      lan_server_enabled: false,
+      lan_server_port: default_lan_server_port(),
     }
   }
 }
@@ -1060,6 +1078,17 @@ impl VideoDownloader {
     if let Some(task) = inner.tasks.get_mut(task_id) {
       task.cookie_source = Some(text);
     }
+  }
+
+  /// 标记任务来源（局域网下载站用）：add_task 后由 LAN 服务调用，"lan" =
+  /// 局域网网页提交。标记随任务持久化，重启不丢。
+  pub async fn set_task_source(&self, task_id: &str, source: &str) {
+    let mut inner = self.inner.lock().await;
+    if let Some(task) = inner.tasks.get_mut(task_id) {
+      task.source = Some(source.to_string());
+    }
+    drop(inner);
+    self.save_to_disk().await;
   }
 
   /// 设置下载时的播放/点赞/评论数（yt-dlp info，平台不提供时为 None 不覆盖）

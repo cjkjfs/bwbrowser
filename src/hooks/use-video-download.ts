@@ -58,6 +58,10 @@ export interface DownloadSettings {
   filename_order: string[];
   /** 同时下载视频封面（与视频同名 jpg，放同一目录）。 */
   download_thumbnail: boolean;
+  /** 局域网下载站：开关（开站后局域网同事可通过网页提交下载任务）。 */
+  lan_server_enabled: boolean;
+  /** 局域网下载站监听端口。 */
+  lan_server_port: number;
 }
 
 export interface ProxyItem {
@@ -96,6 +100,8 @@ const defaultSettings: DownloadSettings = {
   filename_include_platform: false,
   filename_order: [],
   download_thumbnail: false,
+  lan_server_enabled: false,
+  lan_server_port: 10130,
 };
 
 /** 单条任务的最新进度快照（节流合并用） */
