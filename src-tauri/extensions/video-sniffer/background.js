@@ -16,6 +16,47 @@ const VIDEO_MIME =
 // 10108 起为旧的完整 API server 端口（api_enabled 开启时）作为兜底
 const API_PORTS = [10118, 10119, 10120, 10108, 10000, 10001, 10002];
 
+// 窗口身份：主程序按 profile 复制本扩展到独立目录并落 bwbrowser_profile.json
+// （共享目录注入的旧版没有此文件，身份为 null，主程序走前台窗口猜测兜底）。
+// SW 休眠后变量会丢，chrome.storage.session 缓存一次。
+let profileIdentity = null;
+
+async function loadProfileIdentity() {
+  if (profileIdentity !== null) return profileIdentity;
+  try {
+    const cached = (await chrome.storage.session.get("bwbrowser_profile"))
+      .bwbrowser_profile;
+    if (cached) {
+      profileIdentity = cached;
+      return profileIdentity;
+    }
+  } catch {
+    /* storage 不可用时每次现读 */
+  }
+  try {
+    const res = await fetch(chrome.runtime.getURL("bwbrowser_profile.json"));
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.profile_id) {
+        profileIdentity = {
+          profileId: String(data.profile_id),
+          profileName: String(data.profile_name || ""),
+        };
+        try {
+          await chrome.storage.session.set({
+            bwbrowser_profile: profileIdentity,
+          });
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+    }
+  } catch (_e) {
+    // 无身份文件（共享目录注入）→ null，主程序走前台窗口兜底
+  }
+  return profileIdentity;
+}
+
 function tabKey(tabId) {
   return `sniff_${tabId}`;
 }
@@ -70,6 +111,14 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 
 async function enqueueUrl(url) {
+  const identity = await loadProfileIdentity();
+  const body = { url };
+  // 带上来源窗口身份：主程序据此直接锁定该窗口提取 Cookie，
+  // 多窗口并开时不再依赖前台焦点猜测（旧版主程序会忽略此字段）
+  if (identity) {
+    body.profileId = identity.profileId;
+    body.profileName = identity.profileName;
+  }
   for (const port of API_PORTS) {
     try {
       const res = await fetch(
@@ -77,7 +126,7 @@ async function enqueueUrl(url) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify(body),
         },
       );
       if (res.ok) {

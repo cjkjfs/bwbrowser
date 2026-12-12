@@ -419,7 +419,7 @@
    挂到 body 下继续显示，但整层视觉隐藏（display:none 不打断 Radix 状态，
    pointer-events 随之失效），切回工作台恢复 class 即回到原位。 */
 .bw-dialog-parked {
-  display: none !important;
+  display: none;
 }
 
 /* 工作台 / 爆文库切换滑动动画（2026-12-02）：进爆文库从右侧滑入，

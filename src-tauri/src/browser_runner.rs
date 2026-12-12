@@ -720,12 +720,23 @@ impl BrowserRunner {
       let sniffer_allowed =
         crate::video_sniffer_settings::is_profile_sniffer_allowed(&updated_profile.name);
       if sniffer_allowed {
-        if let Some(linked) = crate::extension_manager::ExtensionManager::linked_sniffer_path() {
+        // 优先用「按 profile 分身」的扩展目录：分身内写入窗口身份
+        // （profile_id/name），嗅探点下载时随 URL 上报，主程序据此
+        // 精确锁定「用户点的是哪个窗口」→ 直接用该窗口的 Cookie，
+        // 多窗口并开时不再依赖前台焦点猜测。分身失败回落共享目录
+        // （行为退化为旧行为，按钮仍可用）。
+        let sniffer_path =
+          crate::extension_manager::ExtensionManager::staged_sniffer_path_for_profile(
+            &updated_profile.id.to_string(),
+            &updated_profile.name,
+          )
+          .or_else(crate::extension_manager::ExtensionManager::linked_sniffer_path);
+        if let Some(linked) = sniffer_path {
           extension_paths.push(linked);
           crate::bwbrowser_cloud::log_bwbrowser(
             "video_sniffer",
             &format!(
-              "profile '{}' 账号开关开启，直接注入嗅探扩展（开始/下载按钮已注入）",
+              "profile '{}' 账号开关开启，注入嗅探扩展（开始/下载按钮已注入，分身带窗口身份）",
               updated_profile.name
             ),
           );

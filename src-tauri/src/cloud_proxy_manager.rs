@@ -344,3 +344,136 @@ pub async fn cloud_refresh_proxies(
 pub async fn cloud_resolve_proxy(proxy_id: String) -> Result<Option<ProxySettings>, String> {
   Ok(get_proxy_cloud_only(&proxy_id).await)
 }
+
+// ==================== 云端账号「节点IP」列实测落地 IP ====================
+// 账号表 proxy_node 存的是节点入口（vless URI / 域名:端口），用户想知道
+// 实际出口（落地）IP。逐节点复用 check_proxy_validity 实测：VLESS/Trojan
+// 自动起临时 xray worker，HTTP/SOCKS5 走代理进程，出口 IP 由
+// fetch_public_ip 经代理返回，不可伪造。
+
+/// 与前端 proxyNodeKey 相同规则的归一化 key：同节点多账号共享一份探测结果
+/// 就靠它。凭据参与匹配（同 host:port 不同凭据=不同节点）；无凭据归一
+/// host:port；vless/trojan/ss 按 URI 全串。
+fn cloud_proxy_node_key(node: &str) -> String {
+  let s = node.trim();
+  if s.is_empty() {
+    return String::new();
+  }
+  let lower = s.to_lowercase();
+  for scheme in ["vless://", "trojan://", "ss://"] {
+    if lower.starts_with(scheme) {
+      return s.to_string();
+    }
+  }
+  let parts: Vec<&str> = s.split(':').collect();
+  let known = ["http", "socks5", "https", "socks4", "httpstls"];
+  let host_idx = if known.contains(&parts[0].to_lowercase().as_str()) {
+    1
+  } else {
+    0
+  };
+  let host = parts.get(host_idx).copied().unwrap_or("");
+  let port = parts.get(host_idx + 1).copied().unwrap_or("");
+  let user = parts.get(host_idx + 2).copied().unwrap_or("");
+  let pass = parts.get(host_idx + 3).copied().unwrap_or("");
+  if !user.is_empty() && !pass.is_empty() {
+    format!("{host}:{port}:{user}:{pass}")
+  } else {
+    format!("{host}:{port}")
+  }
+}
+
+/// 单节点落地 IP 探测结果。ok=false 时 error 带可读原因，前端回落原展示。
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudProxyExitProbe {
+  /// 原始 proxy_node 串
+  pub node: String,
+  /// 归一化 key（与前端 proxyNodeKey 同规则）
+  pub key: String,
+  pub ok: bool,
+  pub exit_ip: Option<String>,
+  pub country: Option<String>,
+  pub country_code: Option<String>,
+  pub isp: Option<String>,
+  pub error: Option<String>,
+}
+
+fn probe_failure(node: &str, key: &str, error: String) -> CloudProxyExitProbe {
+  CloudProxyExitProbe {
+    node: node.to_string(),
+    key: key.to_string(),
+    ok: false,
+    exit_ip: None,
+    country: None,
+    country_code: None,
+    isp: None,
+    error: Some(error),
+  }
+}
+
+async fn probe_one_cloud_proxy_exit(node: &str) -> CloudProxyExitProbe {
+  let key = cloud_proxy_node_key(node);
+  let Some(settings) = parse_proxy_node(node) else {
+    return probe_failure(node, &key, "无法解析代理串".to_string());
+  };
+  // 合成检查 id：复用代理中心的检查缓存/历史文件布局（proxies_dir 下一个
+  // 文件）。hash 防文件名出现 URI 特殊字符。
+  use std::hash::{Hash, Hasher};
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  node.hash(&mut hasher);
+  let proxy_id = format!("nodeprobe_{:016x}", hasher.finish());
+  match crate::proxy_manager::PROXY_MANAGER
+    .check_proxy_validity(&proxy_id, &settings)
+    .await
+  {
+    Ok(result) if result.is_valid && !result.ip.is_empty() => CloudProxyExitProbe {
+      node: node.to_string(),
+      key,
+      ok: true,
+      exit_ip: Some(result.ip),
+      country: result.country,
+      country_code: result.country_code,
+      isp: result.isp,
+      error: None,
+    },
+    Ok(_) => probe_failure(node, &key, "检查通过但未返回出口 IP".to_string()),
+    Err(e) => probe_failure(node, &key, e),
+  }
+}
+
+/// Tauri command: 批量实测云端账号代理的落地 IP。
+/// 输入去重保序；并发限 2（VLESS 探测要起 xray worker，不宜同时开多个）；
+/// 单节点失败不影响其余节点。每次调用都真实探测（不走检查缓存），TTL 缓存
+/// 由前端 localStorage 承担。
+#[tauri::command]
+pub async fn probe_cloud_proxy_exits(
+  proxy_nodes: Vec<String>,
+) -> Result<Vec<CloudProxyExitProbe>, String> {
+  let mut nodes: Vec<String> = Vec::new();
+  for n in proxy_nodes {
+    let t = n.trim().to_string();
+    if !t.is_empty() && !nodes.contains(&t) {
+      nodes.push(t);
+    }
+  }
+  if nodes.is_empty() {
+    return Ok(Vec::new());
+  }
+  let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+  let mut handles = Vec::with_capacity(nodes.len());
+  for node in nodes {
+    let sem = sem.clone();
+    handles.push(tauri::async_runtime::spawn(async move {
+      let _permit = sem.acquire().await;
+      probe_one_cloud_proxy_exit(&node).await
+    }));
+  }
+  let mut out = Vec::with_capacity(handles.len());
+  for h in handles {
+    match h.await {
+      Ok(probe) => out.push(probe),
+      Err(e) => log::warn!("probe_cloud_proxy_exits: 任务 panic: {e}"),
+    }
+  }
+  Ok(out)
+}

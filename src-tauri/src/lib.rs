@@ -4205,6 +4205,7 @@ pub fn run_with_builder(
       cloud_proxy_manager::cloud_delete_proxy,
       cloud_proxy_manager::cloud_refresh_proxies,
       cloud_proxy_manager::cloud_resolve_proxy,
+      cloud_proxy_manager::probe_cloud_proxy_exits,
       bwbrowser_cloud::bwbrowser_list_envs,
       bwbrowser_cloud::bwbrowser_get_env,
       bwbrowser_cloud::bwbrowser_sync_env,
@@ -4554,6 +4555,7 @@ mod tests {
       "cloud_delete_proxy",
       "cloud_refresh_proxies",
       "cloud_resolve_proxy",
+      "probe_cloud_proxy_exits",
       // Registered ahead of their UI: the account-detail and bookmark surfaces
       // exist for the cloud client but no page invokes them yet.
       "bwbrowser_get_account_detail_full",

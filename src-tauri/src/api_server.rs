@@ -1041,6 +1041,14 @@ async fn terms_check_middleware(
 #[derive(Debug, Deserialize)]
 struct VideoDownloadEnqueueRequest {
   url: String,
+  /// 嗅探来源窗口的 profile id（2026-12-12）：扩展分身随下载请求上报，
+  /// 主程序据此直接锁定「用户点的是哪个窗口」→ 用该窗口的 Cookie，
+  /// 多窗口并开时不再依赖前台焦点猜测。旧版扩展/共享目录注入时缺省。
+  #[serde(default)]
+  profile_id: Option<String>,
+  /// 窗口名（仅日志可读性；身份判定只认 profile_id）
+  #[serde(default)]
+  profile_name: Option<String>,
 }
 
 /// Built-in video-sniffer extension hook: enqueue a page-detected video URL
@@ -1058,9 +1066,25 @@ async fn enqueue_video_download(
     )
       .into_response();
   }
-  let task_id = crate::video_downloader::get_downloader()
-    .add_task(url, &state.app_handle)
-    .await;
+  let task_id = if let Some(pid) = req
+    .profile_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  {
+    log::info!(
+      "[video_sniffer] 入队（带窗口身份）: profile={pid} name={:?} url={}",
+      req.profile_name.as_deref().unwrap_or(""),
+      url
+    );
+    crate::video_downloader::get_downloader()
+      .add_task_from_sniffer(url, pid.to_string(), &state.app_handle)
+      .await
+  } else {
+    crate::video_downloader::get_downloader()
+      .add_task(url, &state.app_handle)
+      .await
+  };
   // 切到视频下载页（前端监听 open-video-download）
   let _ = state.app_handle.emit("open-video-download", ());
   (

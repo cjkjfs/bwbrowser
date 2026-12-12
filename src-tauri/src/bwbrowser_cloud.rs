@@ -11249,9 +11249,7 @@ async fn inject_cloud_cookies_after_launch(
             } else {
               log_bwbrowser(
                 "inject_cookies",
-                &format!(
-                  "⚠ 云端 Cookie HTTP 探测已失效（{msg}），跳过注入，会话需重新登录"
-                ),
+                &format!("⚠ 云端 Cookie HTTP 探测已失效（{msg}），跳过注入，会话需重新登录"),
               );
               should_inject = false;
             }

@@ -94,7 +94,10 @@ export function windowsExtractionInvocation(archive, destinationDir) {
 
 function extractArchive(archive, destinationDir, windowsTarget) {
   if (windowsTarget) {
-    const { command, args } = windowsExtractionInvocation(archive, destinationDir);
+    const { command, args } = windowsExtractionInvocation(
+      archive,
+      destinationDir,
+    );
     const result = spawnSync(command, args, { stdio: "inherit" });
     if (result.status !== 0) {
       throw new Error("Failed to extract the Xray-core archive");

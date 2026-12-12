@@ -420,6 +420,57 @@ function proxyNodeDisplay(pn: string | null | undefined): string {
     : proxy;
 }
 
+// ==================== 节点IP列实测落地 IP ====================
+// proxy_node 存的是节点入口（vless URI / 域名:端口），用户要看实际出口
+// （落地）IP。客户端批量实测（probe_cloud_proxy_exits）：VLESS 起临时
+// xray worker，HTTP/SOCKS5 走代理进程，出口 IP 由探测服务经代理返回。
+// 结果按 proxyNodeKey 归组缓存 localStorage（TTL 30 分钟），同节点多账号
+// 共享一份，避免每次进页面都全量探测。
+
+interface ProxyExitEntry {
+  ip: string;
+  country?: string;
+  isp?: string;
+  /** 探测完成时间（秒级时间戳） */
+  ts: number;
+  /** 探测失败标记：TTL 内不再重试（防止死循环探测），展示回落原串 */
+  err?: boolean;
+  /** 失败原因（Rust 返回的可读错误），hover 提示用 */
+  err_msg?: string;
+}
+
+const PROXY_EXIT_CACHE_KEY = "bwbrowser_proxy_exit_cache_v1";
+const PROXY_EXIT_TTL_MS = 30 * 60 * 1000;
+/** 单轮探测上限：VLESS 探测要起 xray worker，一页几十个节点时分轮补齐 */
+const PROXY_EXIT_BATCH = 6;
+
+function loadProxyExitCache(): Record<string, ProxyExitEntry> {
+  try {
+    const raw = localStorage.getItem(PROXY_EXIT_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ProxyExitEntry>;
+    const now = Date.now();
+    const fresh: Record<string, ProxyExitEntry> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      // 成功条目（ip）与失败条目（err）都按 TTL 保留：失败条目挡住
+      // 同 TTL 窗口内的重复探测
+      if (v?.ts && now - v.ts * 1000 < PROXY_EXIT_TTL_MS && (v.ip || v.err))
+        fresh[k] = v;
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function saveProxyExitCache(cache: Record<string, ProxyExitEntry>) {
+  try {
+    localStorage.setItem(PROXY_EXIT_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // 存储满/隐私模式：放弃持久化，本次会话内存态仍可用
+  }
+}
+
 // 批量导入解析：socks5://user:pass@host:port、http(s)://…、host:port:user:pass、host:port
 interface BatchParsedProxy {
   proxy_type: string;
@@ -834,6 +885,7 @@ export function BwbrowserCloudAccountsDialog({
     owner_name: true,
     env_uuid: true,
     proxy_node: true,
+    proxy_real_ip: true,
     timezone: true,
     cookie_updated_at: true,
     remark_tags: true,
@@ -1208,6 +1260,78 @@ export function BwbrowserCloudAccountsDialog({
     canView2FA,
     canViewSMS,
   } = useBwbrowserAccounts(selectedCompanyId);
+
+  // 🌐 节点IP列实测落地 IP（2026-12-12）：账号 proxy_node 是入口串
+  // （vless URI / 域名:端口），这里批量实测真实出口 IP 缓存展示。
+  const [proxyExitMap, setProxyExitMap] =
+    useState<Record<string, ProxyExitEntry>>(loadProxyExitCache);
+  const proxyExitProbingRef = useRef(false);
+
+  // 账号页数据变化后：找出缓存缺失/过期的节点，批量实测（每轮 6 个，
+  // 余下等下轮 effect 触发）。失败节点回落原展示，不重试到 TTL 过期。
+  useEffect(() => {
+    if (!isBwbrowserLoggedIn || accounts.length === 0) return;
+    // 「列设置 → 真实IP」关闭时不探测（省 xray worker 资源），缓存保留
+    if (!columnVisibility.proxy_real_ip) return;
+    const pending = new Set<string>();
+    for (const a of accounts) {
+      const key = proxyNodeKey(a.proxy_node || "");
+      if (!key) continue;
+      if (!proxyExitMap[key]) pending.add(String(a.proxy_node));
+    }
+    if (pending.size === 0 || proxyExitProbingRef.current) return;
+    const nodes = Array.from(pending).slice(0, PROXY_EXIT_BATCH);
+    proxyExitProbingRef.current = true;
+    (async () => {
+      try {
+        const probes = await invoke<
+          {
+            node: string;
+            key: string;
+            ok: boolean;
+            exit_ip?: string;
+            country?: string;
+            isp?: string;
+            error?: string;
+          }[]
+        >("probe_cloud_proxy_exits", { proxyNodes: nodes });
+        setProxyExitMap((prev) => {
+          const next = { ...prev };
+          const now = Math.floor(Date.now() / 1000);
+          for (const p of probes ?? []) {
+            // 成功：缓存 30 分钟；失败：也记条目（err 标记），TTL 内
+            // 不再重试——否则死循环探测同一个坏节点。
+            if (p.ok && p.exit_ip) {
+              next[p.key] = {
+                ip: p.exit_ip,
+                country: p.country ?? undefined,
+                isp: p.isp ?? undefined,
+                ts: now,
+              };
+            } else {
+              next[p.key] = {
+                ip: "",
+                ts: now,
+                err: true,
+                err_msg: p.error ?? "未知原因",
+              };
+            }
+          }
+          saveProxyExitCache(next);
+          return next;
+        });
+      } catch (e) {
+        console.warn("落地IP探测失败:", e);
+      } finally {
+        proxyExitProbingRef.current = false;
+      }
+    })();
+  }, [
+    accounts,
+    isBwbrowserLoggedIn,
+    proxyExitMap,
+    columnVisibility.proxy_real_ip,
+  ]);
 
   // 💳 AdSense 全量历史值（2026-12-08）：编辑弹窗打开时从服务端拉全公司去重值。
   // 列表分页凑不齐深页里的历史值，专用接口 bwbrowser_adsense_options 一次给全。
@@ -1617,7 +1741,6 @@ export function BwbrowserCloudAccountsDialog({
   const [editTogglesFolded, setEditTogglesFolded] = useState(true);
   const [editExtsFolded, setEditExtsFolded] = useState(true);
   const [editSecurityFolded, setEditSecurityFolded] = useState(true);
-  const [editGoogleProfileFolded, setEditGoogleProfileFolded] = useState(true);
   // 二维码区展开开关（null = 收起；2026-11-29 改内联展示，不再用弹窗；
   // 账号+密码合并出码，URL 直接在 img src 里拼，无需单独 state）
   const [qrField, setQrField] = useState<{
@@ -5182,21 +5305,57 @@ export function BwbrowserCloudAccountsDialog({
           const account = row.original;
           const proxy = account.proxy_node;
           const display = proxyNodeDisplay(proxy);
+          // 实测落地 IP（2026-12-12 改版）：域名/入口串保持主行原样，实测
+          // 成功在下方补一行小字落地 IP（IP 是实测出口，端口仍是入口端口
+          // 不拼进落地行，避免误导）；失败回落且 hover 可看原因。
+          // 「列设置 → 节点IP → 真实IP」开关关闭时完全不显示落地行。
+          const exitEntry = columnVisibility.proxy_real_ip
+            ? proxyExitMap[proxyNodeKey(proxy || "")]
+            : undefined;
+          const hasExit = !!exitEntry?.ip;
+          const exitMeta = hasExit
+            ? [
+                exitEntry?.country,
+                exitEntry?.isp,
+                `实测于 ${formatDateShort(
+                  new Date((exitEntry?.ts ?? 0) * 1000).toISOString(),
+                )}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : exitEntry?.err_msg
+              ? `探测失败: ${exitEntry.err_msg}`
+              : "";
           return (
             <button
               type="button"
               onClick={() => void handleOpenProxyDialog([account])}
-              className="flex min-w-0 items-center gap-1 text-left"
-              title={proxy ? `${proxy}（点击更换）` : "点击设置代理"}
+              className="flex min-w-0 items-start gap-1 text-left"
+              title={
+                proxy
+                  ? hasExit
+                    ? `落地 ${exitMeta}\n入口: ${proxy}（点击更换）`
+                    : exitMeta
+                      ? `${exitMeta}\n入口: ${proxy}（点击更换）`
+                      : `${proxy}（点击更换）`
+                  : "点击设置代理"
+              }
             >
               {account.proxy_country && (
                 <span className="shrink-0 rounded bg-muted px-1 py-px text-[10px] font-medium text-muted-foreground truncate max-w-[70px]">
                   {account.proxy_country}
                 </span>
               )}
-              {display ? (
-                <span className="min-w-0 flex-1 truncate font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline block">
-                  {display}
+              {display || proxy ? (
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline">
+                    {display || proxy}
+                  </span>
+                  {hasExit && (
+                    <span className="block truncate font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                      ↳ {exitEntry?.ip}
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span className="text-xs text-muted-foreground hover:text-foreground">
@@ -5509,6 +5668,8 @@ export function BwbrowserCloudAccountsDialog({
     viewsMode,
     viewsDataHours,
     viewsFailed,
+    proxyExitMap,
+    columnVisibility.proxy_real_ip,
   ]);
 
   const table = useReactTable({
@@ -5866,6 +6027,7 @@ export function BwbrowserCloudAccountsDialog({
                 ["owner_name", "归属"],
                 ["env_uuid", "环境"],
                 ["proxy_node", "节点IP"],
+                ["proxy_real_ip", "　└ 真实IP"],
                 ["timezone", "时区"],
                 ["cookie_updated_at", "Cookie更新"],
                 ["remark_tags", "备注/标签/编辑"],
@@ -8569,59 +8731,43 @@ export function BwbrowserCloudAccountsDialog({
                           )}
                         </div>
                       )}
-                      {/* 📇 Google 账号资料扩展字段（2026-12-08）：辅助/联系邮箱、辅助/两步验证电话、
-                    通行密钥、实名人/身份证；备用邮箱已在上方网格，不重复 */}
+                      {/* 📇 Google 账号资料扩展字段（2026-12-12 并入安全折叠，不再子折叠）：
+                    辅助/联系邮箱、辅助/两步验证电话、通行密钥、实名人/身份证；备用邮箱已在上方网格，不重复 */}
                       {editPerms.canEditAll && (
-                        <div className="space-y-2 rounded-md border border-dashed p-2.5">
-                          <button
-                            type="button"
-                            className="flex w-full items-center gap-1.5 text-left"
-                            onClick={() =>
-                              setEditGoogleProfileFolded((p) => !p)
-                            }
-                          >
-                            <LuChevronDown
-                              className={cn(
-                                "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
-                                editGoogleProfileFolded && "-rotate-90",
-                              )}
-                            />
-                            <span className="text-xs font-semibold text-muted-foreground">
-                              📇 Google 账号资料
-                            </span>
-                          </button>
-                          {!editGoogleProfileFolded && (
-                            <div className="grid grid-cols-2 gap-3">
-                              {GOOGLE_PROFILE_FIELDS.map((f) => (
-                                <div
-                                  key={f.key}
-                                  className={
-                                    f.key === "passkey_keys"
-                                      ? "col-span-2"
-                                      : "space-y-1"
-                                  }
-                                >
-                                  <div className="text-xs font-medium">
-                                    {f.label}
-                                  </div>
-                                  <Input
-                                    type={f.type ?? "text"}
-                                    value={editForm[f.key]}
-                                    onChange={(e) =>
-                                      setEditForm(
-                                        (p) =>
-                                          ({
-                                            ...p,
-                                            [f.key]: e.target.value,
-                                          }) as typeof p,
-                                      )
-                                    }
-                                    placeholder={f.placeholder}
-                                  />
+                        <div className="space-y-2">
+                          <div className="text-xs font-medium">
+                            📇 Google 账号资料
+                          </div>
+                          <div className="grid grid-cols-2 gap-3">
+                            {GOOGLE_PROFILE_FIELDS.map((f) => (
+                              <div
+                                key={f.key}
+                                className={
+                                  f.key === "passkey_keys"
+                                    ? "col-span-2"
+                                    : "space-y-1"
+                                }
+                              >
+                                <div className="text-xs font-medium">
+                                  {f.label}
                                 </div>
-                              ))}
-                            </div>
-                          )}
+                                <Input
+                                  type={f.type ?? "text"}
+                                  value={editForm[f.key]}
+                                  onChange={(e) =>
+                                    setEditForm(
+                                      (p) =>
+                                        ({
+                                          ...p,
+                                          [f.key]: e.target.value,
+                                        }) as typeof p,
+                                    )
+                                  }
+                                  placeholder={f.placeholder}
+                                />
+                              </div>
+                            ))}
+                          </div>
                         </div>
                       )}
                       {/* 💳 支付信息（2026-12-01，网页后台编辑详情同款）：管理员可改，清空保存 = 删除 */}

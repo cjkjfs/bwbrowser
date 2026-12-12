@@ -3,7 +3,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import Color from "color";
 import { motion, useReducedMotion } from "motion/react";
 import {
   type ComponentType,
@@ -1011,789 +1010,780 @@ export function SettingsDialog({
   }, [initialSection]);
 
   return (
-    <>
-      <Dialog open={isOpen} onOpenChange={handleClose} subPage={subPage}>
-        <DialogContent className="flex max-h-[calc(100vh-5rem)] max-w-md flex-col">
-          {!subPage && (
-            <DialogHeader className="shrink-0">
-              <DialogTitle>{t("settings.title")}</DialogTitle>
-            </DialogHeader>
-          )}
+    <Dialog open={isOpen} onOpenChange={handleClose} subPage={subPage}>
+      <DialogContent className="flex max-h-[calc(100vh-5rem)] max-w-md flex-col">
+        {!subPage && (
+          <DialogHeader className="shrink-0">
+            <DialogTitle>{t("settings.title")}</DialogTitle>
+          </DialogHeader>
+        )}
 
-          <div className="mx-auto flex w-full max-w-4xl shrink-0 flex-col gap-2 pb-3">
-            <Input
-              data-slot="settings-search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              onKeyDown={(event) => {
-                // Escape empties the filter before it can close the page.
-                if (event.key === "Escape" && search) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setSearch("");
-                }
-              }}
-              placeholder={t("appFeedback.searchSettings")}
-              aria-label={t("appFeedback.searchSettings")}
-              className="h-8"
-            />
-            <nav
-              aria-label={t("settings.title")}
-              className="flex flex-wrap gap-x-1 gap-y-1"
-            >
-              {sections.map(([id, label]) => {
-                const active = activeSection === id;
-                return (
-                  <button
-                    type="button"
-                    key={id}
-                    data-slot="settings-nav-item"
-                    data-section={id}
-                    aria-current={active ? "location" : undefined}
-                    onClick={() => {
-                      setSearch("");
-                      setJumpTo(id);
-                    }}
-                    className={cn(
-                      "relative isolate rounded-md px-2 py-1 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-ring",
-                      active
-                        ? "text-accent-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {active && (
-                      <motion.span
-                        aria-hidden="true"
-                        data-slot="settings-nav-indicator"
-                        layoutId={
-                          animateNav ? "settings-nav-indicator" : undefined
-                        }
-                        initial={false}
-                        transition={
-                          animateNav ? MOTION_SPRING_POSITION : { duration: 0 }
-                        }
-                        className="absolute inset-0 -z-10 rounded-md bg-accent"
-                      />
-                    )}
-                    {t(label)}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
+        <div className="mx-auto flex w-full max-w-4xl shrink-0 flex-col gap-2 pb-3">
+          <Input
+            data-slot="settings-search"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => {
+              // Escape empties the filter before it can close the page.
+              if (event.key === "Escape" && search) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearch("");
+              }
+            }}
+            placeholder={t("appFeedback.searchSettings")}
+            aria-label={t("appFeedback.searchSettings")}
+            className="h-8"
+          />
+          <nav
+            aria-label={t("settings.title")}
+            className="flex flex-wrap gap-x-1 gap-y-1"
+          >
+            {sections.map(([id, label]) => {
+              const active = activeSection === id;
+              return (
+                <button
+                  type="button"
+                  key={id}
+                  data-slot="settings-nav-item"
+                  data-section={id}
+                  aria-current={active ? "location" : undefined}
+                  onClick={() => {
+                    setSearch("");
+                    setJumpTo(id);
+                  }}
+                  className={cn(
+                    "relative isolate rounded-md px-2 py-1 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-ring",
+                    active
+                      ? "text-accent-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {active && (
+                    <motion.span
+                      aria-hidden="true"
+                      data-slot="settings-nav-indicator"
+                      layoutId={
+                        animateNav ? "settings-nav-indicator" : undefined
+                      }
+                      initial={false}
+                      transition={
+                        animateNav ? MOTION_SPRING_POSITION : { duration: 0 }
+                      }
+                      className="absolute inset-0 -z-10 rounded-md bg-accent"
+                    />
+                  )}
+                  {t(label)}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
-          {/* The scroller spans the full width (so the wheel works over the
+        {/* The scroller spans the full width (so the wheel works over the
               side gutters); the width cap lives on the inner column. Fusing
               them was the dead-wheel-zone bug. */}
-          <div
-            ref={scrollerRef}
-            onScroll={syncActiveSection}
+        <div
+          ref={scrollerRef}
+          onScroll={syncActiveSection}
+          className={cn(
+            "min-h-0 flex-1 overflow-y-auto",
+            subPage ? "py-2" : "py-4",
+          )}
+        >
+          <fieldset
+            ref={sectionsRef}
+            disabled={isSaving || isLoading}
             className={cn(
-              "min-h-0 flex-1 overflow-y-auto",
-              subPage ? "py-2" : "py-4",
+              "grid min-w-0 gap-6 pb-4",
+              subPage && "mx-auto w-full max-w-4xl",
             )}
           >
-            <fieldset
-              ref={sectionsRef}
-              disabled={isSaving || isLoading}
-              className={cn(
-                "grid min-w-0 gap-6 pb-4",
-                subPage && "mx-auto w-full max-w-4xl",
-              )}
+            {/* Appearance Section */}
+            <div
+              data-settings-section="appearance"
+              tabIndex={-1}
+              hidden={!sectionVisible("appearance")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
             >
-              {/* Appearance Section */}
-              <div
-                data-settings-section="appearance"
-                tabIndex={-1}
-                hidden={!sectionVisible("appearance")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.appearance.title")}
-                </Label>
+              <Label className="text-base font-medium">
+                {t("settings.appearance.title")}
+              </Label>
 
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      ["light", "settings.appearance.light"],
-                      ["dark", "settings.appearance.dark"],
-                      ["system", "settings.appearance.system"],
-                    ] as const
-                  ).map(([value, labelKey]) => (
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    ["light", "settings.appearance.light"],
+                    ["dark", "settings.appearance.dark"],
+                    ["system", "settings.appearance.system"],
+                  ] as const
+                ).map(([value, labelKey]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    data-slot={`appearance-mode-${value}`}
+                    aria-pressed={settings.theme === value}
+                    className={cn(
+                      "flex items-center justify-center rounded-lg border p-2.5 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground",
+                      settings.theme === value &&
+                        "border-ring ring-2 ring-ring/50",
+                    )}
+                    onClick={() => {
+                      updateSetting("theme", value);
+                    }}
+                  >
+                    {t(labelKey)}
+                  </button>
+                ))}
+              </div>
+
+              <p className="text-xs text-muted-foreground">
+                {t("settings.appearance.themeDescription")}
+              </p>
+
+              <div className="text-sm font-medium">
+                {t("settings.appearance.themePreset")}
+              </div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))] gap-2">
+                {THEMES.map((theme) => {
+                  const selected =
+                    settings.theme === "custom" &&
+                    (customThemeState.selectedThemeId === theme.id ||
+                      (!!customThemeState.colors["--background"] &&
+                        getThemeByColors(customThemeState.colors)?.id ===
+                          theme.id));
+                  return (
                     <button
-                      key={value}
+                      key={theme.id}
                       type="button"
-                      data-slot={`appearance-mode-${value}`}
-                      aria-pressed={settings.theme === value}
+                      data-slot={`appearance-theme-${theme.id}`}
+                      aria-pressed={selected}
+                      title={theme.name}
                       className={cn(
-                        "flex items-center justify-center rounded-lg border p-2.5 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground",
-                        settings.theme === value &&
-                          "border-ring ring-2 ring-ring/50",
+                        "flex flex-col items-start gap-1.5 rounded-lg border p-2 text-left transition-colors hover:bg-accent/50",
+                        selected && "border-ring ring-2 ring-ring/50",
                       )}
                       onClick={() => {
-                        updateSetting("theme", value);
+                        // 点一下立即生效：写状态 + 即时应用色板。
+                        // 模式卡片(light/dark/system)由下方既有 effect 自动应用。
+                        updateSetting("theme", "custom");
+                        setCustomThemeState({
+                          selectedThemeId: theme.id,
+                          colors: theme.colors,
+                        });
+                        clearThemeColors();
+                        applyThemeColors(theme.colors);
                       }}
                     >
-                      {t(labelKey)}
-                    </button>
-                  ))}
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.appearance.themeDescription")}
-                </p>
-
-                <div className="text-sm font-medium">
-                  {t("settings.appearance.themePreset")}
-                </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))] gap-2">
-                  {THEMES.map((theme) => {
-                    const selected =
-                      settings.theme === "custom" &&
-                      (customThemeState.selectedThemeId === theme.id ||
-                        (!!customThemeState.colors["--background"] &&
-                          getThemeByColors(customThemeState.colors)?.id ===
-                            theme.id));
-                    return (
-                      <button
-                        key={theme.id}
-                        type="button"
-                        data-slot={`appearance-theme-${theme.id}`}
-                        aria-pressed={selected}
-                        title={theme.name}
-                        className={cn(
-                          "flex flex-col items-start gap-1.5 rounded-lg border p-2 text-left transition-colors hover:bg-accent/50",
-                          selected && "border-ring ring-2 ring-ring/50",
-                        )}
-                        onClick={() => {
-                          // 点一下立即生效：写状态 + 即时应用色板。
-                          // 模式卡片(light/dark/system)由下方既有 effect 自动应用。
-                          updateSetting("theme", "custom");
-                          setCustomThemeState({
-                            selectedThemeId: theme.id,
-                            colors: theme.colors,
-                          });
-                          clearThemeColors();
-                          applyThemeColors(theme.colors);
+                      <span
+                        className="flex w-full items-center justify-between rounded-md border border-border/60 p-1.5"
+                        style={{
+                          backgroundColor: theme.colors["--background"],
                         }}
                       >
                         <span
-                          className="flex w-full items-center justify-between rounded-md border border-border/60 p-1.5"
+                          className="size-3 rounded-full"
                           style={{
-                            backgroundColor: theme.colors["--background"],
+                            backgroundColor: theme.colors["--primary"],
                           }}
-                        >
-                          <span
-                            className="size-3 rounded-full"
-                            style={{
-                              backgroundColor: theme.colors["--primary"],
-                            }}
-                          />
-                          <span
-                            className="size-3 rounded-full"
-                            style={{
-                              backgroundColor: theme.colors["--accent"],
-                            }}
-                          />
-                          <span
-                            className="size-3 rounded-full"
-                            style={{ backgroundColor: theme.colors["--muted"] }}
-                          />
-                          <span
-                            className="size-3 rounded-full"
-                            style={{
-                              backgroundColor: theme.colors["--destructive"],
-                            }}
-                          />
-                        </span>
-                        <span className="w-full truncate text-xs font-medium">
-                          {theme.name}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                        />
+                        <span
+                          className="size-3 rounded-full"
+                          style={{
+                            backgroundColor: theme.colors["--accent"],
+                          }}
+                        />
+                        <span
+                          className="size-3 rounded-full"
+                          style={{ backgroundColor: theme.colors["--muted"] }}
+                        />
+                        <span
+                          className="size-3 rounded-full"
+                          style={{
+                            backgroundColor: theme.colors["--destructive"],
+                          }}
+                        />
+                      </span>
+                      <span className="w-full truncate text-xs font-medium">
+                        {theme.name}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
+            </div>
 
-              {/* Language Section */}
-              <div
-                data-settings-section="language"
-                tabIndex={-1}
-                hidden={!sectionVisible("language")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.language.title")}
+            {/* Language Section */}
+            <div
+              data-settings-section="language"
+              tabIndex={-1}
+              hidden={!sectionVisible("language")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.language.title")}
+              </Label>
+
+              <div className="grid gap-2">
+                <Label htmlFor="language-select" className="text-sm">
+                  {t("settings.language.interface")}
                 </Label>
-
-                <div className="grid gap-2">
-                  <Label htmlFor="language-select" className="text-sm">
-                    {t("settings.language.interface")}
-                  </Label>
-                  <Select
-                    value={selectedLanguage ?? "system"}
-                    onValueChange={(value) => {
-                      setSelectedLanguage(value);
-                    }}
-                    disabled={isLanguageLoading}
-                  >
-                    <SelectTrigger id="language-select">
-                      <SelectValue
-                        placeholder={t("settings.language.selectLanguage")}
-                      />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="system">
-                        {t("settings.language.systemDefault")}
-                      </SelectItem>
-                      {supportedLanguages.map((lang) => (
-                        <SelectItem key={lang.code} value={lang.code}>
-                          {lang.nativeName} ({lang.name})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.language.description")}
-                </p>
-              </div>
-
-              {/* Default Browser Section - hidden in portable mode */}
-              {!systemInfo?.portable && (
-                <div
-                  data-settings-section="default"
-                  tabIndex={-1}
-                  hidden={!sectionVisible("default")}
-                  className="scroll-mt-2 space-y-4 focus:outline-none"
-                >
-                  <div className="flex items-center justify-between">
-                    <Label className="text-base font-medium">
-                      {t("settings.defaultBrowser.title")}
-                    </Label>
-                    <Badge variant={isDefaultBrowser ? "default" : "secondary"}>
-                      {isDefaultBrowser
-                        ? t("common.status.active")
-                        : t("common.status.inactive")}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {t("appFeedback.appliesImmediately")}
-                  </p>
-
-                  <LoadingButton
-                    isLoading={isSettingDefault}
-                    onClick={() => {
-                      handleSetDefaultBrowser().catch((err: unknown) => {
-                        console.error(err);
-                      });
-                    }}
-                    disabled={isDefaultBrowser}
-                    variant={isDefaultBrowser ? "outline" : "default"}
-                    className="w-full"
-                  >
-                    {isDefaultBrowser
-                      ? t("settings.defaultBrowser.alreadyDefault")
-                      : t("settings.defaultBrowser.setAsDefault")}
-                  </LoadingButton>
-
-                  <p className="text-xs text-muted-foreground">
-                    {t("settings.defaultBrowser.description")}
-                  </p>
-                </div>
-              )}
-
-              {/* Default kernel Section */}
-              <div
-                data-settings-section="kernel"
-                tabIndex={-1}
-                hidden={!sectionVisible("kernel")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.kernel.title")}
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.kernel.description")}
-                </p>
                 <Select
-                  value={settings.default_browser_kernel ?? "wayfern"}
+                  value={selectedLanguage ?? "system"}
                   onValueChange={(value) => {
-                    updateSetting("default_browser_kernel", value);
+                    setSelectedLanguage(value);
                   }}
+                  disabled={isLanguageLoading}
                 >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
+                  <SelectTrigger id="language-select">
+                    <SelectValue
+                      placeholder={t("settings.language.selectLanguage")}
+                    />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="wayfern">
-                      {t("settings.kernel.wayfern")}
+                    <SelectItem value="system">
+                      {t("settings.language.systemDefault")}
                     </SelectItem>
-                    <SelectItem value="chromium">
-                      {t("settings.kernel.chromium")}
-                    </SelectItem>
+                    {supportedLanguages.map((lang) => (
+                      <SelectItem key={lang.code} value={lang.code}>
+                        {lang.nativeName} ({lang.name})
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
 
-              {/* Permissions Section - Only show on macOS */}
-              {isMacOS && (
-                <div
-                  data-settings-section="permissions"
-                  tabIndex={-1}
-                  hidden={!sectionVisible("permissions")}
-                  className="scroll-mt-2 space-y-4 focus:outline-none"
-                >
+              <p className="text-xs text-muted-foreground">
+                {t("settings.language.description")}
+              </p>
+            </div>
+
+            {/* Default Browser Section - hidden in portable mode */}
+            {!systemInfo?.portable && (
+              <div
+                data-settings-section="default"
+                tabIndex={-1}
+                hidden={!sectionVisible("default")}
+                className="scroll-mt-2 space-y-4 focus:outline-none"
+              >
+                <div className="flex items-center justify-between">
                   <Label className="text-base font-medium">
-                    {t("settings.permissions.title")}
+                    {t("settings.defaultBrowser.title")}
                   </Label>
-                  <p className="text-xs text-muted-foreground">
-                    {t("appFeedback.appliesImmediately")}
-                  </p>
-
-                  {isLoadingPermissions ? (
-                    <div className="text-sm text-muted-foreground">
-                      {t("settings.permissions.loading")}
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {permissions.map((permission) => (
-                        <div
-                          key={permission.permission_type}
-                          className="flex items-center justify-between rounded-lg border p-3"
-                        >
-                          <div className="flex items-center gap-x-3">
-                            {getPermissionIcon(permission.permission_type)}
-                            <div>
-                              <div className="text-sm font-medium">
-                                {getPermissionDisplayName(
-                                  permission.permission_type,
-                                )}
-                              </div>
-                              <div className="text-xs text-muted-foreground">
-                                {permission.description}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-x-2">
-                            {getStatusBadge(permission.isGranted)}
-                            {!permission.isGranted && (
-                              <LoadingButton
-                                size="sm"
-                                isLoading={
-                                  requestingPermission ===
-                                  permission.permission_type
-                                }
-                                onClick={() => {
-                                  handleRequestPermission(
-                                    permission.permission_type,
-                                  ).catch((err: unknown) => {
-                                    console.error(err);
-                                  });
-                                }}
-                              >
-                                {t("common.buttons.grant")}
-                              </LoadingButton>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <p className="text-base/7 text-pretty text-muted-foreground sm:text-sm/6">
-                    {t("settings.permissions.description")}
-                  </p>
+                  <Badge variant={isDefaultBrowser ? "default" : "secondary"}>
+                    {isDefaultBrowser
+                      ? t("common.status.active")
+                      : t("common.status.inactive")}
+                  </Badge>
                 </div>
-              )}
-
-              {/* Integrations Section */}
-              <div
-                data-settings-section="integrations"
-                tabIndex={-1}
-                hidden={!sectionVisible("integrations")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.integrations.title")}
-                </Label>
-                <p className="text-base/7 text-pretty text-muted-foreground sm:text-sm/6">
-                  {t("settings.integrations.description")}
+                <p className="text-xs text-muted-foreground">
+                  {t("appFeedback.appliesImmediately")}
                 </p>
-                <RippleButton
-                  variant="outline"
-                  className="w-full"
-                  onClick={onIntegrationsOpen}
-                >
-                  {t("integrations.openSettings")}
-                </RippleButton>
-              </div>
-
-              {/* Data directory Section */}
-              <div
-                data-settings-section="dataRoot"
-                tabIndex={-1}
-                hidden={!sectionVisible("dataRoot")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.dataRoot.title")}
-                </Label>
-                <DataRootSetting />
-              </div>
-
-              {/* Advanced Section */}
-              <div
-                data-settings-section="advanced"
-                tabIndex={-1}
-                hidden={!sectionVisible("advanced")}
-                className="scroll-mt-2 space-y-4 focus:outline-none"
-              >
-                <Label className="text-base font-medium">
-                  {t("settings.advanced.title")}
-                </Label>
-
-                <div className="flex items-start gap-x-3 rounded-lg border p-3">
-                  <Checkbox
-                    id="keep-decrypted-profiles-in-ram"
-                    checked={settings.keep_decrypted_profiles_in_ram ?? false}
-                    onCheckedChange={(checked) => {
-                      updateSetting(
-                        "keep_decrypted_profiles_in_ram",
-                        checked as boolean,
-                      );
-                    }}
-                  />
-                  <div className="space-y-1">
-                    <Label
-                      htmlFor="keep-decrypted-profiles-in-ram"
-                      className="text-sm font-medium"
-                    >
-                      {t("settings.keepDecryptedProfilesInRam")}
-                    </Label>
-                    <p className="text-xs text-muted-foreground">
-                      {t("settings.keepDecryptedProfilesInRamDescription")}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="grid gap-2 rounded-lg border p-3">
-                  <Label
-                    htmlFor="trash-retention-select"
-                    className="text-sm font-medium"
-                  >
-                    {t("settings.trashRetention")}
-                  </Label>
-                  <Select
-                    value={String(
-                      settings.trash_retention_days ??
-                        DEFAULT_TRASH_RETENTION_DAYS,
-                    )}
-                    onValueChange={(value) => {
-                      updateSetting("trash_retention_days", Number(value));
-                    }}
-                  >
-                    <SelectTrigger
-                      id="trash-retention-select"
-                      data-slot="trash-retention-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {trashRetentionOptions(
-                        settings.trash_retention_days ??
-                          DEFAULT_TRASH_RETENTION_DAYS,
-                      ).map((days) => (
-                        <SelectItem key={days} value={String(days)}>
-                          {t("settings.trashRetentionDays", { count: days })}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("settings.trashRetentionDescription")}
-                  </p>
-                </div>
 
                 <LoadingButton
-                  isLoading={isClearingCache}
+                  isLoading={isSettingDefault}
                   onClick={() => {
-                    handleClearCache().catch((err: unknown) => {
+                    handleSetDefaultBrowser().catch((err: unknown) => {
                       console.error(err);
                     });
                   }}
-                  variant="outline"
+                  disabled={isDefaultBrowser}
+                  variant={isDefaultBrowser ? "outline" : "default"}
                   className="w-full"
                 >
-                  {t("settings.advanced.clearCache")}
+                  {isDefaultBrowser
+                    ? t("settings.defaultBrowser.alreadyDefault")
+                    : t("settings.defaultBrowser.setAsDefault")}
                 </LoadingButton>
 
                 <p className="text-xs text-muted-foreground">
-                  {t("settings.advanced.clearCacheDescription")}
+                  {t("settings.defaultBrowser.description")}
                 </p>
-
-                <div className="grid grid-cols-2 gap-2 pt-2">
-                  <RippleButton
-                    variant="outline"
-                    className="text-xs"
-                    onClick={async () => {
-                      try {
-                        const content = await invoke<string>("read_log_files");
-                        await writeClipboardText(content);
-                        showSuccessToast(
-                          t("settings.advanced.copyLogsSuccess"),
-                        );
-                      } catch (err) {
-                        showErrorToast(String(err));
-                      }
-                    }}
-                  >
-                    {t("settings.advanced.copyLogs")}
-                  </RippleButton>
-                  <RippleButton
-                    variant="outline"
-                    className="text-xs"
-                    onClick={async () => {
-                      try {
-                        await invoke("open_log_directory");
-                      } catch (err) {
-                        showErrorToast(String(err));
-                      }
-                    }}
-                  >
-                    {t("settings.advanced.openLogDir")}
-                  </RippleButton>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.advanced.copyLogsDescription")}
-                </p>
-
-                <div className="flex items-center justify-between gap-3 border-t pt-3">
-                  <div className="min-w-0 flex-1">
-                    <span className="text-sm font-medium">
-                      {t("settings.privacy.consistencyWarning")}
-                    </span>
-                    <span className="block text-xs text-muted-foreground">
-                      {t("settings.privacy.consistencyWarningDescription")}
-                    </span>
-                  </div>
-                  <AnimatedSwitch
-                    aria-label={t("settings.privacy.consistencyWarning")}
-                    checked={!(settings.fingerprint_gate_disabled ?? false)}
-                    onCheckedChange={(v) => {
-                      updateSetting("fingerprint_gate_disabled", v !== true);
-                    }}
-                  />
-                </div>
-
-                <div className="flex items-start justify-between gap-x-3 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <span className="text-sm font-medium">
-                      {t("settings.privacy.vpnExtensionWarning")}
-                    </span>
-                    <span className="block text-xs text-muted-foreground">
-                      {t("settings.privacy.vpnExtensionWarningDescription")}
-                    </span>
-                  </div>
-                  <AnimatedSwitch
-                    aria-label={t("settings.privacy.vpnExtensionWarning")}
-                    checked={
-                      !(settings.vpn_extension_warning_disabled ?? false)
-                    }
-                    onCheckedChange={(v) => {
-                      updateSetting(
-                        "vpn_extension_warning_disabled",
-                        v !== true,
-                      );
-                    }}
-                  />
-                </div>
-
-                <div className="border-t pt-3">
-                  <LoadingButton
-                    isLoading={isClearingTraffic}
-                    variant="outline"
-                    className="w-full"
-                    onClick={() => {
-                      handleClearTraffic().catch((err: unknown) => {
-                        console.error(err);
-                      });
-                    }}
-                  >
-                    {t("settings.privacy.clearTraffic")}
-                  </LoadingButton>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {t("settings.privacy.clearTrafficDescription")}
-                  </p>
-                </div>
               </div>
+            )}
 
-              {/* More Section — where the entries of the rail's former
-                  "更多功能" menu live now. */}
+            {/* Default kernel Section */}
+            <div
+              data-settings-section="kernel"
+              tabIndex={-1}
+              hidden={!sectionVisible("kernel")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.kernel.title")}
+              </Label>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.kernel.description")}
+              </p>
+              <Select
+                value={settings.default_browser_kernel ?? "wayfern"}
+                onValueChange={(value) => {
+                  updateSetting("default_browser_kernel", value);
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="wayfern">
+                    {t("settings.kernel.wayfern")}
+                  </SelectItem>
+                  <SelectItem value="chromium">
+                    {t("settings.kernel.chromium")}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* Permissions Section - Only show on macOS */}
+            {isMacOS && (
               <div
-                data-settings-section="misc"
+                data-settings-section="permissions"
                 tabIndex={-1}
-                hidden={!sectionVisible("misc")}
+                hidden={!sectionVisible("permissions")}
                 className="scroll-mt-2 space-y-4 focus:outline-none"
               >
                 <Label className="text-base font-medium">
-                  {t("settings.misc.title")}
+                  {t("settings.permissions.title")}
                 </Label>
+                <p className="text-xs text-muted-foreground">
+                  {t("appFeedback.appliesImmediately")}
+                </p>
 
-                <div className="grid gap-2">
-                  {MISC_ITEMS.map(
-                    ({ target, Icon, labelKey, descriptionKey }) => (
-                      <button
-                        key={target}
-                        type="button"
-                        data-slot={`settings-misc-${target}`}
-                        disabled={!onOpenMore}
-                        onClick={() => onOpenMore?.(target)}
-                        className="flex w-full items-center gap-3 rounded-lg border p-3 text-left transition-colors duration-100 hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+                {isLoadingPermissions ? (
+                  <div className="text-sm text-muted-foreground">
+                    {t("settings.permissions.loading")}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {permissions.map((permission) => (
+                      <div
+                        key={permission.permission_type}
+                        className="flex items-center justify-between rounded-lg border p-3"
                       >
-                        <Icon className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="flex min-w-0 flex-col">
-                          <span className="truncate text-sm font-medium">
-                            {t(labelKey)}
-                          </span>
-                          <span className="truncate text-xs text-muted-foreground">
-                            {t(descriptionKey)}
-                          </span>
-                        </span>
-                      </button>
-                    ),
-                  )}
+                        <div className="flex items-center gap-x-3">
+                          {getPermissionIcon(permission.permission_type)}
+                          <div>
+                            <div className="text-sm font-medium">
+                              {getPermissionDisplayName(
+                                permission.permission_type,
+                              )}
+                            </div>
+                            <div className="text-xs text-muted-foreground">
+                              {permission.description}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-x-2">
+                          {getStatusBadge(permission.isGranted)}
+                          {!permission.isGranted && (
+                            <LoadingButton
+                              size="sm"
+                              isLoading={
+                                requestingPermission ===
+                                permission.permission_type
+                              }
+                              onClick={() => {
+                                handleRequestPermission(
+                                  permission.permission_type,
+                                ).catch((err: unknown) => {
+                                  console.error(err);
+                                });
+                              }}
+                            >
+                              {t("common.buttons.grant")}
+                            </LoadingButton>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <p className="text-base/7 text-pretty text-muted-foreground sm:text-sm/6">
+                  {t("settings.permissions.description")}
+                </p>
+              </div>
+            )}
+
+            {/* Integrations Section */}
+            <div
+              data-settings-section="integrations"
+              tabIndex={-1}
+              hidden={!sectionVisible("integrations")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.integrations.title")}
+              </Label>
+              <p className="text-base/7 text-pretty text-muted-foreground sm:text-sm/6">
+                {t("settings.integrations.description")}
+              </p>
+              <RippleButton
+                variant="outline"
+                className="w-full"
+                onClick={onIntegrationsOpen}
+              >
+                {t("integrations.openSettings")}
+              </RippleButton>
+            </div>
+
+            {/* Data directory Section */}
+            <div
+              data-settings-section="dataRoot"
+              tabIndex={-1}
+              hidden={!sectionVisible("dataRoot")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.dataRoot.title")}
+              </Label>
+              <DataRootSetting />
+            </div>
+
+            {/* Advanced Section */}
+            <div
+              data-settings-section="advanced"
+              tabIndex={-1}
+              hidden={!sectionVisible("advanced")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.advanced.title")}
+              </Label>
+
+              <div className="flex items-start gap-x-3 rounded-lg border p-3">
+                <Checkbox
+                  id="keep-decrypted-profiles-in-ram"
+                  checked={settings.keep_decrypted_profiles_in_ram ?? false}
+                  onCheckedChange={(checked) => {
+                    updateSetting(
+                      "keep_decrypted_profiles_in_ram",
+                      checked as boolean,
+                    );
+                  }}
+                />
+                <div className="space-y-1">
+                  <Label
+                    htmlFor="keep-decrypted-profiles-in-ram"
+                    className="text-sm font-medium"
+                  >
+                    {t("settings.keepDecryptedProfilesInRam")}
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    {t("settings.keepDecryptedProfilesInRamDescription")}
+                  </p>
                 </div>
               </div>
 
-              {matchingSections.length === 0 && (
-                <p role="status" className="py-6 text-sm text-muted-foreground">
-                  {t("common.noResults")}
+              <div className="grid gap-2 rounded-lg border p-3">
+                <Label
+                  htmlFor="trash-retention-select"
+                  className="text-sm font-medium"
+                >
+                  {t("settings.trashRetention")}
+                </Label>
+                <Select
+                  value={String(
+                    settings.trash_retention_days ??
+                      DEFAULT_TRASH_RETENTION_DAYS,
+                  )}
+                  onValueChange={(value) => {
+                    updateSetting("trash_retention_days", Number(value));
+                  }}
+                >
+                  <SelectTrigger
+                    id="trash-retention-select"
+                    data-slot="trash-retention-select"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {trashRetentionOptions(
+                      settings.trash_retention_days ??
+                        DEFAULT_TRASH_RETENTION_DAYS,
+                    ).map((days) => (
+                      <SelectItem key={days} value={String(days)}>
+                        {t("settings.trashRetentionDays", { count: days })}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {t("settings.trashRetentionDescription")}
                 </p>
-              )}
-              {/* System Info */}
-              {systemInfo && !needle && (
-                <div className="border-t pt-2">
-                  <p className="font-mono text-xs whitespace-pre-line text-muted-foreground select-all">
-                    {`BW Browser ${systemInfo.app_version}\n${systemInfo.os} ${systemInfo.arch}${systemInfo.portable ? " (portable)" : ""}`}
-                  </p>
-                </div>
-              )}
-            </fieldset>
-          </div>
+              </div>
 
-          <div
-            data-slot="settings-feedback"
-            className="mx-auto w-full max-w-4xl shrink-0 py-2 text-xs"
-          >
-            {saveError ? (
-              <p role="alert" className="break-words text-destructive-text">
-                {saveError}
-              </p>
-            ) : (
-              <p
-                role="status"
-                className="flex min-h-5 items-center gap-2 text-muted-foreground"
-              >
-                {!hasChanges && saved && <ConfirmationMark />}
-                {isLoading
-                  ? t("common.buttons.loading")
-                  : isSaving
-                    ? t("common.buttons.saving")
-                    : hasChanges
-                      ? t("appFeedback.pendingChanges", {
-                          count: pendingChanges.length,
-                        })
-                      : saved
-                        ? t("common.buttons.saved")
-                        : t("appFeedback.noChanges")}
-              </p>
-            )}
-            {hasChanges && (
-              <details className="mt-1">
-                <summary className="cursor-pointer py-1 font-medium">
-                  {t("appFeedback.reviewChanges")}
-                </summary>
-                <ul className="max-h-28 overflow-y-auto py-1">
-                  {pendingChanges.map((label) => (
-                    <li key={label} className="py-0.5">
-                      {label}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-          </div>
-          {subPage ? (
-            <div className="mx-auto flex w-full max-w-4xl shrink-0 items-center justify-end gap-2 pt-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                data-slot="settings-discard"
-                onClick={discardChanges}
-                disabled={!hasChanges || isSaving}
-              >
-                {t("appFeedback.discardChanges")}
-              </Button>
               <LoadingButton
-                size="sm"
-                isLoading={isSaving}
+                isLoading={isClearingCache}
                 onClick={() => {
-                  handleSave().catch((err: unknown) => {
-                    console.error(err);
-                  });
-                }}
-                disabled={isLoading || !hasChanges}
-              >
-                {t("common.buttons.saveSettings")}
-              </LoadingButton>
-              <LoadingButton
-                size="sm"
-                isLoading={isLoggingOut}
-                onClick={() => {
-                  handleLogout().catch((err: unknown) => {
+                  handleClearCache().catch((err: unknown) => {
                     console.error(err);
                   });
                 }}
                 variant="outline"
-                className="text-destructive hover:text-destructive"
+                className="w-full"
               >
-                退出登录
+                {t("settings.advanced.clearCache")}
               </LoadingButton>
+
+              <p className="text-xs text-muted-foreground">
+                {t("settings.advanced.clearCacheDescription")}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2 pt-2">
+                <RippleButton
+                  variant="outline"
+                  className="text-xs"
+                  onClick={async () => {
+                    try {
+                      const content = await invoke<string>("read_log_files");
+                      await writeClipboardText(content);
+                      showSuccessToast(t("settings.advanced.copyLogsSuccess"));
+                    } catch (err) {
+                      showErrorToast(String(err));
+                    }
+                  }}
+                >
+                  {t("settings.advanced.copyLogs")}
+                </RippleButton>
+                <RippleButton
+                  variant="outline"
+                  className="text-xs"
+                  onClick={async () => {
+                    try {
+                      await invoke("open_log_directory");
+                    } catch (err) {
+                      showErrorToast(String(err));
+                    }
+                  }}
+                >
+                  {t("settings.advanced.openLogDir")}
+                </RippleButton>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.advanced.copyLogsDescription")}
+              </p>
+
+              <div className="flex items-center justify-between gap-3 border-t pt-3">
+                <div className="min-w-0 flex-1">
+                  <span className="text-sm font-medium">
+                    {t("settings.privacy.consistencyWarning")}
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {t("settings.privacy.consistencyWarningDescription")}
+                  </span>
+                </div>
+                <AnimatedSwitch
+                  aria-label={t("settings.privacy.consistencyWarning")}
+                  checked={!(settings.fingerprint_gate_disabled ?? false)}
+                  onCheckedChange={(v) => {
+                    updateSetting("fingerprint_gate_disabled", v !== true);
+                  }}
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-x-3 rounded-lg border p-3">
+                <div className="min-w-0 flex-1">
+                  <span className="text-sm font-medium">
+                    {t("settings.privacy.vpnExtensionWarning")}
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {t("settings.privacy.vpnExtensionWarningDescription")}
+                  </span>
+                </div>
+                <AnimatedSwitch
+                  aria-label={t("settings.privacy.vpnExtensionWarning")}
+                  checked={!(settings.vpn_extension_warning_disabled ?? false)}
+                  onCheckedChange={(v) => {
+                    updateSetting("vpn_extension_warning_disabled", v !== true);
+                  }}
+                />
+              </div>
+
+              <div className="border-t pt-3">
+                <LoadingButton
+                  isLoading={isClearingTraffic}
+                  variant="outline"
+                  className="w-full"
+                  onClick={() => {
+                    handleClearTraffic().catch((err: unknown) => {
+                      console.error(err);
+                    });
+                  }}
+                >
+                  {t("settings.privacy.clearTraffic")}
+                </LoadingButton>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {t("settings.privacy.clearTrafficDescription")}
+                </p>
+              </div>
             </div>
+
+            {/* More Section — where the entries of the rail's former
+                  "更多功能" menu live now. */}
+            <div
+              data-settings-section="misc"
+              tabIndex={-1}
+              hidden={!sectionVisible("misc")}
+              className="scroll-mt-2 space-y-4 focus:outline-none"
+            >
+              <Label className="text-base font-medium">
+                {t("settings.misc.title")}
+              </Label>
+
+              <div className="grid gap-2">
+                {MISC_ITEMS.map(
+                  ({ target, Icon, labelKey, descriptionKey }) => (
+                    <button
+                      key={target}
+                      type="button"
+                      data-slot={`settings-misc-${target}`}
+                      disabled={!onOpenMore}
+                      onClick={() => onOpenMore?.(target)}
+                      className="flex w-full items-center gap-3 rounded-lg border p-3 text-left transition-colors duration-100 hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      <Icon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate text-sm font-medium">
+                          {t(labelKey)}
+                        </span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {t(descriptionKey)}
+                        </span>
+                      </span>
+                    </button>
+                  ),
+                )}
+              </div>
+            </div>
+
+            {matchingSections.length === 0 && (
+              <p role="status" className="py-6 text-sm text-muted-foreground">
+                {t("common.noResults")}
+              </p>
+            )}
+            {/* System Info */}
+            {systemInfo && !needle && (
+              <div className="border-t pt-2">
+                <p className="font-mono text-xs whitespace-pre-line text-muted-foreground select-all">
+                  {`BW Browser ${systemInfo.app_version}\n${systemInfo.os} ${systemInfo.arch}${systemInfo.portable ? " (portable)" : ""}`}
+                </p>
+              </div>
+            )}
+          </fieldset>
+        </div>
+
+        <div
+          data-slot="settings-feedback"
+          className="mx-auto w-full max-w-4xl shrink-0 py-2 text-xs"
+        >
+          {saveError ? (
+            <p role="alert" className="break-words text-destructive-text">
+              {saveError}
+            </p>
           ) : (
-            <DialogFooter className="shrink-0">
-              <RippleButton variant="outline" onClick={handleClose}>
-                {t("common.buttons.cancel")}
-              </RippleButton>
-              <LoadingButton
-                isLoading={isSaving}
-                onClick={() => {
-                  handleSave().catch((err: unknown) => {
-                    console.error(err);
-                  });
-                }}
-                disabled={isLoading || !hasChanges}
-              >
-                {t("common.buttons.saveSettings")}
-              </LoadingButton>
-              <LoadingButton
-                isLoading={isLoggingOut}
-                onClick={() => {
-                  handleLogout().catch((err: unknown) => {
-                    console.error(err);
-                  });
-                }}
-                variant="outline"
-                className="text-destructive hover:text-destructive"
-              >
-                退出登录
-              </LoadingButton>
-            </DialogFooter>
+            <p
+              role="status"
+              className="flex min-h-5 items-center gap-2 text-muted-foreground"
+            >
+              {!hasChanges && saved && <ConfirmationMark />}
+              {isLoading
+                ? t("common.buttons.loading")
+                : isSaving
+                  ? t("common.buttons.saving")
+                  : hasChanges
+                    ? t("appFeedback.pendingChanges", {
+                        count: pendingChanges.length,
+                      })
+                    : saved
+                      ? t("common.buttons.saved")
+                      : t("appFeedback.noChanges")}
+            </p>
           )}
-        </DialogContent>
-      </Dialog>
-    </>
+          {hasChanges && (
+            <details className="mt-1">
+              <summary className="cursor-pointer py-1 font-medium">
+                {t("appFeedback.reviewChanges")}
+              </summary>
+              <ul className="max-h-28 overflow-y-auto py-1">
+                {pendingChanges.map((label) => (
+                  <li key={label} className="py-0.5">
+                    {label}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+        {subPage ? (
+          <div className="mx-auto flex w-full max-w-4xl shrink-0 items-center justify-end gap-2 pt-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              data-slot="settings-discard"
+              onClick={discardChanges}
+              disabled={!hasChanges || isSaving}
+            >
+              {t("appFeedback.discardChanges")}
+            </Button>
+            <LoadingButton
+              size="sm"
+              isLoading={isSaving}
+              onClick={() => {
+                handleSave().catch((err: unknown) => {
+                  console.error(err);
+                });
+              }}
+              disabled={isLoading || !hasChanges}
+            >
+              {t("common.buttons.saveSettings")}
+            </LoadingButton>
+            <LoadingButton
+              size="sm"
+              isLoading={isLoggingOut}
+              onClick={() => {
+                handleLogout().catch((err: unknown) => {
+                  console.error(err);
+                });
+              }}
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+            >
+              退出登录
+            </LoadingButton>
+          </div>
+        ) : (
+          <DialogFooter className="shrink-0">
+            <RippleButton variant="outline" onClick={handleClose}>
+              {t("common.buttons.cancel")}
+            </RippleButton>
+            <LoadingButton
+              isLoading={isSaving}
+              onClick={() => {
+                handleSave().catch((err: unknown) => {
+                  console.error(err);
+                });
+              }}
+              disabled={isLoading || !hasChanges}
+            >
+              {t("common.buttons.saveSettings")}
+            </LoadingButton>
+            <LoadingButton
+              isLoading={isLoggingOut}
+              onClick={() => {
+                handleLogout().catch((err: unknown) => {
+                  console.error(err);
+                });
+              }}
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+            >
+              退出登录
+            </LoadingButton>
+          </DialogFooter>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }

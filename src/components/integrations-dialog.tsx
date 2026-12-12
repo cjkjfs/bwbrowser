@@ -1034,7 +1034,7 @@ export function IntegrationsDialog({
                             />
                           </div>
                           <pre className="overflow-x-auto rounded bg-background p-3 font-mono text-[11px] whitespace-pre">
-                            {`我的 bwbrowser 本地API地址是 http://127.0.0.1:${apiServerPort ?? settings.api_port}，Token 是 ${settings.api_token ? settings.api_token.slice(0, 6) + "…" : "${TOKEN}"}，请用它操控我的指纹浏览器。`}
+                            {`我的 bwbrowser 本地API地址是 http://127.0.0.1:${apiServerPort ?? settings.api_port}，Token 是 ${settings.api_token ? `${settings.api_token.slice(0, 6)}…` : "${TOKEN}"}，请用它操控我的指纹浏览器。`}
                           </pre>
                           <span className="text-[10px] text-muted-foreground">
                             {`复制上面这段话，粘贴到 WorkBuddy 聊天框即可开始指挥。Token 会完整复制（预览中打码）。`}

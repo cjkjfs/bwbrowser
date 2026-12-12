@@ -8,7 +8,7 @@
 //! 判定点（下载链路）先 `pull_remote` 一次再读取，保证开关即时生效；
 //! 写操作推送失败回滚本地并报错，让本地永远跟云端一致。
 //!
-//! 下载 Cookie 提取完整优先级：前台运行中的浏览器窗口（video_downloader）→
+//! 下载 Cookie 提取完整优先级：嗅探来源窗口直取（video_downloader）→
 //! 本清单（云端勾选顺序）。旧「下载设置单选 cookie_account_id」已移除：
 //! 代理跟随/云端解析兜底改用 `first_cookie_account()`（清单第一个账号），
 //! 嗅探识别按钮绑定改由 `sync_sniffer_binding_from_cookie_sources()` 跟随本清单。

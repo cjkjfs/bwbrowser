@@ -93,6 +93,22 @@ fn extensions_base_dir() -> PathBuf {
   crate::app_dirs::extensions_dir()
 }
 
+/// 递归复制目录（嗅探扩展分身用）。保留文件内容与子目录结构，权限用默认。
+pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+  fs::create_dir_all(dest)?;
+  for entry in fs::read_dir(src)? {
+    let entry = entry?;
+    let ty = entry.file_type()?;
+    let to = dest.join(entry.file_name());
+    if ty.is_dir() {
+      copy_dir_recursive(&entry.path(), &to)?;
+    } else if ty.is_file() {
+      fs::copy(entry.path(), &to)?;
+    }
+  }
+  Ok(())
+}
+
 /// 内置「视频嗅探下载」扩展的打包资源目录（登录链路解析后注册）。
 /// 嗅探不进扩展库：这里是注入的唯一正式来源；扩展管理里因此永远
 /// 看不到、也删不掉嗅探。
@@ -1642,6 +1658,58 @@ impl ExtensionManager {
       })
   }
 
+  /// 按 profile 生成本嗅探扩展的独立分身，并把窗口身份写进扩展目录。
+  ///
+  /// 背景：所有窗口共用同一份扩展目录时，嗅探「下载」按钮 POST 到主程序
+  /// 只有 URL，主程序不知道是哪个窗口发的——Cookie 提取只能靠「前台窗口」
+  /// 猜，用户点下载那一刻焦点已切走就提取错窗口。给每个 profile 复制一份
+  /// 扩展（Chromium 对不同加载路径的 unpacked 扩展分配不同 extension id），
+  /// 并落一个 `bwbrowser_profile.json`，扩展运行时读它随请求上报身份，
+  /// 主程序即可「点哪个窗口的下载按钮 → 用哪个窗口的 Cookie」。
+  ///
+  /// 每次启动都重建（4 个小文件，开销可忽略）：应用升级后扩展代码即时更新，
+  /// 分身目录随浏览器退出被 cleanup_unpacked_for_profile 清掉。
+  /// 返回 None 时调用方回落到共享目录（linked_sniffer_path）。
+  pub fn staged_sniffer_path_for_profile(profile_id: &str, profile_name: &str) -> Option<String> {
+    let src = sniffer_resource_dir()?;
+    if !src.join("manifest.json").exists() {
+      return None;
+    }
+    let dest = extensions_base_dir()
+      .join("sniffer_staging")
+      .join(profile_id);
+    if dest.exists() {
+      let _ = fs::remove_dir_all(&dest);
+    }
+    fs::create_dir_all(&dest).ok()?;
+    match copy_dir_recursive(&src, &dest) {
+      Ok(()) => {}
+      Err(e) => {
+        log::warn!("嗅探扩展分身复制失败（profile {profile_id}）: {e}，回落共享目录");
+        let _ = fs::remove_dir_all(&dest);
+        return None;
+      }
+    }
+    let identity = serde_json::json!({
+      "profile_id": profile_id,
+      "profile_name": profile_name,
+    });
+    fs::write(
+      dest.join("bwbrowser_profile.json"),
+      serde_json::to_string_pretty(&identity).ok()?,
+    )
+    .ok()?;
+    Some(dest.to_string_lossy().into_owned())
+  }
+
+  /// 嗅探扩展分身的根目录（主程序按 profile_id 反查身份用不到文件系统，
+  /// 但预览/清理时需要知道落点）。
+  pub fn sniffer_staging_dir_for_profile(profile_id: &str) -> PathBuf {
+    extensions_base_dir()
+      .join("sniffer_staging")
+      .join(profile_id)
+  }
+
   /// Drop a profile's staged extension copies once its browser has exited.
   /// Nothing reads them after that, and they are plaintext extension code left
   /// on disk.
@@ -1650,6 +1718,16 @@ impl ExtensionManager {
     if dir.exists() {
       if let Err(e) = fs::remove_dir_all(&dir) {
         log::warn!("Failed to clean staged extensions for profile {profile_id}: {e}");
+      }
+    }
+    // 嗅探扩展分身同生命周期：浏览器退出即清（下次启动会按当前身份重建）。
+    // 保留到退出才清而非启动时清：退出瞬间删掉，下次启动若身份没变直接复用
+    // 的逻辑就失效了——改为退出清 + 启动建，分身目录的存在本身就代表
+    // 「该窗口上次启动时的身份」，与 cookie 提取无冲突（身份以 marker 为准）。
+    let sniffer_dir = Self::sniffer_staging_dir_for_profile(profile_id);
+    if sniffer_dir.exists() {
+      if let Err(e) = fs::remove_dir_all(&sniffer_dir) {
+        log::warn!("Failed to clean sniffer staging for profile {profile_id}: {e}");
       }
     }
   }
