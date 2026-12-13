@@ -139,3 +139,14 @@ test-output.txt
 
 # WorkBuddy host runtime temp artifacts (never tracked)
 /.workbuddy/tmp/
+
+# Temp probe scripts at repo root (never tracked)
+/tmp_*.py
+
+# Qoder scratch probes (never tracked)
+/.qoder-scratch/
+
+# WorkBuddy local reports & server-file reference copies (never tracked)
+/.workbuddy/*.tsv
+/.workbuddy/*_confirm_list.txt
+/.workbuddy/*.php
