@@ -67,6 +67,12 @@ interface Props {
     onChange: (active: boolean) => void;
     purchaseActive?: boolean;
   };
+  /** 工具库 TAB（2026-12-13）：页面内嵌视图切换（同爆文库模式）。
+      清单为空时整个字段不传 → TAB 不显示。 */
+  toolsTab?: {
+    active: boolean;
+    onChange: (active: boolean) => void;
+  };
 }
 
 /**
@@ -215,6 +221,20 @@ function FlameIcon({ className }: { className?: string }) {
 }
 
 /**
+ * 工具库 TAB 彩色图标（2026-12-13）：扳手造型，青色固定填充，呼应「工具」。
+ */
+function ToolsIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path
+        d="M21.2 6.4a5.4 5.4 0 0 1-7.3 6.6L7.6 19.3a2.1 2.1 0 0 1-3-3l6.3-6.3a5.4 5.4 0 0 1 6.6-7.3l-3 3 .7 2.8 2.8.7 3.2-2.8z"
+        fill="#14b8a6"
+      />
+    </svg>
+  );
+}
+
+/**
  * 标题栏左上角用户/公司信息区（2026-12-02 方案 A）：头像放大（34px）
  * 左侧贯通两行；第一行 = 用户名 + 职位，第二行 = 公司名 + 会员类型
  * （彩色文字，点击 → 拉取 PHP 服务器套餐充值页 auto_login URL → 派发
@@ -345,6 +365,7 @@ const HomeHeader = ({
   onGroupSelect,
   pageTitle,
   baowenkuTab,
+  toolsTab,
 }: Props) => {
   const { t } = useTranslation();
   const profileDrag = useProfileGroupDrag();
@@ -543,11 +564,16 @@ const HomeHeader = ({
           type="button"
           className={cn(
             "flex min-w-16 flex-col items-center justify-center gap-0.5 rounded px-3 py-1 text-xs font-medium transition-colors",
-            baowenkuTab && (baowenkuTab.active || baowenkuTab.purchaseActive)
+            (baowenkuTab &&
+              (baowenkuTab.active || baowenkuTab.purchaseActive)) ||
+              toolsTab?.active
               ? "text-muted-foreground hover:text-foreground"
               : "bg-primary text-primary-foreground",
           )}
-          onClick={() => baowenkuTab?.onChange(false)}
+          onClick={() => {
+            baowenkuTab?.onChange(false);
+            toolsTab?.onChange(false);
+          }}
         >
           <DashboardIcon className="size-4 shrink-0" />
           <span className="leading-none">工作台</span>
@@ -565,6 +591,21 @@ const HomeHeader = ({
           <FlameIcon className="size-4 shrink-0" />
           <span className="leading-none">爆文库</span>
         </button>
+        {toolsTab && (
+          <button
+            type="button"
+            className={cn(
+              "flex min-w-16 flex-col items-center justify-center gap-0.5 rounded px-3 py-1 text-xs font-medium transition-colors",
+              toolsTab.active
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            onClick={() => toolsTab.onChange(true)}
+          >
+            <ToolsIcon className="size-4 shrink-0" />
+            <span className="leading-none">工具库</span>
+          </button>
+        )}
       </div>
 
       {/* pageTitle（2026-12-02）：不再渲染标题文字——爆文库 TAB 右侧不显示

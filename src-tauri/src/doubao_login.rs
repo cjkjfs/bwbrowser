@@ -251,6 +251,7 @@ pub(crate) async fn launch_like_cloud_account(
     account.proxy_node.clone(),
     Some("doubao".to_string()),
     None,
+    None, // 🧬 target_platform：豆包入口不按筛选条开派生页
   )
   .await?;
   bind_existing_profile(account).ok_or_else(|| "浏览器已启动但未找到对应环境".to_string())

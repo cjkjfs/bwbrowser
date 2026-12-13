@@ -137,6 +137,7 @@ mod cloud_domain;
 mod cloud_errors;
 pub mod cloud_proxy_manager;
 mod commercial_license;
+mod common_tools;
 mod cookie_bot;
 pub mod cookie_health;
 mod cookie_manager;
@@ -4186,6 +4187,10 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_views_increment,
       bwbrowser_cloud::bwbrowser_open_vps_login,
       bwbrowser_cloud::bwbrowser_get_baowenku_url,
+      common_tools::common_tools_list,
+      common_tools::common_tools_installed_map,
+      common_tools::common_tools_reset_installed,
+      common_tools::common_tools_batch_install,
       bwbrowser_cloud::bwbrowser_get_purchase_url,
       bwbrowser_cloud::bwbrowser_get_vps_profile_info,
       bwbrowser_cloud::bwbrowser_set_vps_proxy,
@@ -4197,6 +4202,7 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_get_account_summary,
       bwbrowser_cloud::bwbrowser_get_owner_profile_map,
       bwbrowser_cloud::bwbrowser_platform_names,
+      bwbrowser_cloud::bwbrowser_derived_platforms,
       bwbrowser_cloud::bwbrowser_list_cloud_users,
       bwbrowser_cloud::bwbrowser_list_companies,
       bwbrowser_cloud::bwbrowser_save_user_setting,

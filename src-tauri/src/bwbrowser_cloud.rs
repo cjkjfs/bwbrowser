@@ -1326,6 +1326,7 @@ pub async fn bwbrowser_open_vps_login(
       None,
       None,
       Some(url),
+      None, // 🧬 target_platform：爆文库入口不按筛选条开派生页
     ),
   )
   .await
@@ -2530,6 +2531,10 @@ pub struct BwbrowserAccount {
   /// 账号级硬件加速开关：true = 本次启动追加合成/光栅化 GPU 参数（WebGL 仍走虚拟指纹软件渲染）
   #[serde(default, deserialize_with = "deserialize_int_or_bool")]
   pub gpu_acceleration: Option<bool>,
+  /// Google 平台家族动态派生（2026-12-13）：勾选的派生平台 code（逗号分隔，
+  /// 如 "gemini,adsense"）。平台清单来自 platform_config（带 derive_from 的条目）。
+  #[serde(default)]
+  pub derived_platforms: Option<String>,
 }
 
 /// 母账号摘要信息（parent_accounts 数组元素）
@@ -5223,6 +5228,8 @@ pub async fn bwbrowser_update_account_info(
   adsense_email: Option<String>,
   adsense_pub_id: Option<String>,
   paypal_email: Option<String>,
+  // Google 平台家族派生（2026-12-13）：Some = 覆盖（空串清空）；None = 不动。服务端 isset 语义。
+  derived_platforms: Option<String>,
 ) -> Result<(), String> {
   let (username, password) = BWBROWSER_AUTH
     .get_credentials()
@@ -5327,6 +5334,9 @@ pub async fn bwbrowser_update_account_info(
   }
   if let Some(v) = paypal_email {
     params.push(format!("paypal_email={}", urlencode(&v)));
+  }
+  if let Some(v) = derived_platforms {
+    params.push(format!("derived_platforms={}", urlencode(&v)));
   }
   if let Some(v) = gpu_acceleration {
     params.push(format!("gpu_acceleration={}", if v { 1 } else { 0 }));
@@ -7469,6 +7479,8 @@ pub async fn bwbrowser_launch_account(
   platform: Option<String>,
   // 爆文库入口专用（2026-11-20）：前端普通启动不传 → None；绑定账号启动传 baowenku.com auto_login URL
   override_url: Option<String>,
+  // 按筛选条开派生页（2026-12-13）：前端筛选在哪个派生平台就传那个 code；全部/母平台传 None
+  target_platform: Option<String>,
 ) -> Result<String, String> {
   // 启动成功与否都在 log_launch_to_server 上报（成功在 launch_account_impl 尾部上报，
   // 失败在这里统一上报），这样 logs.php 的"指纹浏览器"页能记录每次启动结果。
@@ -7482,6 +7494,7 @@ pub async fn bwbrowser_launch_account(
       proxy_node.clone(),
       platform.clone(),
       override_url,
+      target_platform,
     ),
   )
   .await
@@ -8113,6 +8126,9 @@ async fn launch_account_impl(
   // 爆文库入口（2026-11-20）：绑定账号启动时直接指定启动页（baowenku.com auto_login），
   // 覆盖平台网址/账号自选网址逻辑；普通账号启动传 None。
   override_url: Option<String>,
+  // 按筛选条开派生页（2026-12-13）：前端当前筛选在哪个派生平台就传那个 code，
+  // 启动后只开 YouTube + 这一个派生页面；None = 不开任何派生页（筛选在全部/母平台时）。
+  target_platform: Option<String>,
 ) -> Result<String, String> {
   log_bwbrowser(
     "launch_account",
@@ -8148,6 +8164,7 @@ async fn launch_account_impl(
     server_channel_id,
     server_pure_username,
     server_gpu_acceleration,
+    server_derived_platforms,
   ) = match BWBROWSER_AUTH.get_account_detail(account_id).await {
     Ok(detail) => {
       let env = detail.env_uuid.clone();
@@ -8177,6 +8194,7 @@ async fn launch_account_impl(
         detail.channel_id.clone(),
         detail.pure_username.clone(),
         detail.gpu_acceleration,
+        detail.derived_platforms.clone(),
       )
     }
     Err(e) => {
@@ -8189,6 +8207,7 @@ async fn launch_account_impl(
         account_name.clone(),
         platform.clone(),
         proxy_node,
+        None,
         None,
         None,
         None,
@@ -9730,6 +9749,8 @@ async fn launch_account_impl(
           None,
           None,
           None,
+          // 🧬 derived_platforms（2026-12-13）：本次只回写频道信息，不动
+          None,
         )
         .await
         {
@@ -9771,7 +9792,7 @@ async fn launch_account_impl(
 
   // 7. 打开启动网址。账号配置了 start_urls → 开配置里的自选网址（平台网址已在启动页或被取消）；
   //    未配置 → 旧行为：打开环境配置的 start_urls（额外标签，如 browserscan.net）
-  let extra_start_urls: Vec<String> = if launch_from_selection {
+  let mut extra_start_urls: Vec<String> = if launch_from_selection {
     selected_urls[1..].to_vec()
   } else if account_start_configured {
     selected_urls
@@ -9792,6 +9813,46 @@ async fn launch_account_impl(
       .filter(|u| !u.is_empty())
       .collect()
   };
+  // 派生平台开页（2026-12-13）：按筛选条开——前端筛选在哪个派生平台（target_platform），
+  // 启动后就只开 YouTube + 那一个派生页面，不再把勾选的全部弹一遍。
+  // target_platform 为 None（筛选在全部/母平台）或不在账号勾选集合里时，一个派生页都不开。
+  {
+    let derived_codes: Vec<String> = server_derived_platforms
+      .as_deref()
+      .unwrap_or("")
+      .split(',')
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .collect();
+    let target = target_platform
+      .as_deref()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty() && derived_codes.contains(s));
+    if let Some(code) = target {
+      match fetch_platform_url(&code).await {
+        Some(url) => {
+          let url = url.trim().to_string();
+          // 与启动页/已排标签重复则跳过
+          if !url.is_empty()
+            && launch_url_for_cookie.as_deref() != Some(url.as_str())
+            && !extra_start_urls.iter().any(|u| u == &url)
+          {
+            log_bwbrowser(
+              "launch_account",
+              &format!("  ✓ 追加派生平台开页: {} -> {}", code, url),
+            );
+            extra_start_urls.push(url);
+          }
+        }
+        None => {
+          log_bwbrowser(
+            "launch_account",
+            &format!("  ⚠ 派生平台 {} 无配置网址，跳过开页", code),
+          );
+        }
+      }
+    }
+  }
   if !extra_start_urls.is_empty() {
     let runner = crate::browser_runner::BrowserRunner::instance();
     for url in extra_start_urls.iter() {
@@ -10038,6 +10099,135 @@ pub async fn bwbrowser_platform_names() -> Result<std::collections::HashMap<Stri
     &format!("平台中文名映射加载完成，共 {} 个", names.len()),
   );
   Ok(names)
+}
+
+/// 可派生平台清单（2026-12-13）：platform_config 中带 `derive_from` 的条目，
+/// 供账号编辑弹窗「Google 平台家族」勾选区动态渲染（后台加平台即自动出现）。
+/// 返回 { code: { name, derive_from, icon } }，前端按母平台过滤显示。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DerivedPlatformEntry {
+  pub name: String,
+  pub derive_from: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icon: Option<String>,
+}
+
+#[tauri::command]
+pub async fn bwbrowser_derived_platforms(
+) -> Result<std::collections::HashMap<String, DerivedPlatformEntry>, String> {
+  use std::sync::{Mutex, OnceLock};
+
+  type EntryMap = std::collections::HashMap<String, DerivedPlatformEntry>;
+
+  fn cache() -> &'static Mutex<Option<EntryMap>> {
+    static CACHE: OnceLock<Mutex<Option<EntryMap>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+  }
+
+  if let Some(entries) = cache().lock().ok().and_then(|g| g.clone()) {
+    return Ok(entries);
+  }
+
+  log_bwbrowser("derived_platforms", "请求 platform_config 拉取可派生平台");
+  let resp = BWBROWSER_AUTH
+    .client
+    .get(PLATFORM_CONFIG_API_URL)
+    .send()
+    .await
+    .map_err(|e| {
+      log_bwbrowser_error("derived_platforms", &format!("请求失败: {e}"));
+      format!("请求平台配置失败: {e}")
+    })?;
+  let body = resp.text().await.map_err(|e| {
+    log_bwbrowser_error("derived_platforms", &format!("读取响应失败: {e}"));
+    e.to_string()
+  })?;
+  let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+    log_bwbrowser_error("derived_platforms", &format!("解析 JSON 失败: {e}"));
+    e.to_string()
+  })?;
+  let platforms = value
+    .get("data")
+    .and_then(|d| d.get("platforms"))
+    .or_else(|| value.get("platforms"));
+
+  let mut entries: EntryMap = std::collections::HashMap::default();
+  // data.platforms 实际是对象数组 [{ "id": "gemini", ..., "derive_from": "youtube" }]
+  // （api_get_platform_config.php 中转输出），平台 code 在 `id` 字段；兼容旧对象结构
+  if let Some(arr) = platforms.and_then(|v| v.as_array()) {
+    for item in arr {
+      let code = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      if code.is_empty() {
+        continue;
+      }
+      let derive_from = item
+        .get("derive_from")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      if derive_from.is_empty() {
+        continue;
+      }
+      entries.insert(
+        code,
+        DerivedPlatformEntry {
+          name: item
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string(),
+          derive_from,
+          icon: item
+            .get("icon")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string()),
+        },
+      );
+    }
+  } else if let Some(map) = platforms.and_then(|v| v.as_object()) {
+    // 兼容旧结构：{ code: { ..., "derive_from": ... } }
+    for (code, item) in map {
+      let derive_from = item
+        .get("derive_from")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      if derive_from.is_empty() {
+        continue;
+      }
+      entries.insert(
+        code.clone(),
+        DerivedPlatformEntry {
+          name: item
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or(code)
+            .to_string(),
+          derive_from,
+          icon: item
+            .get("icon")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string()),
+        },
+      );
+    }
+  }
+
+  if let Ok(mut guard) = cache().lock() {
+    *guard = Some(entries.clone());
+  }
+  log_bwbrowser(
+    "derived_platforms",
+    &format!("可派生平台加载完成，共 {} 个", entries.len()),
+  );
+  Ok(entries)
 }
 
 /// 自动填表的一个字段步骤：role 决定填什么值（email / password），selectors 是按序

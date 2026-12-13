@@ -20,6 +20,7 @@ import { BwbrowserProxyManagementDialog } from "@/components/bwbrowser-proxy-man
 import { CloneProfileDialog } from "@/components/clone-profile-dialog";
 import { CloseConfirmDialog } from "@/components/close-confirm-dialog";
 import { CommandPalette } from "@/components/command-palette";
+import { CommonToolsPage } from "@/components/common-tools-page";
 import { CookieBotPage, type CookieBotTab } from "@/components/cookie-bot-page";
 import { CookieCopyDialog } from "@/components/cookie-copy-dialog";
 import { CookieManagementDialog } from "@/components/cookie-management-dialog";
@@ -83,6 +84,7 @@ import { WindowResizeWarningDialog } from "@/components/window-resize-warning-di
 import { useAppUpdateNotifications } from "@/hooks/use-app-update-notifications";
 import { useBwbrowserPermissions } from "@/hooks/use-bwbrowser-permissions";
 import { useCloudAuth } from "@/hooks/use-cloud-auth";
+import { useCommonTools } from "@/hooks/use-common-tools";
 import { cookieBotScopeFor, useCookieBot } from "@/hooks/use-cookie-bot";
 import { useGroupEvents } from "@/hooks/use-group-events";
 import { useKonamiCode } from "@/hooks/use-konami-code";
@@ -366,6 +368,34 @@ export default function Home() {
   } = useCloudAuth();
   const crossOsUnlocked = getEntitlements(cloudUser).crossOsFingerprints;
   useBwbrowserPermissions();
+
+  // 工具库：清单按公司隔离拉取；软件清单为空则标题栏不显示 TAB。
+  // 全页内嵌视图（同爆文库），与爆文库/购买会员互斥。
+  const [commonToolsActive, setCommonToolsActive] = useState(false);
+  const commonToolsCompanyId = cloudUser?.teamId
+    ? Number.parseInt(cloudUser.teamId, 10)
+    : null;
+  const { tools: commonToolsList, loaded: commonToolsLoaded } =
+    useCommonTools(commonToolsCompanyId);
+  // 工具库 TAB 切换（与 toggleBaowenkuTab 同规格）：进工具库时 park 弹窗、
+  // 退出爆文库与购买面板；退出工具库时 unpark 回工作台。
+  // park 幂等（classList.add），爆文库↔工具库互切时弹窗保持隐藏不闪现。
+  const toggleToolsTab = useCallback((active: boolean) => {
+    setTabAnimated(true);
+    const portals = document.body.querySelectorAll<HTMLElement>(
+      "[data-slot='dialog-overlay'], [data-slot='dialog-content']",
+    );
+    if (active) {
+      portals.forEach((el) => el.classList.add("bw-dialog-parked"));
+      setBaowenkuTabActive(false);
+      localStorage.setItem("baowenku_tab_active", "0");
+      setPurchaseOpen(false);
+      setPurchaseUrl(null);
+    } else {
+      portals.forEach((el) => el.classList.remove("bw-dialog-parked"));
+    }
+    setCommonToolsActive(active);
+  }, []);
 
   // 应用启动时，自动弹出 Bwbrowser 登录对话框
   // 即使已登录也弹：记住密码时显示倒计时自动登录，用户可取消后切换账号
@@ -676,8 +706,11 @@ export default function Home() {
     }
     // 进爆文库时关闭购买会员面板（2026-12-02）：两个全页视图互斥，
     // 爆文库 TAB 点击必须覆盖掉已打开的购买页。
+    // 2026-12-13：同时退出工具库全页视图（三 TAB 互斥）。
     if (active) {
       setPurchaseOpen(false);
+      setPurchaseUrl(null);
+      setCommonToolsActive(false);
     }
     // 后台暂存/恢复打开中的弹窗（2026-11-28）：nonModal 弹窗点 TAB 会被
     // Radix outside-click 关掉，用户要求切爆文库回来弹窗还在。做法：切走时
@@ -711,6 +744,7 @@ export default function Home() {
       setPurchaseUrl(detail.url);
       setPurchaseOpen(true);
       setBaowenkuTabActive(false);
+      setCommonToolsActive(false);
       localStorage.setItem("baowenku_tab_active", "0");
     };
     const onError = (event: Event) => {
@@ -2662,12 +2696,21 @@ export default function Home() {
                 onChange: toggleBaowenkuTab,
                 purchaseActive: purchaseOpen,
               }}
+              toolsTab={
+                commonToolsLoaded && (commonToolsList?.length ?? 0) > 0
+                  ? {
+                      active: commonToolsActive,
+                      onChange: toggleToolsTab,
+                    }
+                  : undefined
+              }
             />
             <div className="flex min-h-0 flex-1">
               <div
                 className={cn(
                   "flex shrink-0",
-                  (baowenkuTabActive || purchaseOpen) && "hidden",
+                  (baowenkuTabActive || purchaseOpen || commonToolsActive) &&
+                    "hidden",
                   wallFullscreen && "hidden",
                 )}
               >
@@ -2682,7 +2725,7 @@ export default function Home() {
               <main
                 className={cn(
                   "min-w-0 flex-1 flex-col overflow-hidden",
-                  baowenkuTabActive || purchaseOpen
+                  baowenkuTabActive || purchaseOpen || commonToolsActive
                     ? "hidden"
                     : tabAnimated
                       ? "flex bw-slide-in-left"
@@ -3057,7 +3100,7 @@ export default function Home() {
               <div
                 className={cn(
                   "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
-                  baowenkuTabActive && !purchaseOpen
+                  baowenkuTabActive && !purchaseOpen && !commonToolsActive
                     ? tabAnimated
                       ? "flex bw-slide-in-right"
                       : "flex"
@@ -3078,6 +3121,21 @@ export default function Home() {
                     </div>
                   )}
                 </div>
+              </div>
+
+              {/* 工具库全页视图（2026-12-13）：标题栏「工具库」TAB 切换，
+                  页面内嵌展示（不弹窗），公司可见工具批量下载安装。
+                  下载并发进行（每行独立进度条），安装由后端串行执行。 */}
+              <div
+                className={cn(
+                  "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
+                  commonToolsActive ? "flex" : "hidden",
+                )}
+              >
+                <CommonToolsPage
+                  onNavigateBack={() => setCommonToolsActive(false)}
+                  companyId={commonToolsCompanyId}
+                />
               </div>
 
               {/* 购买会员面板（2026-12-02）：标题栏「购买会员」按钮触发，

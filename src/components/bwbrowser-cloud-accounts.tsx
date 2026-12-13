@@ -1686,6 +1686,9 @@ export function BwbrowserCloudAccountsDialog({
     bookmark_sync: false,
     // 共享Cookie（云端清单为准，默认关闭）：登记进公司共享池，快照由退出自动回传保鲜
     shared_cookie: false,
+    // 动态派生平台（2026-12-13）：勾选的派生平台 code 集合（如 gemini/adsense），
+    // 与母平台共用登录态；仅母平台匹配 derive_from 时在编辑弹窗显示勾选区
+    derived_platforms: [] as string[],
   });
   // Google 备用验证码已用序号（1 基）：detail 回填，chips 上点按切换，保存随 codes 一起上行
   const [editGoogleCodesUsed, setEditGoogleCodesUsed] = useState<number[]>([]);
@@ -2112,6 +2115,31 @@ export function BwbrowserCloudAccountsDialog({
     canViewSMS: false,
     canEditAll: false,
   });
+  // 可派生平台清单（2026-12-13）：platform_config 中带 derive_from 的条目，
+  // { code: { name, derive_from, icon? } }；编辑弹窗按母平台过滤渲染勾选区。
+  // 组件级缓存：首次打开弹窗拉取，之后复用（后台加新平台需重启客户端刷新）
+  const [derivedPlatformMap, setDerivedPlatformMap] = useState<Record<
+    string,
+    { name: string; derive_from: string; icon?: string }
+  > | null>(null);
+  useEffect(() => {
+    if (!editDialogOpen || derivedPlatformMap) return;
+    let cancelled = false;
+    invoke<
+      Record<string, { name: string; derive_from: string; icon?: string }>
+    >("bwbrowser_derived_platforms")
+      .then((entries) => {
+        if (!cancelled && entries && Object.keys(entries).length > 0) {
+          setDerivedPlatformMap(entries);
+        }
+      })
+      .catch((e) => {
+        console.warn("拉取可派生平台清单失败:", e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editDialogOpen, derivedPlatformMap]);
 
   // Cookie 管理弹窗
   const [cookieViewOpen, setCookieViewOpen] = useState(false);
@@ -2621,6 +2649,11 @@ export function BwbrowserCloudAccountsDialog({
           "",
         owner_id: account.owner_id ?? 0,
         gpu_acceleration: account.gpu_acceleration ?? false,
+        // 派生平台：列表接口已下发（derived_platforms TEXT），拆数组回填
+        derived_platforms: (account.derived_platforms ?? "")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
         video_sniffer: false,
         cookie_source: false,
         password_manager: false,
@@ -2718,6 +2751,11 @@ export function BwbrowserCloudAccountsDialog({
             prev.channel_id,
           owner_id: detail.owner_id ?? prev.owner_id,
           gpu_acceleration: detail.gpu_acceleration ?? prev.gpu_acceleration,
+          // 派生平台：detail 整行下发（SELECT a.*），拆数组回填
+          derived_platforms: (detail.derived_platforms ?? "")
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean),
         }));
         setEditStartUrls(parseAccountStartUrls(detail.start_urls));
         // 账号级嗅探开关：云端名单里记的是「开启了嗅探的账号」，默认关闭
@@ -4086,12 +4124,22 @@ export function BwbrowserCloudAccountsDialog({
         });
 
       try {
+        // 🧬 按筛选条开派生页（2026-12-13）：当前筛选在某个派生平台且账号勾选了它，
+        // 启动后只开 YouTube + 这一个派生页面；筛选在全部/母平台时只开 YouTube。
+        const derivedCodes = (account.derived_platforms ?? "")
+          .split(",")
+          .map((s) => s.trim());
+        const targetPlatform =
+          platformFilter !== "all" && derivedCodes.includes(platformFilter)
+            ? platformFilter
+            : null;
         await invoke("bwbrowser_launch_account", {
           accountId: account.id,
           accountName: account.account_name || String(account.id),
           envUuid: account.env_uuid ?? null,
           proxyNode: account.proxy_node ?? null,
           platform: account.platform ?? null,
+          targetPlatform,
         });
         setLaunchProgress((prev) => ({
           ...prev,
@@ -4117,16 +4165,27 @@ export function BwbrowserCloudAccountsDialog({
         });
       }
     },
-    [t],
+    [t, platformFilter],
+  );
+
+  // 派生平台匹配（2026-12-13）：账号勾选的 derived_platforms 含筛选 code 也算命中
+  // （adsense/gemini 挂在 youtube 名下，账号母平台仍是 youtube）
+  const matchesPlatformFilter = useCallback(
+    (a: BwbrowserAccount) =>
+      platformFilter === "all" ||
+      (a.platform ?? "") === platformFilter ||
+      (a.derived_platforms ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .includes(platformFilter),
+    [platformFilter],
   );
 
   // 平台级批量打开：本地启动浏览器打开当前筛选平台下的所有账号（复用账号级启动逻辑）
   const [batchLaunching, setBatchLaunching] = useState(false);
   const openAllForPlatform = () => {
     if (batchLaunching) return;
-    const targets = accounts.filter(
-      (a) => platformFilter === "all" || (a.platform ?? "") === platformFilter,
-    );
+    const targets = accounts.filter((a) => matchesPlatformFilter(a));
     if (targets.length === 0) return;
     // 超出套餐启动配额的账号不能启动，直接跳过并提示
     const launchable = targets.filter((a) => a.launch_allowed !== false);
@@ -4156,9 +4215,7 @@ export function BwbrowserCloudAccountsDialog({
   const [healthBatchRunning, setHealthBatchRunning] = useState(false);
   const checkAllHealthForPlatform = () => {
     if (healthBatchRunning) return;
-    const targets = accounts.filter(
-      (a) => platformFilter === "all" || (a.platform ?? "") === platformFilter,
-    );
+    const targets = accounts.filter((a) => matchesPlatformFilter(a));
     if (targets.length === 0) return;
     setHealthBatchRunning(true);
     const run = async () => {
@@ -8445,6 +8502,78 @@ export function BwbrowserCloudAccountsDialog({
                     />
                   </div>
                 </div>
+                {/* 动态派生平台（2026-12-13）：platform_config 带 derive_from 的条目，
+                    按当前账号母平台过滤（如 youtube → gemini/adsense）。
+                    勾选保存后服务端拆独立平台统计行；后台加新平台自动出现在这里。
+                    仅管理员可见可改；清单拉取失败时整块隐藏 */}
+                {editPerms.canEditAll &&
+                  editForm.platform.trim() !== "" &&
+                  derivedPlatformMap &&
+                  Object.entries(derivedPlatformMap).filter(
+                    ([, entry]) =>
+                      entry.derive_from.trim().toLowerCase() ===
+                      editForm.platform.trim().toLowerCase(),
+                  ).length > 0 && (
+                    <div className="space-y-2 rounded-md border border-dashed p-2.5">
+                      <div className="text-xs font-medium">
+                        🧬 平台家族（共用本账号登录态）
+                      </div>
+                      <div className="grid grid-cols-3 gap-3">
+                        {Object.entries(derivedPlatformMap)
+                          .filter(
+                            ([, entry]) =>
+                              entry.derive_from.trim().toLowerCase() ===
+                              editForm.platform.trim().toLowerCase(),
+                          )
+                          .map(([code, entry]) => {
+                            const checked =
+                              editForm.derived_platforms.includes(code);
+                            return (
+                              <button
+                                key={code}
+                                type="button"
+                                className="flex items-center gap-2"
+                                onClick={() =>
+                                  setEditForm((p) => ({
+                                    ...p,
+                                    derived_platforms: checked
+                                      ? p.derived_platforms.filter(
+                                          (c) => c !== code,
+                                        )
+                                      : [...p.derived_platforms, code],
+                                  }))
+                                }
+                              >
+                                <Checkbox
+                                  checked={checked}
+                                  onCheckedChange={(v) =>
+                                    setEditForm((p) => ({
+                                      ...p,
+                                      derived_platforms:
+                                        v === true
+                                          ? p.derived_platforms.includes(code)
+                                            ? p.derived_platforms
+                                            : [...p.derived_platforms, code]
+                                          : p.derived_platforms.filter(
+                                              (c) => c !== code,
+                                            ),
+                                    }))
+                                  }
+                                />
+                                <span className="text-xs">
+                                  {entry.icon ? `${entry.icon} ` : ""}
+                                  {entry.name}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        勾选后该账号同时归属对应平台（共用 Cookie
+                        登录态），平台筛选条会多出对应行；取消勾选保存即移除
+                      </div>
+                    </div>
+                  )}
                 <div
                   className={cn(
                     "gap-3",
@@ -9309,6 +9438,11 @@ export function BwbrowserCloudAccountsDialog({
                     }),
                     // 硬件加速：始终发送（0/1 明确覆盖，编辑账号维护）
                     gpuAcceleration: editForm.gpu_acceleration,
+                    // 动态派生平台（2026-12-13）：仅管理员可改；空数组发送空串 = 清空。
+                    // 服务端校验每个 code 在 platform_config 存在且 derive_from=母平台
+                    derivedPlatforms: editPerms.canEditAll
+                      ? editForm.derived_platforms.join(",")
+                      : null,
                     // 余额：仅 PayPal 平台且输入框有值时发送（数字直接覆盖）；
                     // 空串不发（=null 不动），防止详情加载失败时误清已有余额
                     balance:
