@@ -9047,17 +9047,30 @@ async fn launch_account_impl(
               .filter(|s| !s.trim().is_empty());
             match local {
               None => {
-                match BwbrowserAuthManager::write_local_bookmarks(&profile.id.to_string(), &cloud) {
-                  Ok(()) => log_bwbrowser(
+                // 🧷 2026-12-14 防串号：本地无书签时也只允许采用「账号槽位」内容。
+                // 云端回落到用户级旧槽（storage=legacy）绝不采用——否则账号 A、B
+                // 两个新环境会把同一份用户级书签各自照搬，出现「书签一模一样」。
+                // 账号槽位未建立时以本地（空）为准，关闭浏览器上行时再建立槽位。
+                if !from_account {
+                  log_bwbrowser(
                     "launch_account",
-                    &format!("  书签下行：本地无书签，采用云端 {} 字节", cloud.len()),
-                  ),
-                  Err(e) => log_bwbrowser(
-                    "launch_account",
-                    &format!("  书签下行写盘失败（忽略）: {e}"),
-                  ),
+                    "  书签下行：本地无书签且云端为用户级旧槽，不采用（防跨账号串号）",
+                  );
+                } else {
+                  match BwbrowserAuthManager::write_local_bookmarks(&profile.id.to_string(), &cloud)
+                  {
+                    Ok(()) => log_bwbrowser(
+                      "launch_account",
+                      &format!("  书签下行：本地无书签，采用云端 {} 字节", cloud.len()),
+                    ),
+                    Err(e) => log_bwbrowser(
+                      "launch_account",
+                      &format!("  书签下行写盘失败（忽略）: {e}"),
+                    ),
+                  }
+                  let _ =
+                    BwbrowserAuthManager::write_base_bookmarks(&profile.id.to_string(), &cloud);
                 }
-                let _ = BwbrowserAuthManager::write_base_bookmarks(&profile.id.to_string(), &cloud);
               }
               Some(local) if !from_account => {
                 // 账号槽位未建立（回落用户级旧槽）：本地为准，不合并；
