@@ -142,7 +142,6 @@ mod cookie_bot;
 pub mod cookie_health;
 mod cookie_manager;
 mod cookie_paste;
-mod cookie_source_accounts;
 mod cookie_sync;
 pub mod events;
 mod full_cookie_sync;
@@ -158,7 +157,6 @@ mod paypal_scrape;
 pub mod remote_agent;
 mod revenue_scrape;
 mod revenue_shield;
-mod shared_cookie;
 mod tag_manager;
 mod team_lock;
 mod ui_prefs;
@@ -4288,7 +4286,6 @@ pub fn run_with_builder(
       video_downloader::video_download_is_downloading_tools,
       video_downloader::video_download_get_last_cookie_time,
       video_downloader::video_download_get_last_update_check,
-      video_downloader::video_download_refresh_cookie,
       video_downloader::video_download_open_dir,
       video_downloader::video_download_open_file,
       video_downloader::video_download_get_log_dir,
@@ -4301,13 +4298,6 @@ pub fn run_with_builder(
       video_downloader::video_download_stop_clipboard_monitor,
       video_sniffer_settings::get_video_sniffer_state,
       video_sniffer_settings::set_account_video_sniffer,
-      cookie_source_accounts::get_cookie_source_accounts,
-      cookie_source_accounts::set_account_cookie_source,
-      shared_cookie::shared_cookie_upload_from_account,
-      shared_cookie::shared_cookie_register,
-      shared_cookie::shared_cookie_get_force_sync_flag,
-      account_flags::get_shared_cookie_accounts,
-      account_flags::set_account_shared_cookie,
       account_flags::get_password_manager_accounts,
       account_flags::set_account_password_manager,
       account_flags::get_bookmark_sync_accounts,

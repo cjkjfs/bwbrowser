@@ -1678,21 +1678,14 @@ export function BwbrowserCloudAccountsDialog({
     gpu_acceleration: false,
     // 账号级视频嗅探开关（云端名单为准，默认关闭）
     video_sniffer: false,
-    // 作为下载 Cookie 来源（云端清单为准，默认关闭）
-    cookie_source: false,
     // 密码管理工具（云端清单为准，默认关闭）：启用原生保存密码+自动登录，并同步密码到云端
     password_manager: false,
     // 书签同步（云端清单为准，默认关闭）：关闭书签上传服务器，启动时从服务器同步到本地
     bookmark_sync: false,
-    // 共享Cookie（云端清单为准，默认关闭）：登记进公司共享池，快照由退出自动回传保鲜
-    shared_cookie: false,
     // 动态派生平台（2026-12-13）：勾选的派生平台 code 集合（如 gemini/adsense），
     // 与母平台共用登录态；仅母平台匹配 derive_from 时在编辑弹窗显示勾选区
     derived_platforms: [] as string[],
   });
-  // 「Cookie 来源」开关的弹窗回填初值（2026-12-14）：保存时只在用户真的改动了
-  // 该开关才提交 set_account_cookie_source，避免原样保存也走归属校验报错
-  const cookieSourceInitRef = useRef(false);
   // Google 备用验证码已用序号（1 基）：detail 回填，chips 上点按切换，保存随 codes 一起上行
   const [editGoogleCodesUsed, setEditGoogleCodesUsed] = useState<number[]>([]);
   /** 切换某个备用验证码的已用标记 */
@@ -2669,10 +2662,8 @@ export function BwbrowserCloudAccountsDialog({
           .map((t) => t.trim())
           .filter(Boolean),
         video_sniffer: false,
-        cookie_source: false,
         password_manager: false,
         bookmark_sync: false,
-        shared_cookie: false,
       });
       setEditGoogleCodesUsed([]);
       setEditStartUrls(parseAccountStartUrls(account.start_urls));
@@ -2785,23 +2776,6 @@ export function BwbrowserCloudAccountsDialog({
         } catch {
           // 读取失败按默认（关闭）处理
         }
-        // Cookie 来源账号开关：云端清单（作为下载 Cookie 来源）
-        try {
-          const cs = await invoke<{ accounts?: number[] }>(
-            "get_cookie_source_accounts",
-          );
-          const list = Array.isArray(cs.accounts) ? cs.accounts : [];
-          const csOn = list.includes(account.id);
-          // 记录回填初值：保存时只在用户真的改动了开关才提交，避免「只编辑
-          // 不改开关」也走归属校验报错（如管理员编辑他人账号原样保存）
-          cookieSourceInitRef.current = csOn;
-          setEditForm((prev) => ({
-            ...prev,
-            cookie_source: csOn,
-          }));
-        } catch {
-          // 读取失败按默认（关闭）处理
-        }
         // 密码管理工具（公司 KV 云端清单）
         try {
           const pm = await invoke<number[]>("get_password_manager_accounts");
@@ -2818,16 +2792,6 @@ export function BwbrowserCloudAccountsDialog({
           setEditForm((prev) => ({
             ...prev,
             bookmark_sync: Array.isArray(bm) && bm.includes(account.id),
-          }));
-        } catch {
-          // 读取失败按默认（关闭）处理
-        }
-        // 共享Cookie（公司 KV 云端清单）
-        try {
-          const sc = await invoke<number[]>("get_shared_cookie_accounts");
-          setEditForm((prev) => ({
-            ...prev,
-            shared_cookie: Array.isArray(sc) && sc.includes(account.id),
           }));
         } catch {
           // 读取失败按默认（关闭）处理
@@ -8056,80 +8020,6 @@ export function BwbrowserCloudAccountsDialog({
                           </TooltipContent>
                         </Tooltip>
                       </button>
-                      {/* Cookie 来源 + 提取Cookie到服务器（同一格：开关在左，提取在其右侧） */}
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          className="flex items-center gap-2"
-                          onClick={() =>
-                            setEditForm((p) => ({
-                              ...p,
-                              cookie_source: !p.cookie_source,
-                            }))
-                          }
-                        >
-                          <Checkbox
-                            checked={editForm.cookie_source}
-                            onCheckedChange={(v) =>
-                              setEditForm((p) => ({
-                                ...p,
-                                cookie_source: v === true,
-                              }))
-                            }
-                          />
-                          <span className="text-xs">Cookie 来源</span>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              作为视频下载的 Cookie
-                              来源账号。可开启多个，按开启先后作为优先级，前面取不到
-                              Cookie 自动回退到下一个。开启后该浏览器的所有网站
-                              Cookie
-                              会自动备份到云端，换电脑启动时自动恢复登录态
-                              （本地有 Cookie
-                              时以本地为准）。默认关闭，云端保存、即时生效
-                            </TooltipContent>
-                          </Tooltip>
-                        </button>
-                        <span className="h-3 w-3 shrink-0 bg-border" />
-                        {/* 共享Cookie（登记式：开关=进公司共享池，快照由退出自动回传保鲜） */}
-                        <button
-                          type="button"
-                          className="flex items-center gap-2"
-                          onClick={() =>
-                            setEditForm((p) => ({
-                              ...p,
-                              shared_cookie: !p.shared_cookie,
-                            }))
-                          }
-                        >
-                          <Checkbox
-                            checked={editForm.shared_cookie}
-                            onCheckedChange={(v) =>
-                              setEditForm((p) => ({
-                                ...p,
-                                shared_cookie: v === true,
-                              }))
-                            }
-                          />
-                          <span className="text-xs">共享Cookie</span>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <LuInfo className="h-3 w-3 shrink-0 text-muted-foreground" />
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              开启后该账号登记进公司共享池（按公司×平台隔离）：
-                              其他成员视频下载没有可用 Cookie
-                              时自动借用该账号的云端登录态（走该账号的代理节点）。
-                              Cookie
-                              由浏览器退出自动回传持续保鲜，无需手动上传；
-                              被借用失败时会标记该账号，下次打开浏览器自动强制回传修复。
-                            </TooltipContent>
-                          </Tooltip>
-                        </button>
-                      </div>
                       {/* 用户数据（密码管理工具 + 书签同步合并总开关，两者一并切换） */}
                       <button
                         type="button"
@@ -9500,21 +9390,6 @@ export function BwbrowserCloudAccountsDialog({
                       `浏览器扩展保存失败: ${e instanceof Error ? e.message : String(e)}`,
                     );
                   }
-                  // Cookie 来源账号开关（公司 KV 云端同步）；失败只提示，不回滚主保存。
-                  // 只在用户真的改动了开关才提交（2026-12-14）：原样保存不走归属
-                  // 校验，避免「只是编辑账号点保存」也报「该账号不属于你」
-                  if (editForm.cookie_source !== cookieSourceInitRef.current) {
-                    try {
-                      await invoke("set_account_cookie_source", {
-                        accountId: editAccount.id,
-                        enabled: editForm.cookie_source,
-                      });
-                    } catch (e) {
-                      showErrorToast(
-                        `Cookie 来源开关保存失败: ${e instanceof Error ? e.message : String(e)}`,
-                      );
-                    }
-                  }
                   // 密码管理工具开关（公司 KV 云端同步）；失败只提示，不回滚主保存
                   try {
                     await invoke("set_account_password_manager", {
@@ -9536,50 +9411,6 @@ export function BwbrowserCloudAccountsDialog({
                     showErrorToast(
                       `书签同步开关保存失败: ${e instanceof Error ? e.message : String(e)}`,
                     );
-                  }
-                  // 共享Cookie 开关：KV 清单 + 服务端池登记/移除（需平台支持）
-                  {
-                    const scPlatform =
-                      (editForm.platform || "").toLowerCase() || "";
-                    const scSupported = [
-                      "youtube",
-                      "bilibili",
-                      "douyin",
-                      "tiktok",
-                    ];
-                    if (scSupported.includes(scPlatform)) {
-                      try {
-                        await invoke("set_account_shared_cookie", {
-                          accountId: editAccount.id,
-                          enabled: editForm.shared_cookie,
-                        });
-                      } catch (e) {
-                        showErrorToast(
-                          `共享Cookie开关保存失败: ${e instanceof Error ? e.message : String(e)}`,
-                        );
-                      }
-                      try {
-                        const msg = await invoke<string>(
-                          "shared_cookie_register",
-                          {
-                            accountId: editAccount.id,
-                            platform: scPlatform,
-                            share: editForm.shared_cookie,
-                          },
-                        );
-                        if (editForm.shared_cookie) {
-                          showSuccessToast(msg || "已登记共享");
-                        }
-                      } catch (e) {
-                        showErrorToast(
-                          `共享Cookie登记失败: ${e instanceof Error ? e.message : String(e)}`,
-                        );
-                      }
-                    } else if (editForm.shared_cookie) {
-                      showErrorToast(
-                        `该账号平台是 ${scPlatform || "未知"}，共享 Cookie 暂只支持 ${scSupported.join(" / ")}`,
-                      );
-                    }
                   }
                   showSuccessToast("保存成功");
                   setEditDialogOpen(false);

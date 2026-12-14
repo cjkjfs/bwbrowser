@@ -1355,19 +1355,6 @@ pub async fn bwbrowser_open_vps_login(
       account.id,
       account.account_name.clone(),
     );
-    // 共享 Cookie 运行期自愈轮询（同 bwbrowser_launch_account 命令，方案 1）
-    if crate::account_flags::account_flag_enabled(
-      crate::account_flags::AccountFlagKey::SharedCookie,
-      account.id,
-    )
-    .await
-    {
-      crate::shared_cookie::spawn_force_sync_poller(
-        app_handle,
-        account.id,
-        account.account_name.clone(),
-      );
-    }
   }
   Ok(())
 }
@@ -7518,20 +7505,6 @@ pub async fn bwbrowser_launch_account(
 
   if result.is_ok() {
     spawn_account_browser_close_watcher(app_handle.clone(), account_id, account_name.clone());
-    // 共享 Cookie 运行期自愈轮询（方案 1：勾了共享Cookie 开关的账号自动挂，
-    // 未勾选的账号任务内部查询无标记自然空转/退出，开销为零）
-    if crate::account_flags::account_flag_enabled(
-      crate::account_flags::AccountFlagKey::SharedCookie,
-      account_id,
-    )
-    .await
-    {
-      crate::shared_cookie::spawn_force_sync_poller(
-        app_handle.clone(),
-        account_id,
-        account_name.clone(),
-      );
-    }
   }
 
   result
@@ -7903,31 +7876,8 @@ async fn watch_account_browser_close(
           // 失效会话冲掉云端完好登录态），
           // platform 传空串由云端响应自动纠正（未知平台用 JSON domains 兜底）。
           // 失败只记日志，不影响关闭事件通知。
-          //
-          // 2026-11-27 强制回传闭环：共享 Cookie 下载失败时服务端给来源账号
-          // 打 force_cookie_sync 标记。这里退出时先查询（pick=1 消费标记）：
-          // 有标记 = 云端快照已被确认坏了 → 本次回传 page_verified=true
-          // 跳过防覆盖闸门**强制覆盖**，坏 Cookie 自愈，零人工。
+          //（2026-12-14：共享池强制回传闭环已随共享 Cookie 池整体移除）
           {
-            // 先**只读**标记（pick=false 不消费）：只有真的强制覆盖成功才消费，
-            // 否则本地为空/未达可用标准时标记就白丢了，自愈闭环断链。
-            let mut force_sync = false;
-            match crate::shared_cookie::get_force_sync_flag(account_id, false).await {
-              Ok(true) => {
-                force_sync = true;
-                log_bwbrowser(
-                  "cookie_sync",
-                  &format!(
-                    "账号 {account_name} 浏览器退出：检测到强制回传标记（共享Cookie下载失败过），本次将强制覆盖云端快照"
-                  ),
-                );
-              }
-              Ok(false) => {}
-              Err(e) => log_bwbrowser(
-                "cookie_sync",
-                &format!("账号 {account_name} 查询强制回传标记失败（忽略，按普通回传走）: {e}"),
-              ),
-            }
             match crate::cookie_manager::CookieManager::export_cookies(
               &profile.id.to_string(),
               "json",
@@ -7944,30 +7894,16 @@ async fn watch_account_browser_close(
                   &cookie_json,
                   "",
                   true,
-                  force_sync,
+                  false,
                 )
                 .await
                 {
                   Ok((uploaded, local_total, cloud_total)) => {
                     if uploaded {
-                      if force_sync {
-                        // 强制覆盖已成功 → 现在才消费标记
-                        match crate::shared_cookie::get_force_sync_flag(account_id, true).await {
-                          Ok(_) => log_bwbrowser(
-                            "cookie_sync",
-                            &format!("账号 {account_name} 强制回传完成，标记已消费（云端快照已修复）"),
-                          ),
-                          Err(e) => log_bwbrowser(
-                            "cookie_sync",
-                            &format!("账号 {account_name} 消费强制标记失败（无害，下次关闭会再覆盖一次）: {e}"),
-                          ),
-                        }
-                      }
                       log_bwbrowser(
                         "cookie_sync",
                         &format!(
-                          "账号 {account_name} 浏览器退出：Cookie 已回传云端{}（本地 {} 分，云端 {}）",
-                          if force_sync { "【强制覆盖】" } else { "" },
+                          "账号 {account_name} 浏览器退出：Cookie 已回传云端（本地 {} 分，云端 {}）",
                           local_total,
                           cloud_total
                             .map(|s| s.to_string())
@@ -7975,53 +7911,28 @@ async fn watch_account_browser_close(
                         ),
                       );
                     } else {
-                      if force_sync {
-                        // 本地未达可用标准：不覆盖、**保留标记**，下次关闭继续尝试
-                        log_bwbrowser(
-                          "cookie_sync",
-                          &format!(
-                            "账号 {account_name} 浏览器退出：本地未达可用标准（本地 {} 分），未覆盖云端；强制标记保留，下次关闭浏览器将继续尝试",
-                            local_total
-                          ),
-                        );
-                      } else {
-                        log_bwbrowser(
-                          "cookie_sync",
-                          &format!(
-                            "账号 {account_name} 浏览器退出：Cookie 未达回传标准，跳过（本地 {} 分）",
-                            local_total,
-                          ),
-                        );
-                      }
+                      log_bwbrowser(
+                        "cookie_sync",
+                        &format!(
+                          "账号 {account_name} 浏览器退出：Cookie 未达回传标准，跳过（本地 {} 分）",
+                          local_total,
+                        ),
+                      );
                     }
                   }
                   Err(e) => {
-                    if force_sync {
-                      log_bwbrowser(
-                        "cookie_sync",
-                        &format!("账号 {account_name} 强制回传上行失败（{e}），标记保留，下次关闭浏览器继续尝试"),
-                      );
-                    } else {
-                      log_bwbrowser(
-                        "cookie_sync",
-                        &format!("账号 {account_name} Cookie 上行失败（忽略）: {e}"),
-                      );
-                    }
+                    log_bwbrowser(
+                      "cookie_sync",
+                      &format!("账号 {account_name} Cookie 上行失败（忽略）: {e}"),
+                    );
                   }
                 }
               }
               Ok(_) => {
-                if force_sync {
-                  log_bwbrowser(
-                    "cookie_sync",
-                    &format!("账号 {account_name} 浏览器退出：本地无 Cookie，未覆盖云端；强制标记保留，下次关闭浏览器将继续尝试"),
-                  );
-                } else {
-                  log_bwbrowser(
-                    "cookie_sync",
-                    &format!("账号 {account_name} 浏览器退出：本地无 Cookie，跳过回传"),
-                  );
-                }
+                log_bwbrowser(
+                  "cookie_sync",
+                  &format!("账号 {account_name} 浏览器退出：本地无 Cookie，跳过回传"),
+                );
               }
               Err(e) => log_bwbrowser(
                 "cookie_sync",

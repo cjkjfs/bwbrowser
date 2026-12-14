@@ -69,8 +69,9 @@ pub struct DownloadTask {
   #[serde(default)]
   pub upload_date: Option<String>,
   /// 嗅探来源窗口的 profile id（2026-12-12）：嗅探扩展分身随下载请求上报，
-  /// Cookie 提取优先锁定该窗口 CDP 实时导出（点哪个窗口的下载按钮就用哪个
-  /// 窗口的登录态）。手填 URL/主页批量等入口为 None，直接走候选账号链。
+  /// Cookie 提取锁定该窗口 CDP 实时导出（点哪个窗口的下载按钮就用哪个
+  /// 窗口的登录态，2026-12-14 起是唯一 Cookie 来源）。
+  /// 手填 URL/主页批量等入口为 None → Cookie 提取直接报错跳过。
   #[serde(default)]
   pub sniffer_profile_id: Option<String>,
   /// 任务来源（2026-12-12 局域网下载站）：Some("lan") = 局域网网页提交；
@@ -258,31 +259,43 @@ fn urlencode(s: &str) -> String {
   encoded
 }
 
+/// 嗅探来源窗口 profile 的归属账号 id（profile 名 `_账号id` 后缀，>0 才算）。
+/// 窗口身份在手即可解析，**不依赖 Cookie 提取成败**——下载代理跟随用
+/// （2026-12-14 用户要求：下载代理跟随嗅探窗口，提取失败也跟窗口账号节点）。
+fn sniffer_window_account_id(sniffer_profile_id: Option<&str>) -> Option<i64> {
+  let spid = sniffer_profile_id?.trim();
+  if spid.is_empty() {
+    return None;
+  }
+  let profiles = crate::profile::manager::ProfileManager::instance()
+    .list_profiles()
+    .ok()?;
+  profiles
+    .iter()
+    .find(|p| p.id.to_string() == spid)
+    .and_then(|p| {
+      p.name
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    })
+}
+
 /// 实际生效的下载代理。proxy_id 为 None 或 "follow" = 跟随模式：优先跟随
-/// `cookie_provider`（候选循环里实际导出成功 Cookie 的账号，保证下载 IP 与
-/// Cookie 会话同源，避免 YouTube 人机验证），无实际提供者时回退云端 Cookie
-/// 来源清单的第一个账号（cookie_source_accounts，账号管理勾选）的后台登录
-/// 节点（tiktok_accounts.proxy_node），都不可用则直连；显式选了 "direct" 或
-/// 某个本地代理则照旧。
+/// `cookie_provider`（嗅探窗口实际导出成功 Cookie 的账号，保证下载 IP 与
+/// Cookie 会话同源，避免 YouTube 人机验证）；提取失败/未识别时由调用方
+/// 传入嗅探窗口归属账号兜底（窗口身份在手即可解析）；都没有则直连；
+/// 显式选了 "direct" 或某个本地代理则照旧。
 async fn effective_proxy_url(
   settings: &DownloadSettings,
   cookie_provider: Option<i64>,
 ) -> Option<String> {
   match settings.proxy_id.as_deref() {
     None | Some("follow") => {
-      // 跟随实际提供 Cookie 的账号优先（>0 为有效账号 id；None/0 = VPS 老链路）
-      let aid = match cookie_provider.filter(|id| *id > 0) {
-        Some(id) => Some(id),
-        None => crate::cookie_source_accounts::first_cookie_account().await,
-      };
-      if let Some(aid) = aid {
+      // 跟随实际提供 Cookie 的账号（>0 为有效账号 id；None/0 = 无法识别窗口归属）
+      if let Some(aid) = cookie_provider.filter(|id| *id > 0) {
         log::info!(
-          "[video_download] 跟随 Cookie 源账号 id={aid}{}，提取其后台登录节点作为下载代理",
-          if cookie_provider.filter(|id| *id > 0).is_some() {
-            "（实际导出成功 Cookie 的账号）"
-          } else {
-            "（云端清单第一个账号兜底）"
-          }
+          "[video_download] 跟随嗅探窗口归属账号 id={aid}，提取其后台登录节点作为下载代理"
         );
         let url = cookie_account_proxy_url(aid).await;
         match &url {
@@ -294,7 +307,7 @@ async fn effective_proxy_url(
         url
       } else {
         log::info!(
-          "[video_download] 跟随模式但未选 Cookie 源账号 (VPS 登录导出) → 无可跟随节点, 下载为直连"
+          "[video_download] 跟随模式但嗅探窗口无归属账号（手填任务或窗口 profile 名无 _账号id 后缀）→ 无可跟随节点, 下载为直连"
         );
         None
       }
@@ -1358,7 +1371,7 @@ impl VideoDownloader {
       let max_attempts = if is_youtube { 6u32 } else { 3u32 };
       let mut last_error: Option<String> = None;
       let mut cookie_refreshed = false;
-      // 任务日志路径：共享池降级决策点直接落盘到 download_<task>.log，
+      // 任务日志路径：Cookie 提取各环节记录直接落盘到 download_<task>.log，
       // 与 run_single_download_inner 的提取/yt-dlp 日志合流成一份完整证据链
       let task_log_path = tools_dir()
         .join("logs")
@@ -1464,31 +1477,6 @@ impl VideoDownloader {
               tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
             }
 
-            // ===== 个人 Cookie 来源为空 → 不裸跑，立即跳共享池 =====
-            // 提取链已确认「清单空/全是别人的」：裸跑 yt-dlp 必然 bot 报错，
-            // 6 次重试纯属浪费。剥掉标记直接进共享池降级逻辑。
-            if let Some(stripped) =
-              e.strip_prefix(crate::shared_cookie::SHARED_POOL_FALLBACK_MARKER)
-            {
-              log::warn!(
-                "[video_download] 个人 Cookie 来源为空（{}），跳过裸跑直接走共享池",
-                stripped
-              );
-              let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&task_log_path)
-                .and_then(|mut f| {
-                  use std::io::Write;
-                  writeln!(
-                    f,
-                    "[Cookie来源] 个人来源不可用（{stripped}）→ 跳过裸跑重试，直接走公司共享池"
-                  )
-                });
-              last_error = Some(stripped.to_string());
-              break; // 直接跳出重试循环 → 进入下方共享池降级段
-            }
-
             last_error = Some(e);
 
             // 还有重试机会，提示用户
@@ -1510,226 +1498,10 @@ impl VideoDownloader {
         }
       }
 
-      // ===== 共享 Cookie 池降级（2026-11-27，公司隔离×平台隔离）=====
-      // 本机 Cookie 链全部重试完仍失败，且错误是 Cookie/登录态类（bot 风控），
-      // 说明本公司本机 Cookie 源都不行 → 自动向服务器领取「本公司该平台」
-      // 共享池里轮到的一份 Cookie 再试一次。成功后上报 ✓（清零计数），
-      // 再失败上报 ✗（服务端累计，连续 2 次自动禁用该份）。
-      if let Some(err) = &last_error {
-        let is_cookie_failure = is_cookie_error(err);
-        // 任务日志：共享池降级决策点（为什么走/不走降级，一眼可查）
-        {
-          let decision = if !is_cookie_failure {
-            "否（错误非 Cookie/登录态类）"
-          } else if !settings.cookie_from_browser {
-            "否（设置里未开启 Cookie 提取）"
-          } else {
-            "是"
-          };
-          let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&task_log_path)
-            .and_then(|mut f| {
-              use std::io::Write;
-              writeln!(
-                f,
-                "\n[共享池] 降级判定: {decision}（平台={} 错误摘要={})",
-                crate::shared_cookie::platform_from_url(&task_url),
-                err.chars().take(160).collect::<String>()
-              )
-            });
-        }
-        if is_cookie_failure && settings.cookie_from_browser {
-          let platform = crate::shared_cookie::platform_from_url(&task_url);
-          let platform_owned = platform.to_string();
-          // 触发共享池时先写明「本机链走到哪一步都失败了」，与 [Cookie来源]
-          // 各段形成闭环：读者不用回翻就知道降级前的完整失败经过
-          let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&task_log_path)
-            .and_then(|mut f| {
-              use std::io::Write;
-              writeln!(
-                f,
-                "[共享池] 触发降级：本机 Cookie 链（嗅探窗口直取/候选账号链）{} 轮重试全部失败（Cookie/登录态类错误）",
-                max_attempts
-              )
-            });
-          self_arc
-            .set_task_status_text(
-              &task_id_clone,
-              format!("本机 Cookie 均失败，尝试公司共享 Cookie（{platform_owned}）..."),
-            )
-            .await;
-          let _ = app_clone.emit(
-            "video-download:status",
-            &serde_json::json!({
-              "taskId": task_id_clone,
-              "statusText": format!("本机 Cookie 均失败，尝试公司共享 Cookie（{platform_owned}）..."),
-              "status": "downloading"
-            }),
-          );
-          let pool_log = |line: &str| {
-            let _ = std::fs::OpenOptions::new()
-              .create(true)
-              .append(true)
-              .open(&task_log_path)
-              .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "[共享池] {line}")
-              });
-          };
-          // 轮询领取：领一份 → 试 → 失败上报（服务端给坏份计数/禁用并轮换发放）
-          // → 继续领下一份，直到成功 / 池空 / 重复领到已试过的份（=池内可用份
-          // 全试完）/ 非 Cookie 类错误。上限 5 份防异常死循环。
-          let mut tried_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-          loop {
-            if tried_ids.len() >= 5 {
-              pool_log(&format!(
-                "已尝试 {} 份共享 Cookie 均失败，停止轮询",
-                tried_ids.len()
-              ));
-              break;
-            }
-            pool_log(&format!(
-              "向服务器领取公司共享 Cookie（第 {} 份，platform={platform}）...",
-              tried_ids.len() + 1
-            ));
-            match crate::shared_cookie::lease_shared_cookie(platform).await {
-              Ok(crate::shared_cookie::LeaseOutcome::Lease(lease)) => {
-                if !tried_ids.insert(lease.cookie_id) {
-                  pool_log(&format!(
-                    "重复领到已试过的份（id={}）：池内可用份已全部试完，停止轮询",
-                    lease.cookie_id
-                  ));
-                  break;
-                }
-                // 把共享 Cookie 写进该平台的缓存文件，重跑一次完整下载
-                //（会自动带上这份 cookie 文件：platform_check 只认平台域，
-                // 共享 cookie 本来就是该平台域白名单滤出来的，必然命中）
-                let cookie_path = tools_dir().join(format!("cookies_{platform_owned}.txt"));
-                let write_ok = std::fs::write(&cookie_path, &lease.cookie).is_ok();
-                pool_log(&format!(
-                  "领取成功: id={} 来源账号={} 池内{}份 Cookie{}行 → 写入 {} {}",
-                  lease.cookie_id,
-                  lease.source_account_name,
-                  lease.pool_size,
-                  lease
-                    .cookie
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with('#'))
-                    .count(),
-                  cookie_path.display(),
-                  if write_ok { "✓" } else { "✗ 失败" }
-                ));
-                if !write_ok {
-                  log::warn!("[video_download] 共享 Cookie 写文件失败，跳过共享池降级");
-                  pool_log("Cookie 文件写入失败，停止轮询");
-                  break;
-                }
-                self_arc
-                  .set_task_cookie_source(
-                    &task_id_clone,
-                    format!(
-                      "公司共享 Cookie（来自 {}，第 {} 份）",
-                      lease.source_account_name,
-                      tried_ids.len()
-                    ),
-                  )
-                  .await;
-                if lease.source_account_id > 0 {
-                  pool_log(&format!(
-                    "代理对齐: 重跑将跟随来源账号 #{} 的后台登录节点（IP 与 Cookie 会话同源）",
-                    lease.source_account_id
-                  ));
-                } else {
-                  pool_log("代理对齐: 来源账号 id 缺失（旧数据），重跑按常规代理解析");
-                }
-                let retry_result = run_single_download_inner(
-                  &yt_dlp,
-                  &task_id_clone,
-                  &task_url,
-                  &settings,
-                  &self_arc,
-                  &app_clone,
-                  false, // 不再触发本机 cookie 刷新
-                  0,     // player_client 用默认
-                  true,  // 直接用刚写入的共享 cookie 文件
-                  Some(lease.source_account_id).filter(|id| *id > 0), // 共享 Cookie 来源账号 → 代理跟随
-                )
-                .await;
-                match retry_result {
-                  Ok(()) => {
-                    let report =
-                      crate::shared_cookie::report_shared_cookie_result(lease.cookie_id, true, "")
-                        .await;
-                    pool_log(&format!("共享 Cookie 下载成功 → {report}"));
-                    last_error = None;
-                    break;
-                  }
-                  Err(retry_err) => {
-                    let report = crate::shared_cookie::report_shared_cookie_result(
-                      lease.cookie_id,
-                      false,
-                      &retry_err,
-                    )
-                    .await;
-                    pool_log(&format!(
-                      "第 {} 份共享 Cookie 下载失败 → {report}",
-                      tried_ids.len()
-                    ));
-                    let retry_is_cookie = is_cookie_error(&retry_err);
-                    last_error = Some(retry_err);
-                    if !retry_is_cookie {
-                      // 网络/磁盘/参数类错误换一份 Cookie 也不会更好，直接停
-                      pool_log("错误非 Cookie/登录态类，换其他份也不会更好，停止轮询");
-                      break;
-                    }
-                    // Cookie 类错误：服务端已给坏份累计计数（连续 2 次自动禁用）
-                    // 并打强制回传标记，继续领取下一份
-                    continue;
-                  }
-                }
-              }
-              Ok(crate::shared_cookie::LeaseOutcome::Empty(server_msg)) => {
-                if tried_ids.is_empty() {
-                  // 池子空：维持原错误，但追加明确指引
-                  pool_log(&format!("池子空，没有可用份（服务器回复: {server_msg}）"));
-                  if let Some(e) = &mut last_error {
-                    e.push_str("；本公司共享 Cookie 池也没有可用的份——请在账号列表打开对应账号的「共享Cookie」开关（登记后浏览器退出会自动回传快照入池）");
-                  }
-                } else {
-                  pool_log(&format!(
-                    "池内其余份暂不可用（服务器回复: {server_msg}），停止轮询"
-                  ));
-                }
-                break;
-              }
-              Err(e) => {
-                log::warn!("[video_download] 领取共享 Cookie 失败（{e}），忽略降级");
-                pool_log(&format!("领取请求失败，放弃降级: {e}"));
-                break;
-              }
-            }
-          }
-          // 轮询后仍在错误状态 → 汇总轮询结果进最终文案
-          if !tried_ids.is_empty() {
-            if let Some(e) = &mut last_error {
-              *e = format!(
-                "{e}（已轮询 {} 份共享 Cookie 均失败，池内 Cookie 可能整体失效；来源账号打开浏览器退出后会自动回传新快照修复）",
-                tried_ids.len()
-              );
-            }
-          }
-        }
-      }
 
       // ===== 任务失败汇总（2026-12-12）：整条链路收口 =====
       // 各环节的 ✗ 记录散在日志各处，这里把「重试了几轮、每轮错在哪、
-      // Cookie 链走到哪一步、共享池是否触发」汇总成一段，失败排查时
-      // 看结尾即可，不用全文翻找。
+      // Cookie 提取结果」汇总成一段，失败排查时看结尾即可，不用全文翻找。
       if let Some(err) = &last_error {
         let summary_err = err.chars().take(200).collect::<String>();
         let _ = std::fs::OpenOptions::new()
@@ -1746,7 +1518,7 @@ impl VideoDownloader {
             writeln!(f, "最终错误: {summary_err}")?;
             writeln!(
               f,
-              "Cookie 链排查顺序: ①本文件 [Cookie来源] 各段（嗅探窗口直取 → 候选账号逐个失败原因） ②[共享池] 段（是否降级及轮询结果） ③上文 yt-dlp 输出（真实报错）"
+              "Cookie 链排查顺序: ①本文件 [Cookie来源] 段（嗅探窗口直取结果） ②上文 yt-dlp 输出（真实报错）"
             )
           });
         log::warn!(
@@ -1992,23 +1764,11 @@ async fn run_single_download<R: Runtime>(
   attempt: u32,
 ) -> Result<(), String> {
   run_single_download_inner(
-    yt_dlp,
-    task_id,
-    url,
-    settings,
-    dl,
-    app,
-    force_refresh_cookie,
-    attempt,
-    false,
-    None, // 非共享池重跑：无共享 Cookie 来源账号
+    yt_dlp, task_id, url, settings, dl, app, force_refresh_cookie, attempt,
   )
   .await
 }
 
-/// `use_existing_cookie_file`：跳过本机 Cookie 提取链，直接用 tools_dir 里
-/// 现有的 cookies_<platform>.txt（共享 Cookie 池降级重跑专用——降级前刚把
-/// 共服 Cookie 写进该文件，再走本机提取链会把文件覆盖回去，降级就失效了）。
 #[allow(clippy::too_many_arguments)]
 async fn run_single_download_inner<R: Runtime>(
   yt_dlp: &PathBuf,
@@ -2019,23 +1779,16 @@ async fn run_single_download_inner<R: Runtime>(
   app: &tauri::AppHandle<R>,
   force_refresh_cookie: bool,
   attempt: u32,
-  use_existing_cookie_file: bool,
-  shared_cookie_provider: Option<i64>,
 ) -> Result<(), String> {
   // 最先创建日志文件，确保任何阶段都有迹可循。
-  // **追加模式（2026-12-12）**：重试/共享池重跑都往同一文件追加，保留每一轮
-  // 的「嗅探直取失败 → 候选账号链失败 → yt-dlp 报错」完整证据链——旧的
-  // fs::write 覆盖会让第 2 次重试把第 1 次的 Cookie 链记录全部抹掉，失败
-  // 排查时只能看到最后一轮，前面环节为什么失败无从查起。
+  // **追加模式（2026-12-12）**：重试都往同一文件追加，保留每一轮的「嗅探
+  // 直取结果 → yt-dlp 报错」完整证据链——旧的 fs::write 覆盖会让第 2 次
+  // 重试把第 1 次的记录全部抹掉，失败排查时只能看到最后一轮。
   let log_dir = tools_dir().join("logs");
   let _ = std::fs::create_dir_all(&log_dir);
   let log_path = log_dir.join(format!("download_{}.log", task_id));
   let start_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
   let start_instant = std::time::Instant::now();
-  let header = format!(
-    "\n[{}] === 共享 Cookie 重跑（追加日志，前段为首次尝试） ===\nURL: {}\n",
-    start_time, url
-  );
   let attempt_header = if attempt > 0 {
     format!(
       "\n[{}] === 第 {} 次重试（策略: {}） ===\n",
@@ -2057,25 +1810,14 @@ async fn run_single_download_inner<R: Runtime>(
   } else {
     format!("[{}] 任务启动\nURL: {}\n", start_time, url)
   };
-  if use_existing_cookie_file {
-    let _ = std::fs::OpenOptions::new()
-      .create(true)
-      .append(true)
-      .open(&log_path)
-      .and_then(|mut f| {
-        use std::io::Write;
-        f.write_all(header.as_bytes())
-      });
-  } else {
-    let _ = std::fs::OpenOptions::new()
-      .create(true)
-      .append(true)
-      .open(&log_path)
-      .and_then(|mut f| {
-        use std::io::Write;
-        f.write_all(attempt_header.as_bytes())
-      });
-  }
+  let _ = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&log_path)
+    .and_then(|mut f| {
+      use std::io::Write;
+      f.write_all(attempt_header.as_bytes())
+    });
 
   let output_dir = if settings.download_dir.is_empty() {
     default_download_dir()
@@ -2207,12 +1949,7 @@ async fn run_single_download_inner<R: Runtime>(
     dl.set_task_status_text(task_id, "解析分享链接...".to_string())
       .await;
     // 云端优先：解析逻辑在服务端，平台改版不用发客户端；失败回退本地解析
-    let resolved = match resolve_share_url_via_cloud(
-      url,
-      crate::cookie_source_accounts::first_cookie_account().await,
-    )
-    .await
-    {
+    let resolved = match resolve_share_url_via_cloud(url, None).await {
       Ok((direct, cloud_title)) => {
         log::info!("[video_download] 云端解析成功（title={cloud_title:?}）");
         Ok((direct, cloud_title))
@@ -2429,224 +2166,171 @@ async fn run_single_download_inner<R: Runtime>(
   // 实际导出成功 Cookie 的账号（None = VPS 老链路），供代理跟随使用
   let mut cookie_provider: Option<i64> = None;
   let is_tiktok = url.contains("tiktok.com");
+  // 嗅探来源窗口身份：点哪个窗口的下载按钮，就用哪个窗口的 Cookie。
+  // 放在外层作用域：代理跟随（下方跟随模式块）不依赖 Cookie 提取开关/成败
+  let sniffer_profile_id = {
+    let inner = dl.inner.lock().await;
+    inner
+      .tasks
+      .get(task_id)
+      .and_then(|t| t.sniffer_profile_id.clone())
+  };
+  // 窗口归属账号：代理跟随用，不依赖 Cookie 提取成败
+  let sniffer_account_id = sniffer_window_account_id(sniffer_profile_id.as_deref());
   // TikTok 有专用 API 提取器，不需要 cookie
   // 抖音的访客 cookie 与请求签名都由插件自行注册，跳过浏览器 cookie 导出：
   // 等待 CDP 必然超时（浏览器运行时独占 Cookie 库），而过期的 cookie 文件
   // 会让接口只返回带水印的低清格式。
+  // 手填/批量任务也走提取：无嗅探窗口身份时，提取函数内部会从「开了视频
+  // 嗅探的账号」本地 profile 读取（2026-12-14 21:26 用户拍板恢复）。
   if settings.cookie_from_browser && !is_tiktok && !is_douyin {
-    // 共享池降级重跑：直接用刚写入的 cookies_<platform>.txt，不走本机提取链
-    //（本机提取链会把共享 Cookie 文件覆盖回去，降级失效）
-    if use_existing_cookie_file {
-      let platform_tag = if is_douyin_url(&url.to_lowercase()) {
-        "douyin"
-      } else if url.to_lowercase().contains("tiktok.com") {
-        "tiktok"
-      } else if url.to_lowercase().contains("bilibili.com") || url.to_lowercase().contains("b23.tv")
-      {
-        "bilibili"
-      } else {
-        "youtube"
-      };
-      let cookie_file = tools_dir().join(format!("cookies_{platform_tag}.txt"));
-      if cookie_file.exists() {
-        log::info!(
-          "[video_download] 共享池降级重跑：直接使用现有 cookie 文件 {}",
-          cookie_file.display()
-        );
-        let _ = std::fs::OpenOptions::new()
-          .create(true)
-          .append(true)
-          .open(&log_path)
-          .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(
-              f,
-              "[Cookie来源] 公司共享 Cookie（跳过本机提取链，直接用 {}）",
-              cookie_file.display()
-            )
-          });
-        args.push("--cookies".to_string());
-        args.push(cookie_file.to_string_lossy().to_string());
-        dl.set_task_cookie_source(task_id, "公司共享 Cookie".to_string())
-          .await;
-        dl.set_task_status_text(task_id, "使用公司共享 Cookie 下载...".to_string())
-          .await;
-        // 共享 Cookie 重跑：代理必须跟随「共享 Cookie 的来源账号」。
-        // shared_cookie_provider 由 outer 层传入 lease.source_account_id，
-        // 这里设为 cookie_provider → 下方跟随模式解析该账号的后台登录节点
-        // → 下载 IP 与 Cookie 会话同源。
-        // 不对齐的后果：账号 A 的美国会话 Cookie 从中国 IP 直连 YouTube，
-        // 会被判定异常 → Cookie 被轮换作废 + bot 风控（2026-11-27 实测踩坑）。
-        cookie_provider = shared_cookie_provider;
-      } else {
-        return Err("共享 Cookie 文件不存在，降级失败".to_string());
-      }
-    } else {
-      dl.set_task_status_text(task_id, "正在提取浏览器 Cookie...".to_string())
-        .await;
-      let _ = app.emit(
-        "video-download:status",
-        &serde_json::json!({
-          "taskId": task_id,
-          "statusText": "正在提取浏览器 Cookie...",
-          "status": "downloading"
-        }),
-      );
-      // 嗅探来源窗口身份：点哪个窗口的下载按钮，就优先用哪个窗口的 Cookie
-      let sniffer_profile_id = {
-        let inner = dl.inner.lock().await;
-        inner
-          .tasks
-          .get(task_id)
-          .and_then(|t| t.sniffer_profile_id.clone())
-      };
-      match export_vps_cookies_to_file(
-        force_refresh_cookie,
-        dl,
-        app,
-        Some(url),
-        Some(&log_path),
-        sniffer_profile_id.as_deref(),
-      )
-      .await
-      {
-        Ok(outcome) => {
-          cookie_provider = outcome.provider;
-          let cookie_file = outcome.path;
-          // 检查 cookie 文件是否包含对应平台的 cookie
-          let cookie_content = std::fs::read_to_string(&cookie_file).unwrap_or_default();
-          let lower_url = url.to_lowercase();
-          let needs_douyin = is_douyin_url(&lower_url);
-          let needs_tiktok = lower_url.contains("tiktok.com");
-          let needs_bilibili = lower_url.contains("bilibili.com") || lower_url.contains("b23.tv");
-          let needs_youtube = lower_url.contains("youtube.com") || lower_url.contains("youtu.be");
+    dl.set_task_status_text(task_id, "正在提取浏览器 Cookie...".to_string())
+      .await;
+    let _ = app.emit(
+      "video-download:status",
+      &serde_json::json!({
+        "taskId": task_id,
+        "statusText": "正在提取浏览器 Cookie...",
+        "status": "downloading"
+      }),
+    );
+    match export_vps_cookies_to_file(
+      force_refresh_cookie,
+      dl,
+      app,
+      Some(url),
+      Some(&log_path),
+      sniffer_profile_id.as_deref(),
+    )
+    .await
+    {
+      Ok(outcome) => {
+        cookie_provider = outcome.provider;
+        let cookie_file = outcome.path;
+        // 检查 cookie 文件是否包含对应平台的 cookie
+        let cookie_content = std::fs::read_to_string(&cookie_file).unwrap_or_default();
+        let lower_url = url.to_lowercase();
+        let needs_douyin = is_douyin_url(&lower_url);
+        let needs_tiktok = lower_url.contains("tiktok.com");
+        let needs_bilibili = lower_url.contains("bilibili.com") || lower_url.contains("b23.tv");
+        let needs_youtube = lower_url.contains("youtube.com") || lower_url.contains("youtu.be");
 
-          let has_platform_cookie = (needs_douyin
-            && cookie_content.to_lowercase().contains("douyin.com"))
-            || (needs_tiktok && cookie_content.to_lowercase().contains("tiktok.com"))
-            // bilibili 与提取链 platform_check 同规则：必须有 SESSDATA 登录会话，
-            // 游客 Cookie（bilibili.com 域但无登录态）不算数——否则 YouTube 窗口
-            // 的杂烩导出会被误判为有效来源（2026-12-06 实测踩坑）
-            || (needs_bilibili
-              && cookie_content.to_lowercase().contains("bilibili.com")
-              && cookie_content.to_lowercase().contains("sessdata"))
-            || (needs_youtube
-              && (cookie_content.to_lowercase().contains("youtube.com")
-                || cookie_content.to_lowercase().contains("google.com")))
-            || (!needs_douyin && !needs_tiktok && !needs_bilibili && !needs_youtube);
+        let has_platform_cookie = (needs_douyin
+          && cookie_content.to_lowercase().contains("douyin.com"))
+          || (needs_tiktok && cookie_content.to_lowercase().contains("tiktok.com"))
+          // bilibili 与提取链 platform_check 同规则：必须有 SESSDATA 登录会话，
+          // 游客 Cookie（bilibili.com 域但无登录态）不算数——否则 YouTube 窗口
+          // 的杂烩导出会被误判为有效来源（2026-12-06 实测踩坑）
+          || (needs_bilibili
+            && cookie_content.to_lowercase().contains("bilibili.com")
+            && cookie_content.to_lowercase().contains("sessdata"))
+          || (needs_youtube
+            && (cookie_content.to_lowercase().contains("youtube.com")
+              || cookie_content.to_lowercase().contains("google.com")))
+          || (!needs_douyin && !needs_tiktok && !needs_bilibili && !needs_youtube);
 
-          // YouTube 登录态检查：只有 VISITOR_INFO1_LIVE/PREF 这类游客 cookie
-          // 而没有 SID/__Secure-1PSID/SAPISID 登录会话时（Cookie 源账号只是
-          // 匿名浏览过 YouTube，从未登录），YouTube 会对可疑 IP 触发
-          // "Sign in to confirm you're not a bot" —— 提前把根因告诉用户
-          let has_youtube_login = {
-            let lower_cookie = cookie_content.to_lowercase();
-            lower_cookie.contains("psid") || lower_cookie.contains("sapisid")
-          };
+        // YouTube 登录态检查：只有 VISITOR_INFO1_LIVE/PREF 这类游客 cookie
+        // 而没有 SID/__Secure-1PSID/SAPISID 登录会话时（窗口只是匿名浏览过
+        // YouTube，从未登录），YouTube 会对可疑 IP 触发
+        // "Sign in to confirm you're not a bot" —— 提前把根因告诉用户
+        let has_youtube_login = {
+          let lower_cookie = cookie_content.to_lowercase();
+          lower_cookie.contains("psid") || lower_cookie.contains("sapisid")
+        };
 
-          if has_platform_cookie {
-            log::info!(
-              "[video_download] 使用浏览器 cookie: {}",
-              cookie_file.display()
-            );
-            args.push("--cookies".to_string());
-            args.push(cookie_file.to_string_lossy().to_string());
-            // 来源描述挂到任务上：下载列表/任务详情可见「Cookie 来自哪个账号/窗口」
-            let cookie_source_text = if needs_youtube && !has_youtube_login {
-              format!(
-                "Cookie 来自 {}（未登录 YouTube，仅游客 Cookie）",
-                outcome.source_desc
-              )
-            } else {
-              format!("Cookie 来自 {}", outcome.source_desc)
-            };
-            dl.set_task_cookie_source(task_id, cookie_source_text.clone())
-              .await;
-            let cookie_status_text = if needs_youtube && !has_youtube_login {
-              // 游客 cookie 仍传给 yt-dlp（聊胜于无），但明确提示可能被风控
-              log::warn!(
-              "[video_download] Cookie 文件有 youtube.com 域但无登录会话（SID/PSID/SAPISID 缺失），Cookie 源账号未登录 YouTube"
-            );
-              "Cookie 源账号未登录 YouTube（仅游客 Cookie），易触发人机验证，建议改用已登录 YouTube 的账号...".to_string()
-            } else {
-              "Cookie 提取完成，正在启动下载...".to_string()
-            };
-            dl.set_task_status_text(task_id, cookie_status_text.clone())
-              .await;
-            let _ = app.emit(
-              "video-download:status",
-              &serde_json::json!({
-                "taskId": task_id,
-                "statusText": cookie_status_text,
-                "status": "downloading",
-                "cookieSource": cookie_source_text
-              }),
-            );
-          } else {
-            log::info!(
-            "[video_download] Cookie 文件无对应平台 cookie，跳过 --cookies，让 yt-dlp 自行获取访客 cookie"
+        if has_platform_cookie {
+          log::info!(
+            "[video_download] 使用浏览器 cookie: {}",
+            cookie_file.display()
           );
-            let no_platform_text =
-              format!("Cookie 来自 {}（无平台 Cookie，访客）", outcome.source_desc);
-            dl.set_task_cookie_source(task_id, no_platform_text.clone())
-              .await;
-            dl.set_task_status_text(task_id, "无平台 Cookie，yt-dlp 自动获取...".to_string())
-              .await;
-            let _ = app.emit(
-              "video-download:status",
-              &serde_json::json!({
-                "taskId": task_id,
-                "statusText": "无平台 Cookie，yt-dlp 自动获取...",
-                "status": "downloading",
-                "cookieSource": no_platform_text
-              }),
-            );
-          }
-        }
-        Err(e) => {
-          // 可识别标记：个人 Cookie 来源为空/全部非本人名下 → 绝不裸跑 yt-dlp
-          //（无 Cookie 必然 bot 报错，6 次重试纯属浪费），把标记错误**原样**
-          // 传回上层重试循环，由它剥掉标记后立即走公司共享池降级。
-          // 注意：不能塞进 cookie_error——那只会拼进最终失败文案，marker 就不在开头了。
-          if e.starts_with(crate::shared_cookie::SHARED_POOL_FALLBACK_MARKER) {
-            let bare = e.trim_start_matches(crate::shared_cookie::SHARED_POOL_FALLBACK_MARKER);
-            let _ = std::fs::OpenOptions::new()
-              .create(true)
-              .append(true)
-              .open(&log_path)
-              .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(
-                f,
-                "[Cookie来源] 个人来源不可用（{bare}），跳过裸跑 yt-dlp，直接走公司共享 Cookie 池"
-              )
-              });
-            return Err(e);
-          }
-          log::warn!("[video_download] Cookie 导出失败: {}", e);
-          cookie_error = Some(e);
-          dl.set_task_cookie_source(task_id, "Cookie 提取失败".to_string())
+          args.push("--cookies".to_string());
+          args.push(cookie_file.to_string_lossy().to_string());
+          // 来源描述挂到任务上：下载列表/任务详情可见「Cookie 来自哪个窗口」
+          let cookie_source_text = if needs_youtube && !has_youtube_login {
+            format!(
+              "Cookie 来自 {}（未登录 YouTube，仅游客 Cookie）",
+              outcome.source_desc
+            )
+          } else {
+            format!("Cookie 来自 {}", outcome.source_desc)
+          };
+          dl.set_task_cookie_source(task_id, cookie_source_text.clone())
             .await;
-          dl.set_task_status_text(task_id, "Cookie 提取失败，继续下载...".to_string())
+          let cookie_status_text = if needs_youtube && !has_youtube_login {
+            // 游客 cookie 仍传给 yt-dlp（聊胜于无），但明确提示可能被风控
+            log::warn!(
+            "[video_download] Cookie 文件有 youtube.com 域但无登录会话（SID/PSID/SAPISID 缺失），Cookie 源窗口未登录 YouTube"
+          );
+            "Cookie 源窗口未登录 YouTube（仅游客 Cookie），易触发人机验证...".to_string()
+          } else {
+            "Cookie 提取完成，正在启动下载...".to_string()
+          };
+          dl.set_task_status_text(task_id, cookie_status_text.clone())
             .await;
           let _ = app.emit(
             "video-download:status",
             &serde_json::json!({
               "taskId": task_id,
-              "statusText": "Cookie 提取失败，继续下载...",
+              "statusText": cookie_status_text,
               "status": "downloading",
-              "cookieSource": "Cookie 提取失败"
+              "cookieSource": cookie_source_text
+            }),
+          );
+        } else {
+          log::info!(
+          "[video_download] Cookie 文件无对应平台 cookie，跳过 --cookies，让 yt-dlp 自行获取访客 cookie"
+        );
+          let no_platform_text =
+            format!("Cookie 来自 {}（无平台 Cookie，访客）", outcome.source_desc);
+          dl.set_task_cookie_source(task_id, no_platform_text.clone())
+            .await;
+          dl.set_task_status_text(task_id, "无平台 Cookie，yt-dlp 自动获取...".to_string())
+            .await;
+          let _ = app.emit(
+            "video-download:status",
+            &serde_json::json!({
+              "taskId": task_id,
+              "statusText": "无平台 Cookie，yt-dlp 自动获取...",
+              "status": "downloading",
+              "cookieSource": no_platform_text
             }),
           );
         }
       }
-    } // else（use_existing_cookie_file）结束
+      Err(e) => {
+        // 嗅探窗口直取失败（含无窗口身份）：不再有候选链/共享池兜底。
+        // 游客 Cookie 提示类失败继续裸跑（yt-dlp 自取访客 cookie），
+        // 其余失败同样继续——yt-dlp 报错信息会带出真实原因。
+        log::warn!("[video_download] Cookie 导出失败: {}", e);
+        cookie_error = Some(e);
+        dl.set_task_cookie_source(task_id, "Cookie 提取失败".to_string())
+          .await;
+        dl.set_task_status_text(task_id, "Cookie 提取失败，继续下载...".to_string())
+          .await;
+        let _ = app.emit(
+          "video-download:status",
+          &serde_json::json!({
+            "taskId": task_id,
+            "statusText": "Cookie 提取失败，继续下载...",
+            "status": "downloading",
+            "cookieSource": "Cookie 提取失败"
+          }),
+        );
+      }
+    }
   }
 
-  // 跟随模式：Cookie 提取完成后按「实际提供 Cookie 的账号」解析下载代理
-  //（Cookie 提取被跳过/失败时 provider=None，自动回退云端清单第一个账号）
+  // 跟随模式：按「嗅探来源窗口归属账号」解析下载代理——优先 Cookie 实际
+  // 提供账号；提取失败/未识别时仍按窗口身份解析（2026-12-14：跟随嗅探
+  // 窗口不再依赖 Cookie 提取成败，保证下载 IP 与窗口账号节点同源）
   if is_follow_mode {
-    let follow_proxy = effective_proxy_url(settings, cookie_provider).await;
+    let follow_aid = cookie_provider.or(sniffer_account_id);
+    if follow_aid != cookie_provider {
+      log::info!(
+        "[video_download] Cookie 提取未识别归属账号，按嗅探来源窗口解析跟随账号 id={follow_aid:?}"
+      );
+    }
+    let follow_proxy = effective_proxy_url(settings, follow_aid).await;
     match follow_proxy {
       Some(proxy_url) => {
         args.push("--proxy".to_string());
@@ -3381,6 +3065,28 @@ async fn run_single_download_inner<R: Runtime>(
       error_msg = format!("{} (Cookie 不可用: {})", error_msg, ce);
     }
 
+    // Cookie 类失败 + 有明确 Cookie 源账号 → 登记该账号近期失效：下轮重试
+    // 提取时跳过它，从下一个候选账号拿新鲜 Cookie（2026-12-14 实测：1750
+    // 本地 Cookie 已被 YouTube 轮换作废，重试 6 次全死磕同一个账号）
+    if let Some(aid) = cookie_provider {
+      if is_cookie_error(&error_msg) {
+        record_failed_cookie_provider(aid);
+        let _ = std::fs::OpenOptions::new()
+          .create(true)
+          .append(true)
+          .open(&log_path)
+          .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(
+              f,
+              "[{}] [Cookie来源] 账号 {} 的 Cookie 被目标平台判定失效（15 分钟内候选遍历跳过）",
+              chrono::Local::now().format("%H:%M:%S"),
+              aid
+            )
+          });
+      }
+    }
+
     log::error!(
       "[video_download] 失败 (exit {}): {} - {}",
       code,
@@ -3544,7 +3250,7 @@ fn is_cookie_error(error_msg: &str) -> bool {
     || lower.contains("unable to extract")
     // 2026-12-11 实测补充：带登录 Cookie 时 YouTube 对被降级/风控的会话
     // 常返回空格式集（只给需要 PO Token 的流）→ 同一份 Cookie 换 client
-    // 硬试无意义，应归为 Cookie 类错误触发刷新 Cookie / 共享池换源重试
+    // 硬试无意义，应归为 Cookie 类错误触发刷新 Cookie 重试
     || lower.contains("requested format is not available")
     // yt-dlp(2026.12.06) web client 登录态内部 bug（new_player_ytcfg 未定义），
     // 同会话下换 client 或换 Cookie 源都可能救回
@@ -4359,162 +4065,6 @@ pub(crate) async fn extract_audio_with_ffmpeg(
   Ok(())
 }
 
-/// 使用 yt-dlp --cookies-from-browser 从指定 Chrome 用户数据目录提取 Cookie
-/// 这种方式能拿到所有持久化在 SQLite 里的 cookie，比 CDP 更全面
-/// cookie_url 决定 yt-dlp 访问哪个网站提取对应域名的 cookie
-async fn extract_cookies_via_ytdlp(
-  yt_dlp_path: &std::path::Path,
-  browser_arg: &str,
-  output_path: &std::path::Path,
-  cookie_url: &str,
-) -> Result<usize, String> {
-  let tmp_path = output_path.with_extension("tmp.txt");
-  let _ = std::fs::remove_file(&tmp_path);
-
-  log::info!(
-    "[video_download] 使用 yt-dlp 从浏览器提取 Cookie ({}): {}",
-    cookie_url,
-    browser_arg
-  );
-
-  let mut cmd = tokio::process::Command::new(yt_dlp_path);
-  cmd
-    .arg("--cookies-from-browser")
-    .arg(browser_arg)
-    .arg("--cookies")
-    .arg(&tmp_path)
-    .arg("--skip-download")
-    .arg("--no-warnings")
-    .arg("--no-playlist")
-    .arg(cookie_url)
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-
-  #[cfg(target_os = "windows")]
-  {
-    cmd.creation_flags(0x08000000);
-  }
-
-  // 本地读库 + 写 cookie 文件，10 秒绰绰有余；系统浏览器逐个回退时
-  // 每个最多卡 10 秒，避免网络慢时把总时长拖垮
-  let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
-    .await
-    .map_err(|_| "yt-dlp 提取 Cookie 超时（10秒）".to_string())?
-    .map_err(|e| format!("yt-dlp 进程启动失败: {}", e))?;
-
-  if !tmp_path.exists() {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    return Err(format!(
-      "yt-dlp 未生成 Cookie 文件: {}",
-      stderr.lines().next().unwrap_or("未知错误")
-    ));
-  }
-
-  // 统计有效 cookie 数量
-  let content =
-    std::fs::read_to_string(&tmp_path).map_err(|e| format!("读取临时 Cookie 文件失败: {}", e))?;
-  let count = content
-    .lines()
-    .filter(|l| !l.starts_with('#') && l.contains('\t'))
-    .count();
-
-  // 移动到最终路径
-  std::fs::rename(&tmp_path, output_path).map_err(|e| format!("移动 Cookie 文件失败: {}", e))?;
-
-  log::info!("[video_download] yt-dlp 提取到 {} 条 cookie", count);
-  Ok(count)
-}
-
-/// 从 VPS 登录 profile 提取 Cookie
-/// 优先级：yt-dlp --cookies-from-browser（最全面） > CDP（实时内存） > SQLite 数据库
-/// download_url 用于判断访问哪个网站提取对应平台的 cookie
-/// 指定 Cookie 源账号：从服务端 tiktok_accounts.cookie（playwright 风格
-/// JSON 数组）转换为 yt-dlp 的 Netscape cookie 文件。
-/// 返回 false = 账号没有 Cookie，调用方回退 VPS 登录 profile 提取。
-async fn export_account_cookies_to_file(
-  account_id: i64,
-  cookie_path: &std::path::Path,
-) -> Result<bool, String> {
-  let result = crate::bwbrowser_cloud::bwbrowser_get_account_cookies(account_id).await?;
-  let cookie_text = result
-    .get("cookie")
-    .and_then(serde_json::Value::as_str)
-    .unwrap_or_default();
-  if cookie_text.trim().is_empty() {
-    return Ok(false);
-  }
-  let arr: Vec<serde_json::Value> = match serde_json::from_str(cookie_text) {
-    Ok(v) => v,
-    Err(_) => return Ok(false),
-  };
-  if arr.is_empty() {
-    return Ok(false);
-  }
-  let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
-  for c in &arr {
-    let name = c
-      .get("name")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("");
-    let value = c
-      .get("value")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("");
-    if name.is_empty() {
-      continue;
-    }
-    let domain = c
-      .get("domain")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("");
-    let path = c
-      .get("path")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("/");
-    let secure = c
-      .get("secure")
-      .and_then(serde_json::Value::as_bool)
-      .unwrap_or(false);
-    let http_only = c
-      .get("httpOnly")
-      .and_then(serde_json::Value::as_bool)
-      .unwrap_or(false);
-    let mut expires = c
-      .get("expirationDate")
-      .and_then(serde_json::Value::as_i64)
-      .unwrap_or(-1);
-    // 会话 Cookie 在 Netscape 格式里的规范值是 0；-1 会被 yt-dlp 当
-    // "invalid expires" 整条跳过（连 YouTube 的关键登录 Cookie 都丢）。
-    if expires < 0 {
-      expires = 0;
-    }
-    let flag = if domain.starts_with('.') {
-      "TRUE"
-    } else {
-      "FALSE"
-    };
-    let host = if http_only {
-      format!("#HttpOnly_{domain}")
-    } else {
-      domain.to_string()
-    };
-    lines.push(format!(
-      "{host}	{flag}	{path}	{}	{expires}	{name}	{value}",
-      if secure { "TRUE" } else { "FALSE" }
-    ));
-  }
-  std::fs::write(
-    cookie_path,
-    lines.join(
-      "
-",
-    ) + "
-",
-  )
-  .map_err(|e| e.to_string())?;
-  Ok(true)
-}
-
 /// 按下载 URL 判定平台，返回 CDP `Network.getCookies` 的过滤 URL 清单。
 /// 返回空 = 未知平台，调用方回退全量导出（getAllCookies）。
 /// 说明：YouTube 的登录会话 Cookie（SID 系）在 .google.com 域，必须一并带上；
@@ -4665,49 +4215,110 @@ fn append_download_report(
   }
 }
 
-/// 从指定浏览器 profile 实时导出最新 Cookie（本地优先）。
-/// 优先级：yt-dlp 直读 profile > CDP 实时内存 > SQLite 数据库。
-/// 全部失败返回 Err，由调用方决定回退服务端快照 / 下一个候选账号。
-/// skip_ytdlp：抖音平台 yt-dlp 访问会 403，需跳过直读。
+/// Cookie 导出结果：文件路径 + 实际提供账号（供代理跟随）+ 任务列表展示的来源描述
+struct CookieExportOutcome {
+  path: PathBuf,
+  provider: Option<i64>,
+  source_desc: String,
+}
+
+/// 用 yt-dlp 从本地 Chromium profile 目录直读 Cookie（窗口未开时的本地兜底）：
+/// --cookies-from-browser chrome:<user_data>:Default 读库+解密，按 cookie_url
+/// 的域过滤导出，写成 Netscape 格式。
+async fn extract_cookies_via_ytdlp(
+  yt_dlp_path: &std::path::Path,
+  browser_arg: &str,
+  output_path: &std::path::Path,
+  cookie_url: &str,
+) -> Result<usize, String> {
+  let tmp_path = output_path.with_extension("tmp.txt");
+  let _ = std::fs::remove_file(&tmp_path);
+
+  let mut cmd = tokio::process::Command::new(yt_dlp_path);
+  cmd
+    .arg("--cookies-from-browser")
+    .arg(browser_arg)
+    .arg("--cookies")
+    .arg(&tmp_path)
+    .arg("--skip-download")
+    .arg("--no-warnings")
+    .arg("--no-playlist")
+    .arg(cookie_url)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+
+  #[cfg(target_os = "windows")]
+  {
+    cmd.creation_flags(0x08000000);
+  }
+
+  // 本地读库 + 写 cookie 文件，10 秒绰绰有余
+  let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+    .await
+    .map_err(|_| "yt-dlp 提取 Cookie 超时（10秒）".to_string())?
+    .map_err(|e| format!("yt-dlp 进程启动失败: {}", e))?;
+
+  if !tmp_path.exists() {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    return Err(format!(
+      "yt-dlp 未生成 Cookie 文件: {}",
+      stderr.lines().next().unwrap_or("未知错误")
+    ));
+  }
+
+  let content =
+    std::fs::read_to_string(&tmp_path).map_err(|e| format!("读取临时 Cookie 文件失败: {}", e))?;
+  let count = content
+    .lines()
+    .filter(|l| !l.starts_with('#') && l.contains('\t'))
+    .count();
+
+  std::fs::rename(&tmp_path, output_path).map_err(|e| format!("移动 Cookie 文件失败: {}", e))?;
+  Ok(count)
+}
+
+/// 嗅探来源窗口已关闭时的本地兜底（2026-12-14 用户要求恢复）：账号开了视频
+/// 嗅探 → 从该窗口 profile 的本地数据读 Cookie。链路：yt-dlp 直读 profile
+/// （最全面）→ CDP（窗口其实开着时）→ SQLite（bwbrowser 统一 Cookie 库兜底）。
+/// 成功后 Cookie 已写入 cookie_path，由调用方做平台把关。
 async fn try_export_profile_fresh(
   profile: &crate::profile::types::BrowserProfile,
-  profiles_dir: &std::path::Path,
   cookie_path: &std::path::Path,
   cookie_url: &str,
-  skip_ytdlp: bool,
-  yt_dlp_path: Option<&std::path::PathBuf>,
-  dl: &VideoDownloader,
 ) -> Result<(), String> {
   let profile_id = profile.id.to_string();
-  let user_data_dir = profile.get_profile_data_path(profiles_dir);
+  let profiles_dir = crate::profile::manager::ProfileManager::instance().get_profiles_dir();
+  let user_data_dir = profile.get_profile_data_path(&profiles_dir);
 
   // 1) yt-dlp 直读 profile（最全面，含登录 Cookie）
-  if !skip_ytdlp {
-    if let Some(yt_dlp) = yt_dlp_path {
-      if yt_dlp.exists() && user_data_dir.exists() {
-        let arg = format!("chrome:{}:Default", user_data_dir.to_string_lossy());
-        match extract_cookies_via_ytdlp(yt_dlp, &arg, cookie_path, cookie_url).await {
-          Ok(count) if count > 0 => {
-            dl.set_last_cookie_time(now_secs()).await;
-            log::info!(
-              "[video_download] Cookie 已刷新（yt-dlp 直读 profile，{} 条）",
-              count
-            );
-            return Ok(());
-          }
-          Ok(_) => log::warn!(
-            "[video_download] yt-dlp 提取到 0 条（{}），尝试 CDP",
-            profile.name
-          ),
-          Err(e) => log::warn!("[video_download] yt-dlp 提取 Cookie 失败: {}，尝试 CDP", e),
+  if !cookie_url.is_empty() {
+    let yt_dlp = tools_dir().join(yt_dlp_filename());
+    if yt_dlp.exists() && user_data_dir.exists() {
+      let arg = format!("chrome:{}:Default", user_data_dir.to_string_lossy());
+      match extract_cookies_via_ytdlp(&yt_dlp, &arg, cookie_path, cookie_url).await {
+        Ok(count) if count > 0 => {
+          log::info!(
+            "[video_download] Cookie 已刷新（yt-dlp 直读 profile「{}」，{} 条）",
+            profile.name,
+            count
+          );
+          return Ok(());
         }
+        Ok(_) => log::warn!(
+          "[video_download] yt-dlp 提取到 0 条（{}），尝试 CDP",
+          profile.name
+        ),
+        Err(e) => log::warn!("[video_download] yt-dlp 提取 Cookie 失败: {}，尝试 CDP", e),
       }
     }
   }
 
-  // 2) CDP 实时导出（浏览器开着时能读到内存中的全部 cookie）。
-  // 按平台 URL 过滤导出，避免全量几千条 cookie 序列化阻塞前台浏览器 UI。
-  let cdp_match_urls = cookie_match_urls(Some(cookie_url));
+  // 2) CDP 实时导出（窗口其实开着但 process_id 缺登记时能救回）
+  let cdp_match_urls = cookie_match_urls(if cookie_url.is_empty() {
+    None
+  } else {
+    Some(cookie_url)
+  });
   match crate::cookie_sync::export_cookies_via_cdp(profile, &cdp_match_urls).await {
     Ok(cookie_json) => {
       let cookies: Vec<serde_json::Value> =
@@ -4718,12 +4329,10 @@ async fn try_export_profile_fresh(
       );
       let txt = cookies_to_netscape(&cookies);
       std::fs::write(cookie_path, txt).map_err(|e| format!("写入 cookie 文件失败: {e}"))?;
-      dl.set_last_cookie_time(now_secs()).await;
-      log::info!("[video_download] Cookie 已刷新（CDP 导出）");
       Ok(())
     }
     Err(cdp_err) => {
-      // 3) SQLite 数据库兜底
+      // 3) SQLite 数据库兜底（bwbrowser 统一 Cookie 库）
       log::warn!("[video_download] CDP 导出失败: {cdp_err}，回退 SQLite");
       let result = crate::cookie_manager::CookieManager::read_cookies(&profile_id)
         .map_err(|e| format!("Cookie 导出失败（CDP 不可用，SQLite: {e}）"))?;
@@ -4735,100 +4344,86 @@ async fn try_export_profile_fresh(
       );
       let txt = crate::cookie_manager::CookieManager::format_netscape_cookies(&all_cookies);
       std::fs::write(cookie_path, txt).map_err(|e| format!("写入 cookie 文件失败: {e}"))?;
-      dl.set_last_cookie_time(now_secs()).await;
-      log::info!("[video_download] Cookie 已刷新（SQLite 回退）");
       Ok(())
     }
   }
 }
 
-/// Cookie 导出结果：文件路径 + 实际提供账号（供代理跟随）+ 任务列表展示的来源描述
-struct CookieExportOutcome {
-  path: PathBuf,
-  provider: Option<i64>,
-  source_desc: String,
-}
-
-/// 候选账号来源的登录态把关：bilibili 任务的 Cookie 文件必须同时含
-/// bilibili.com 域与 SESSDATA（B 站登录会话）——账号 profile 全量导出 /
-/// 服务端快照里混着的游客 Cookie（buvid3 之类）对下载毫无价值，却会把
-/// 真正有登录态的候选账号挡在后面（2026-12-06 实测踩坑：YouTube 窗口的
-/// 游客 Cookie 被当成有效 B 站来源）。其它平台维持原逻辑（YouTube 的
-/// 游客提示在外层 has_youtube_login 处理）。
-fn platform_login_cookie_ok(platform_tag: &str, cookie_path: &std::path::Path) -> bool {
-  if platform_tag != "bilibili" {
-    return true;
-  }
-  std::fs::read_to_string(cookie_path)
-    .map(|c| {
-      let c = c.to_lowercase();
-      c.contains("bilibili.com") && c.contains("sessdata")
-    })
-    .unwrap_or(false)
-}
-
-/// 拉取账号的「人可读」标识：手机编号 + 账号名称 + 归属人（数据库 id 用户看不到，
-/// 任务日志/状态文案里必须显示这几样）。缓存进传入的 map：同一次下载任务里
-/// 同一账号只拉一次详情（该函数在一次任务里可能被调用多次——本地 profile、
-/// 服务端快照、失败重试都会拼文案）。
-/// 拉取失败时回退「账号 <id>」，不阻塞下载主流程。
-async fn account_display_label(
-  aid: i64,
-  cache: &mut std::collections::HashMap<i64, String>,
-) -> String {
-  if let Some(label) = cache.get(&aid) {
-    return label.clone();
-  }
-  let label = match crate::bwbrowser_cloud::BWBROWSER_AUTH
-    .get_account_detail(aid)
+/// 账号后台是否配置了登录节点（只查字段，不启动 Xray 侧车）。
+/// 手填候选排序用：有节点的账号优先，保证下载 IP 与 Cookie 会话同源
+/// （直连 IP 拿着有效 Cookie 也会被 YouTube 人机验证拦截，2026-12-14 实测）。
+async fn account_has_proxy_node(account_id: i64) -> bool {
+  match crate::bwbrowser_cloud::BWBROWSER_AUTH
+    .get_account_detail(account_id)
     .await
   {
-    Ok(detail) => {
-      let mut parts: Vec<String> = Vec::new();
-      if let Some(d) = detail.device_id.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(d.to_string());
-      }
-      if !detail.account_name.is_empty() {
-        parts.push(detail.account_name);
-      }
-      if let Some(o) = detail.owner_name.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("归属 {}", o));
-      }
-      if parts.is_empty() {
-        format!("账号 {aid}")
-      } else {
-        format!("{}（#{}）", parts.join(" "), aid)
-      }
-    }
-    Err(e) => {
-      log::warn!("[video_download] 拉取账号 {aid} 详情失败（{e}），来源文案回退为 id");
-      format!("账号 {aid}")
-    }
-  };
-  cache.insert(aid, label.clone());
-  label
+    Ok(d) => d
+      .proxy_node
+      .as_deref()
+      .map(|s| !s.trim().is_empty())
+      .unwrap_or(false),
+    Err(_) => false,
+  }
 }
 
+// 近期被目标平台判定 Cookie 失效的账号（yt-dlp 报 cookies invalid / 人机验证
+// 后登记）：本地库里的 Cookie 可能已被浏览器轮换作废（yt-dlp 的警告原话
+// "no longer valid ... rotated in the browser"），同一轮重试继续用它只会死磕
+// 同一个过期账号。key=账号 id，value=登记时间，TTL 内候选遍历跳过。
+static FAILED_COOKIE_PROVIDERS: once_cell::sync::Lazy<
+  std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+const FAILED_COOKIE_PROVIDER_TTL_SECS: u64 = 15 * 60;
+
+fn record_failed_cookie_provider(account_id: i64) {
+  if let Ok(mut m) = FAILED_COOKIE_PROVIDERS.lock() {
+    m.insert(account_id, std::time::Instant::now());
+  }
+}
+
+fn is_recently_failed_provider(account_id: i64) -> bool {
+  if let Ok(m) = FAILED_COOKIE_PROVIDERS.lock() {
+    if let Some(t) = m.get(&account_id) {
+      return t.elapsed().as_secs() < FAILED_COOKIE_PROVIDER_TTL_SECS;
+    }
+  }
+  false
+}
+
+/// profile 本地 Cookie 库的修改时间（新 Chromium 在 Default/Network/Cookies，
+/// 旧版在 Default/Cookies）：越新说明该窗口最近被用过，本地 Cookie 越可能
+/// 还没被源站轮换作废。读不到按最旧处理（排最后）。
+fn profile_cookie_mtime(profile: &crate::profile::types::BrowserProfile) -> std::time::SystemTime {
+  let profiles_dir = crate::profile::manager::ProfileManager::instance().get_profiles_dir();
+  let user_data = profile.get_profile_data_path(&profiles_dir);
+  [
+    user_data.join("Default").join("Network").join("Cookies"),
+    user_data.join("Default").join("Cookies"),
+  ]
+  .iter()
+  .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+  .max()
+  .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// 嗅探来源窗口直取 Cookie（2026-12-14 精简后是**唯一** Cookie 来源）。
+/// 用户在某个窗口点嗅探「下载」按钮时，扩展分身随请求上报了该窗口的
+/// profile id——直接锁定这个窗口 CDP 实时导出。批量任务/手填入口没有窗口
+/// 身份，直接报错提示。旧「候选账号链 + 公司共享池」两级降级已整体移除
+/// （功能选择越多问题越多，用户拍板只保留这一条最短路径）。
 async fn export_vps_cookies_to_file<R: Runtime>(
   _force_refresh: bool,
   dl: &VideoDownloader,
   _app: &tauri::AppHandle<R>,
   download_url: Option<&str>,
   task_log_path: Option<&std::path::Path>,
-  // 嗅探来源窗口的 profile id（Some = 用户点该窗口嗅探下载按钮）：
-  // 最高优先级直接对该窗口 CDP 实时导出
+  // 嗅探来源窗口的 profile id（Some = 用户点该窗口嗅探下载按钮）
   sniffer_profile_id: Option<&str>,
 ) -> Result<CookieExportOutcome, String> {
-  // 任务级缓存：账号 id → 人可读标签（手机编号+账号名+归属人），同任务只拉一次详情
-  let mut acc_label_cache: std::collections::HashMap<i64, String> =
-    std::collections::HashMap::new();
-  // 归属过滤前的原始候选是否为空（区分「清单没勾」vs「勾的全是别人的」）
-  // → 在下方 download_candidate_accounts() 处声明赋值（clippy needless_late_init）
-
-  // 返回值：cookie 文件路径 + 实际导出成功 Cookie 的账号 id + 来源描述。
-  // 账号 id 供代理跟随使用（None = 来自运行中窗口但无法识别归属账号）。
+  // 返回值：cookie 文件路径 + 窗口归属账号 id（从 profile 名后缀解析，供代理
+  // 跟随使用，无法识别时 None）+ 来源描述。
   // 任务日志辅助：Cookie 来源链路的关键节点直接写进 download_<task>.log，
-  // 方便用户排查「这次 Cookie 是从哪个账号/profile 提取的」。
+  // 方便用户排查「这次 Cookie 是从哪个窗口提取的」。
   // （log::info! 在发布包里被 tauri_plugin_log Off 吞掉，任务日志是唯一可见落点）
   let log_task = move |msg: &str| {
     if let Some(p) = task_log_path {
@@ -4848,28 +4443,8 @@ async fn export_vps_cookies_to_file<R: Runtime>(
     }
   };
 
-  // 列出全部本地 profile（候选账号链按「账号名后缀」定位各账号的 profile）
-  let cookie_stage_start = std::time::Instant::now();
   let pm = crate::profile::manager::ProfileManager::instance();
   let profiles = pm.list_profiles().map_err(|e| e.to_string())?;
-  let profiles_dir = pm.get_profiles_dir();
-
-  // 根据下载 URL 决定访问哪个网站提取对应平台的 cookie
-  let cookie_url = match download_url {
-    Some(u) => {
-      let lower = u.to_lowercase();
-      if is_douyin_url(&lower) {
-        "https://www.douyin.com/"
-      } else if lower.contains("tiktok.com") {
-        "https://www.tiktok.com/"
-      } else if lower.contains("bilibili.com") || lower.contains("b23.tv") {
-        "https://www.bilibili.com/"
-      } else {
-        "https://www.youtube.com/"
-      }
-    }
-    None => "https://www.youtube.com/",
-  };
 
   // 按平台分文件缓存 cookie，避免 YouTube 的 cookie 覆盖抖音的
   let platform_tag = match download_url {
@@ -4890,7 +4465,7 @@ async fn export_vps_cookies_to_file<R: Runtime>(
   let cookie_path = tools_dir().join(format!("cookies_{}.txt", platform_tag));
 
   // 平台登录态把关：要求导出结果含目标平台 cookie（YouTube 还须有登录会话），
-  // 不满足视为无有效登录态，回落候选账号链。
+  // 不满足视为无有效登录态（嗅探直取失败）。
   let platform_check = |txt: &str| -> bool {
     let lower = txt.to_lowercase();
     let has_domain = match platform_tag {
@@ -4898,8 +4473,7 @@ async fn export_vps_cookies_to_file<R: Runtime>(
       "tiktok" => lower.contains("tiktok.com"),
       // bilibili：必须有 SESSDATA（B 站登录会话标志）才算平台 Cookie——
       // 只查域名会把窗口 profile 里浏览过 B 站留下的游客 Cookie 当成有效
-      // 来源（如 YouTube 窗口的杂烩导出），挡住候选账号链里真正的 B 站
-      // 登录 Cookie，登录态路由直接失灵（2026-12-06 实测踩坑）。
+      // 来源（如 YouTube 窗口的杂烩导出）（2026-12-06 实测踩坑）。
       "bilibili" => lower.contains("bilibili.com") && lower.contains("sessdata"),
       _ => lower.contains("youtube.com") || lower.contains("google.com"),
     };
@@ -4912,11 +4486,10 @@ async fn export_vps_cookies_to_file<R: Runtime>(
       has_domain
     }
   };
-  // ===== 嗅探来源窗口直取（2026-12-12，最高优先级）=====
+  // ===== 嗅探来源窗口直取（唯一 Cookie 来源）=====
   // 用户在某个窗口里点嗅探「下载」按钮时，扩展分身随请求上报了该窗口的
   // profile id——直接锁定这个窗口 CDP 实时导出（运行窗口扫描已随前台焦点
   // 猜测一并移除：点下载那一刻焦点早已切回主程序，猜测多窗口下天然不可靠）。
-  // 失败/无登录态时才回落下面的候选账号链。
   if let Some(spid) = sniffer_profile_id.filter(|s| !s.trim().is_empty()) {
     if let Some(sp) = profiles.iter().find(|p| p.id.to_string() == spid) {
       let match_urls_sniff = cookie_match_urls(download_url);
@@ -4956,14 +4529,14 @@ async fn export_vps_cookies_to_file<R: Runtime>(
                   });
                 }
                 log_task(&format!(
-                  "嗅探来源窗口「{}」无目标平台登录 Cookie（{} 条，{sniff_ms}ms），回落候选账号链",
+                  "嗅探来源窗口「{}」无目标平台登录 Cookie（{} 条，{sniff_ms}ms）",
                   sp.name,
                   cookies.len()
                 ));
               }
               Err(e) => {
                 log_task(&format!(
-                  "嗅探来源窗口「{}」CDP cookie 解析失败: {e}，回落候选账号链",
+                  "嗅探来源窗口「{}」CDP cookie 解析失败: {e}",
                   sp.name
                 ));
               }
@@ -4971,243 +4544,152 @@ async fn export_vps_cookies_to_file<R: Runtime>(
           }
           Err(e) => {
             log_task(&format!(
-              "嗅探来源窗口「{}」CDP 导出失败: {e}，回落候选账号链",
+              "嗅探来源窗口「{}」CDP 导出失败: {e}",
               sp.name
             ));
           }
         }
       } else {
-        log_task(&format!(
-          "嗅探来源窗口「{}」已关闭，回落候选账号链",
-          sp.name
-        ));
+        log_task(&format!("嗅探来源窗口「{}」已关闭", sp.name));
+        // 窗口没开 + 账号开了视频嗅探 → 从该窗口 profile 的本地 Cookie 库
+        // 读取（yt-dlp 直读 → CDP → SQLite 兜底）（2026-12-14 用户要求恢复）
+        if crate::video_sniffer_settings::is_profile_sniffer_allowed(&sp.name) {
+          log_task("账号已开启视频嗅探 → 从本地 profile 读取 Cookie");
+          match try_export_profile_fresh(sp, &cookie_path, download_url.unwrap_or("")).await {
+            Ok(()) => {
+              let txt = std::fs::read_to_string(&cookie_path).unwrap_or_default();
+              if platform_check(&txt) {
+                dl.set_last_cookie_time(now_secs()).await;
+                let aid = sp
+                  .name
+                  .rsplit_once('_')
+                  .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+                  .filter(|id| *id > 0);
+                log_task(&format!(
+                  "✓ Cookie 来自嗅探来源窗口「{}」本地 profile（窗口未开）",
+                  sp.name
+                ));
+                return Ok(CookieExportOutcome {
+                  path: cookie_path,
+                  provider: aid,
+                  source_desc: format!("嗅探窗口「{}」本地", sp.name),
+                });
+              }
+              log_task("本地 profile 读取的 Cookie 无目标平台登录态，视为提取失败");
+            }
+            Err(e) => log_task(&format!("本地 profile Cookie 读取失败: {e}")),
+          }
+        } else {
+          log_task("账号未开启视频嗅探，窗口未开时不读本地 Cookie");
+        }
       }
     } else {
-      log_task(&format!(
-        "嗅探来源窗口 profile {spid} 不在本机，回落候选账号链"
-      ));
+      log_task(&format!("嗅探来源窗口 profile {spid} 不在本机"));
     }
   }
 
-  // 运行窗口扫描已移除（2026-12-12，用户要求）：前台焦点猜测多窗口下天然不可靠，
-  // 且嗅探下载已带窗口身份直取；批量任务由候选账号链覆盖（本机 profile 优先实时导出）。
-  // Cookie 链：嗅探窗口直取 → 候选账号链 → 共享池兜底（开关不开不进）。
-
-  // 链路走向总览：无嗅探身份时明示「本任务未带窗口身份（批量/手填入口）」，
-  // 有嗅探身份但直取失败时上面各分支已写明原因——这条让链路开头一眼可读
+  // 没有嗅探窗口身份（手填/批量入口）：从「开了视频嗅探的账号」本地 profile
+  // 读 Cookie（2026-12-14 21:26 用户拍板）。仅本地读取——无云端候选清单、
+  // 无服务端快照、无共享池；逐个尝试直到 platform_check 通过（拿到目标
+  // 平台登录态），全失败才报错走访客裸跑。
   if sniffer_profile_id
     .filter(|s| !s.trim().is_empty())
     .is_none()
   {
-    log_task("本任务无嗅探窗口身份（批量/手填入口），直接走候选账号链");
-  }
-  // 走候选账号链
-  log_task(&format!(
-    "嗅探直取环节累计 {}ms 后进入候选账号链",
-    cookie_stage_start.elapsed().as_millis()
-  ));
-
-  // 依次尝试各 Cookie 来源账号（优先级降序，先开优先）：每个账号先实时导出
-  // 本地 profile 的 Cookie（浏览器开着就能拿到最新登录态），本地不可用再回退
-  // 服务端快照；都失败再试下一个账号。
-  // **归属人二次防线（2026-11-27，所有角色一刀切）**：download_candidate_accounts
-  // 已过滤，这里再验一次——清单时序差/云端 KV 异常时，绝不使用归属人不合规
-  // 的账号 Cookie（用户红线：不属于自己的账号坚决不可用，不分角色）。
-  let mut candidate_accounts = crate::cookie_source_accounts::download_candidate_accounts().await;
-  let raw_candidates_empty: bool = candidate_accounts.is_empty();
-  if let Some(uid) = crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id() {
-    let before = candidate_accounts.len();
-    let mut checked = Vec::with_capacity(before);
-    for aid in &candidate_accounts {
-      let mine = match crate::bwbrowser_cloud::BWBROWSER_AUTH
-        .get_account_detail(*aid)
-        .await
-      {
-        Ok(d) => d.owner_id == Some(uid),
-        Err(_) => false, // 拉不到详情 = 无法确认归属 = 不用（宁缺勿越）
+    // 有后台节点的账号排前面：Cookie 与下载 IP 同源，避免直连 IP 触发
+    // 人机验证（2026-12-14 21:32 实测：3873 Cookie 有效但无节点→直连→挂）
+    let mut node_first: Vec<&crate::profile::types::BrowserProfile> = Vec::new();
+    let mut node_less: Vec<&crate::profile::types::BrowserProfile> = Vec::new();
+    for p in profiles
+      .iter()
+      .filter(|p| crate::video_sniffer_settings::is_profile_sniffer_allowed(&p.name))
+    {
+      let aid = p
+        .name
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+      let has_node = match aid {
+        Some(a) => account_has_proxy_node(a).await,
+        None => false,
       };
-      if mine {
-        checked.push(*aid);
+      if has_node {
+        node_first.push(p);
       } else {
-        log_task(&format!(
-          "⛔ 账号 {aid} 非本人名下账号，跳过（Cookie 来源只能用归属人=自己的账号）"
-        ));
+        node_less.push(p);
       }
     }
-    if checked.len() != before {
-      log::warn!(
-        "[video_download] Cookie 来源归属二次校验：{} → {} 个（仅保留归属人=自己的账号）",
-        before,
-        checked.len()
-      );
+    // 分区内按本地 Cookie 库更新时间降序：最近被用过的窗口，其 Cookie 最
+    // 可能还没被源站轮换作废（2026-12-14 实测：1750 本地 Cookie 过期被判
+    // invalid，3984 的新鲜 Cookie 一次过）
+    node_first.sort_by_key(|p| std::cmp::Reverse(profile_cookie_mtime(p)));
+    node_less.sort_by_key(|p| std::cmp::Reverse(profile_cookie_mtime(p)));
+    // 近期被判 Cookie 失效的账号挪到最后兜底：先试没失败过的候选，全失败
+    // 了再回头死马当活马医（账号可能在窗口里重新登录过）
+    let ordered: Vec<&crate::profile::types::BrowserProfile> =
+      node_first.into_iter().chain(node_less).collect();
+    let (tryable, degraded): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|p| {
+      let aid = p
+        .name
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+      match aid {
+        Some(a) => !is_recently_failed_provider(a),
+        None => true,
+      }
+    });
+    for sp in tryable.into_iter().chain(degraded) {
+      let aid_for_log = sp
+        .name
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+      let degraded_note = if aid_for_log
+        .map(is_recently_failed_provider)
+        .unwrap_or(false)
+      {
+        "（近期 Cookie 失效记录在案，兜底重试）"
+      } else {
+        ""
+      };
+      log_task(&format!(
+        "手填任务：尝试从视频嗅探账号「{}」本地 profile 读取 Cookie{}",
+        sp.name, degraded_note
+      ));
+      match try_export_profile_fresh(sp, &cookie_path, download_url.unwrap_or("")).await {
+        Ok(()) => {
+          let txt = std::fs::read_to_string(&cookie_path).unwrap_or_default();
+          if platform_check(&txt) {
+            dl.set_last_cookie_time(now_secs()).await;
+            let aid = sp
+              .name
+              .rsplit_once('_')
+              .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+              .filter(|id| *id > 0);
+            log_task(&format!(
+              "✓ Cookie 来自视频嗅探账号「{}」本地 profile",
+              sp.name
+            ));
+            return Ok(CookieExportOutcome {
+              path: cookie_path,
+              provider: aid,
+              source_desc: format!("嗅探账号「{}」本地", sp.name),
+            });
+          }
+          log_task(&format!(
+            "账号「{}」本地 Cookie 无目标平台登录态，换下一个",
+            sp.name
+          ));
+        }
+        Err(e) => log_task(&format!("账号「{}」本地读取失败: {e}", sp.name)),
+      }
     }
-    candidate_accounts = checked;
-  } else {
-    // 拿不到当前用户 id = 无法校验归属 = 全部不信任
-    log_task("⛔ 无法确认当前登录身份，Cookie 来源账号全部停用");
-    candidate_accounts.clear();
-  }
-  if candidate_accounts.is_empty() {
-    // 可识别的错误标记：外层重试循环据此**立即跳共享池**（不再裸跑 6 次注定失败）
-    let msg = if raw_candidates_empty {
-      "未设置任何 Cookie 来源账号（清单为空）".to_string()
-    } else {
-      "Cookie 来源账号均非本人名下（归属过滤后为空）".to_string()
-    };
-    log_task(&format!("⛔ {msg} → 直接尝试公司共享 Cookie 池"));
-    return Err(format!(
-      "{}{}",
-      crate::shared_cookie::SHARED_POOL_FALLBACK_MARKER,
-      msg
-    ));
-  } else {
-    // 候选列表用人可读标签（手机编号+账号名+归属人）展示，id 只在括号里备用
-    let mut labels: Vec<String> = Vec::with_capacity(candidate_accounts.len());
-    for aid in &candidate_accounts {
-      labels.push(account_display_label(*aid, &mut acc_label_cache).await);
-    }
-    let ids = labels.join(" → ");
-    log_task(&format!("候选账号顺序（先开的优先）: {ids}"));
-    log::info!(
-      "[video_download] Cookie 来源账号优先级: {:?}",
-      candidate_accounts
+    return Err(
+      "没有视频嗅探账号能提供目标平台登录 Cookie（各账号本地库均无有效登录态）：请在目标平台已登录的窗口里点嗅探「下载」按钮发起下载".to_string(),
     );
   }
-  let mut tried_any = false;
-  'next_account: for (idx, aid) in candidate_accounts.iter().enumerate() {
-    tried_any = true;
-    let account_profile = profiles
-      .iter()
-      .find(|p| p.name.to_lowercase().ends_with(&format!("_{aid}")));
-    if let Some(acc) = account_profile {
-      let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-      log::info!(
-        "[video_download] Cookie 源账号 {aid}（第 {}/{} 个候选），本地 profile「{}」优先实时导出",
-        idx + 1,
-        candidate_accounts.len(),
-        acc.name
-      );
-      log_task(&format!(
-        "账号 {acc_label}（第 {}/{} 个候选）：本机有 profile「{}」，实时导出本地 Cookie...",
-        idx + 1,
-        candidate_accounts.len(),
-        acc.name
-      ));
-      let yt_dlp_path = {
-        let inner = dl.inner.lock().await;
-        inner.yt_dlp_path.clone()
-      };
-      // 抖音跳过 yt-dlp（访问 douyin.com 会 403）
-      let skip_ytdlp = download_url
-        .map(|u| is_douyin_url(&u.to_lowercase()))
-        .unwrap_or(false);
-      match try_export_profile_fresh(
-        acc,
-        &profiles_dir,
-        &cookie_path,
-        cookie_url,
-        skip_ytdlp,
-        yt_dlp_path.as_ref(),
-        dl,
-      )
-      .await
-      {
-        Ok(()) => {
-          if !platform_login_cookie_ok(platform_tag, &cookie_path) {
-            let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-            log::info!(
-              "[video_download] 账号 {aid} 本地 profile 无 B 站登录 Cookie（SESSDATA 缺失），试下一个候选"
-            );
-            log_task(&format!(
-              "✗ {acc_label} 本地 profile 无 B 站登录态（SESSDATA 缺失），切换下一个候选账号"
-            ));
-            continue 'next_account;
-          }
-          log::info!("[video_download] Cookie 来自指定账号 {aid} 本地 profile（{platform_tag}）");
-          log_task(&format!(
-            "✓ Cookie 来自 {acc_label} 的本地 profile「{}」（实时导出成功）",
-            acc.name
-          ));
-          return Ok(CookieExportOutcome {
-            path: cookie_path,
-            provider: Some(*aid),
-            source_desc: format!("{acc_label}（本机 profile「{}」）", acc.name),
-          });
-        }
-        Err(local_err) => {
-          let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-          log::warn!(
-            "[video_download] 本地实时导出账号 {aid} Cookie 失败（{local_err}），回退服务端快照"
-          );
-          log_task(&format!(
-            "✗ {acc_label} 本地实时导出失败（{local_err}），尝试服务端快照..."
-          ));
-        }
-      }
-    } else {
-      let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-      log::info!(
-        "[video_download] 本机无 Cookie 源账号 {aid} 的 profile（或未创建），回退服务端快照"
-      );
-      log_task(&format!(
-        "账号 {acc_label}（第 {}/{} 个候选）：本机无该账号浏览器环境，尝试服务端快照...",
-        idx + 1,
-        candidate_accounts.len()
-      ));
-    }
-    match export_account_cookies_to_file(*aid, &cookie_path).await {
-      Ok(true) => {
-        if !platform_login_cookie_ok(platform_tag, &cookie_path) {
-          let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-          log::info!(
-            "[video_download] 账号 {aid} 服务端快照无 B 站登录 Cookie（SESSDATA 缺失），试下一个候选"
-          );
-          log_task(&format!(
-            "✗ {acc_label} 服务端快照无 B 站登录态（SESSDATA 缺失），切换下一个候选账号"
-          ));
-          continue 'next_account;
-        }
-        dl.set_last_cookie_time(now_secs()).await;
-        let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-        log::info!("[video_download] Cookie 来自指定账号 {aid}（{platform_tag}）");
-        log_task(&format!("✓ Cookie 来自 {acc_label} 的服务端快照"));
-        return Ok(CookieExportOutcome {
-          path: cookie_path,
-          provider: Some(*aid),
-          source_desc: format!("{acc_label}（服务端快照）"),
-        });
-      }
-      Ok(false) => {
-        let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-        log::info!(
-          "[video_download] 指定账号 {aid} 无 Cookie（含本地与服务端），若仍有候选账号则试下一个"
-        );
-        log_task(&format!(
-          "✗ {acc_label} 无 Cookie（本地与服务端都没有），切换下一个候选账号"
-        ));
-        continue 'next_account; // 无 Cookie → 试下一个候选账号
-      }
-      Err(e) => {
-        let acc_label = account_display_label(*aid, &mut acc_label_cache).await;
-        log::warn!("[video_download] 拉取账号 {aid} Cookie 失败（{e}），若仍有候选账号则试下一个");
-        log_task(&format!(
-          "✗ {acc_label} 服务端快照拉取失败（{e}），切换下一个候选账号"
-        ));
-        continue 'next_account;
-      }
-    }
-  }
-
-  // 所有候选账号都没取到 Cookie → 直接报错（原「VPS登录」兜底链路已随爆文库
-  // 重构移除：爆文库入口现在是绑定云端账号启动，不再有独立 VPS 登录 profile）
-  let hint = if tried_any {
-    "所有 Cookie 来源账号都取不到 Cookie，请确认对应账号浏览器已登录目标平台，或改用其它已登录账号作为 Cookie 来源"
-  } else {
-    "未设置任何 Cookie 来源账号，请在云端账号管理 → 编辑账号 → 勾选「作为下载 Cookie 来源」"
-  };
-  log::warn!("[video_download] {hint}");
-  log_task(&format!("✗ {hint}"));
-  Err(hint.to_string())
+  Err("嗅探来源窗口 Cookie 提取失败：请确认该窗口已登录目标平台且浏览器正在运行，再重新发起下载".to_string())
 }
 
 /// 把 CDP 导出的 cookie JSON 数组转成 Netscape cookies.txt 格式
@@ -7164,22 +6646,6 @@ pub async fn video_download_get_last_update_check() -> Result<i64, String> {
 #[tauri::command]
 pub async fn video_download_get_last_cookie_time() -> Result<i64, String> {
   Ok(get_downloader().get_last_cookie_time().await)
-}
-
-#[tauri::command]
-pub async fn video_download_refresh_cookie<R: Runtime>(
-  app: tauri::AppHandle<R>,
-) -> Result<i64, String> {
-  let settings = get_downloader().get_settings().await;
-  if !settings.cookie_from_browser {
-    return Err("Cookie 功能未启用".to_string());
-  }
-
-  let dl = get_downloader().clone();
-  let _cookie_outcome = export_vps_cookies_to_file(true, &dl, &app, None, None, None).await?;
-  let last_time = dl.get_last_cookie_time().await;
-  let _ = app.emit("video-download:cookie-refreshed", &last_time);
-  Ok(last_time)
 }
 
 /// 打开下载目录（在资源管理器/访达中显示）

@@ -1044,10 +1044,13 @@ struct VideoDownloadEnqueueRequest {
   /// 嗅探来源窗口的 profile id（2026-12-12）：扩展分身随下载请求上报，
   /// 主程序据此直接锁定「用户点的是哪个窗口」→ 用该窗口的 Cookie，
   /// 多窗口并开时不再依赖前台焦点猜测。旧版扩展/共享目录注入时缺省。
-  #[serde(default)]
+  /// ⚠️ alias：嗅探扩展 background.js 上报的是 camelCase（profileId/
+  /// profileName），2026-12-14 实测发现字段名对不上被 serde 静默丢弃，
+  /// 窗口身份永远丢失 → 精简后表现为嗅探下载也「没有嗅探窗口身份」。
+  #[serde(default, alias = "profileId")]
   profile_id: Option<String>,
   /// 窗口名（仅日志可读性；身份判定只认 profile_id）
-  #[serde(default)]
+  #[serde(default, alias = "profileName")]
   profile_name: Option<String>,
 }
 

@@ -127,7 +127,6 @@ export function useVideoDownload() {
   const [proxyList, setProxyList] = useState<ProxyItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isCheckingTools, setIsCheckingTools] = useState(false);
-  const [isRefreshingCookie, setIsRefreshingCookie] = useState(false);
   const unlistenRef = useRef<Array<() => void>>([]);
   // 进度事件节流：yt-dlp 每条进度行都发一次事件，10 个并发下载时每秒几十条，
   // 每条都 setTasks 会把整页 UI 拖死。改为先把最新进度攒进 Map，250ms 合并 flush
@@ -223,21 +222,6 @@ export function useVideoDownload() {
       setProxyList(result);
     } catch (e) {
       console.error("[video_download] 加载代理列表失败:", e);
-    }
-  }, []);
-
-  // 刷新 cookie
-  const refreshCookie = useCallback(async (): Promise<boolean> => {
-    setIsRefreshingCookie(true);
-    try {
-      const result = await invoke<number>("video_download_refresh_cookie");
-      setLastCookieTime(result);
-      return true;
-    } catch (e) {
-      console.error("[video_download] 刷新 cookie 失败:", e);
-      return false;
-    } finally {
-      setIsRefreshingCookie(false);
     }
   }, []);
 
@@ -578,15 +562,6 @@ export function useVideoDownload() {
         scheduleLoadTasks();
       });
 
-      // Cookie 刷新
-      const unlistenCookieRefreshed = await listen(
-        "video-download:cookie-refreshed",
-        (event) => {
-          if (cancelled) return;
-          setLastCookieTime(event.payload as number);
-        },
-      );
-
       // 任务删除
       const unlistenTaskDeleted = await listen(
         "video-download:task-deleted",
@@ -612,7 +587,6 @@ export function useVideoDownload() {
         unlistenCompleted,
         unlistenError,
         unlistenAdded,
-        unlistenCookieRefreshed,
         unlistenTaskDeleted,
         unlistenTaskUpdated,
       ];
@@ -748,7 +722,6 @@ export function useVideoDownload() {
     proxyList,
     isLoading,
     isCheckingTools,
-    isRefreshingCookie,
     loadTasks,
     addDownload,
     addBatchDownload,
@@ -771,7 +744,6 @@ export function useVideoDownload() {
     updateTool,
     downloadFfmpeg,
     pasteAndDownload,
-    refreshCookie,
     loadLastCookieTime,
     loadLastUpdateCheck,
     loadProxies,

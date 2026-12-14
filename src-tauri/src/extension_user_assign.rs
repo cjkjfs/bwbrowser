@@ -957,59 +957,6 @@ pub async fn assign_extension_to_users_bulk(
   Ok(serde_json::json!({ "assigned": assigned, "skipped": skipped, "removed": removed }))
 }
 
-/// 嗅探扩展「识别按钮」可见性跟随云端 Cookie 来源清单（账号管理勾选）：
-/// - 清单里的真实账号（>0）全部有识别按钮（一条 account_ids=[...] 绑定）；
-/// - 清单为空 → 不绑定任何账号（识别按钮不出现；旧「仅 VPS 登录」默认已随
-///   VPS 登录兜底链路移除，历史 vps_login 绑定在同步时一并摘除）。
-///
-/// 绑定的 user_id 只是条目载体，匹配只看 account_ids/vps_login（见
-/// assignment_applies）：沿用现有条目的用户，无则用当前登录用户。
-/// 在 Cookie 来源开关变更后自动调用，替代旧「下载设置单选账号」的绑定联动。
-pub async fn sync_sniffer_binding_from_cookie_sources() {
-  let ext = {
-    let mgr = crate::extension_manager::EXTENSION_MANAGER.lock().unwrap();
-    match mgr.list_extensions() {
-      Ok(list) => list.into_iter().find(|e| e.file_name == "video-sniffer"),
-      Err(_) => None,
-    }
-  };
-  let Some(ext) = ext else {
-    return;
-  };
-  let accounts = crate::cookie_source_accounts::cookie_source_accounts_snapshot().await;
-  let real: Vec<i64> = accounts.into_iter().filter(|id| *id > 0).collect();
-  let has_real = !real.is_empty();
-  // 载体用户：优先现有条目（挂谁都不影响匹配），其次当前登录用户
-  let store = load_store();
-  let mine: Vec<&ExtensionUserAssignment> = store
-    .items
-    .iter()
-    .filter(|a| a.extension_id == ext.id)
-    .collect();
-  let login_user = crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id();
-  let Some(carrier) = mine.first().map(|a| a.user_id).or(login_user) else {
-    return; // 从未绑定嗅探扩展且未登录，无从挂载
-  };
-  let to_unassign: Vec<i64> = mine.iter().map(|a| a.user_id).collect();
-  let mut to_assign = Vec::new();
-  if has_real {
-    to_assign.push(BulkAssignTarget {
-      user_id: carrier,
-      account_ids: Some(real),
-      vps_login: Some(false),
-    });
-  }
-  if to_assign.is_empty() && to_unassign.is_empty() {
-    return;
-  }
-  if let Err(e) = assign_extension_to_users_bulk(ext.id.clone(), to_assign, to_unassign).await {
-    crate::bwbrowser_cloud::log_bwbrowser(
-      "cookie_source",
-      &format!("嗅探识别绑定同步失败（忽略）: {e}"),
-    );
-  }
-}
-
 #[tauri::command]
 pub fn list_extension_user_assignments() -> Result<Vec<ExtensionUserAssignment>, String> {
   Ok(load())
@@ -1044,7 +991,7 @@ pub async fn set_account_extensions(
     .filter(|a| {
       a.account_ids
         .as_deref()
-        .map_or(false, |list| list.contains(&account_id))
+        .is_some_and(|list| list.contains(&account_id))
     })
     .map(|a| a.extension_id.clone())
     .collect();
@@ -1080,7 +1027,7 @@ pub async fn set_account_extensions(
   }
   store
     .items
-    .retain(|a| a.account_ids.as_deref().map_or(true, |l| !l.is_empty()));
+    .retain(|a| a.account_ids.as_deref().is_none_or(|l| !l.is_empty()));
 
   if added == 0 && removed == 0 {
     return Ok(serde_json::json!({ "added": 0, "removed": 0 }));

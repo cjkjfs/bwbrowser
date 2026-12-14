@@ -155,23 +155,12 @@ export function VideoDownloadPage({
 }: VideoDownloadPageProps) {
   const { canAiRewrite } = useBwbrowserPermissions();
   const [proxySelectOpen, setProxySelectOpen] = useState(false);
-  // 云端 Cookie 来源清单快照（账号管理勾选，自动生效，无需在此选择）
-  const [cookieSourceAccounts, setCookieSourceAccounts] = useState<
-    number[] | null
-  >(null);
-
-  useEffect(() => {
-    void invoke<{ accounts?: number[] }>("get_cookie_source_accounts")
-      .then((r) => setCookieSourceAccounts(r.accounts ?? []))
-      .catch(() => setCookieSourceAccounts(null));
-  }, []);
 
   const {
     tasks,
     settings,
     toolStatus,
     lastCookieTime,
-    isRefreshingCookie,
     addDownload,
     addBatchDownload,
     cancelTask,
@@ -192,7 +181,6 @@ export function VideoDownloadPage({
     isDownloadingTools,
     toolsExist,
     pasteAndDownload,
-    refreshCookie,
     openDir,
     openFile,
     proxyList,
@@ -1225,13 +1213,8 @@ export function VideoDownloadPage({
     [cancelTask],
   );
 
-  const cookieSourceSummary = useMemo(() => {
-    if (cookieSourceAccounts == null) return "云端 Cookie 来源清单读取中...";
-    const real = cookieSourceAccounts.filter((id) => id > 0);
-    if (real.length === 0)
-      return "云端清单为空：请在云端账号管理 → 编辑账号 → 勾选「作为下载 Cookie 来源」";
-    return `云端清单 ${real.length} 个账号，下载时按清单顺序自动提取 Cookie`;
-  }, [cookieSourceAccounts]);
+  const cookieSourceSummary =
+    "嗅探下载：Cookie 来自你点下载按钮的那个窗口（唯一来源）";
 
   // 切换粘贴自动下载
   const toggleAutoPaste = useCallback(() => {
@@ -2163,11 +2146,11 @@ export function VideoDownloadPage({
               )}
           </div>
 
-          {/* Cookie 来源（全自动，无需选择：账号管理勾选云端清单即可） */}
+          {/* Cookie 来源（唯一来源：嗅探窗口直取） */}
           <div className="space-y-2">
             <div className="flex items-center justify-between py-2">
               <div className="space-y-0.5">
-                <Label>Cookie 来源（自动）</Label>
+                <Label>Cookie 来源（嗅探窗口）</Label>
                 <p className="text-xs text-muted-foreground">
                   {cookieSourceSummary}
                 </p>
@@ -2176,8 +2159,9 @@ export function VideoDownloadPage({
             <div className="flex items-center justify-between pl-1 py-1 border-t">
               <div className="text-xs text-muted-foreground space-y-1">
                 <div>
-                  优先级：正在运行的浏览器窗口（前台优先）→ 云端 Cookie
-                  来源清单（在账号管理勾选）→ VPS 登录兜底
+                  在目标平台已登录的窗口里点嗅探「下载」按钮 →
+                  自动用该窗口的登录态； 手填/批量入口不提取
+                  Cookie（访客模式下载）
                 </div>
                 <div>
                   {lastCookieTime > 0
@@ -2185,24 +2169,6 @@ export function VideoDownloadPage({
                     : "尚未获取 Cookie"}
                 </div>
               </div>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={isRefreshingCookie}
-                onClick={async () => {
-                  const ok = await refreshCookie();
-                  if (ok) {
-                    toast.success("Cookie 已刷新");
-                  } else {
-                    toast.error("Cookie 刷新失败");
-                  }
-                }}
-              >
-                <LuRefreshCw
-                  className={`w-3.5 h-3.5 mr-1 ${isRefreshingCookie ? "animate-spin" : ""}`}
-                />
-                {isRefreshingCookie ? "刷新中..." : "刷新 Cookie"}
-              </Button>
             </div>
           </div>
         </div>
