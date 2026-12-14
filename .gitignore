@@ -150,3 +150,10 @@ test-output.txt
 /.workbuddy/*.tsv
 /.workbuddy/*_confirm_list.txt
 /.workbuddy/*.php
+
+# WorkBuddy session data & memory (local only, NEVER pushed — contains ops notes/credentials)
+/.workbuddy/
+
+# Any file backups (never tracked)
+*.bak
+*.bak_*
