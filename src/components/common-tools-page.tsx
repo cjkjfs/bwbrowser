@@ -208,6 +208,8 @@ export function CommonToolsPage({
                     installedVersion={installedMap[t.name]}
                     onToggle={() => toggleOne(t.name)}
                     onReset={() => void resetInstalled(t.name)}
+                    // 单个下载安装：复用批量通道（单条传入），后端串行安装防 UAC 抢锁
+                    onInstall={() => void batchInstall([t])}
                   />
                 ))}
               </>
@@ -254,6 +256,7 @@ function ToolRow({
   installedVersion,
   onToggle,
   onReset,
+  onInstall,
 }: {
   tool: CommonTool;
   checked: boolean;
@@ -262,6 +265,7 @@ function ToolRow({
   installedVersion?: string;
   onToggle: () => void;
   onReset: () => void;
+  onInstall: () => void;
 }) {
   const running =
     state && ["queued", "download", "install"].includes(state.phase);
@@ -326,6 +330,19 @@ function ToolRow({
           <Progress value={state.progress} className="mt-1.5 h-1" />
         )}
       </div>
+      {/* 右侧单装按钮：点击只下载安装这一个工具，不碰勾选状态 */}
+      {!running && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 shrink-0 gap-1 text-xs"
+          disabled={disabled}
+          onClick={onInstall}
+        >
+          <LuDownload className="size-3" />
+          {installed ? "重装" : "下载安装"}
+        </Button>
+      )}
     </div>
   );
 }
