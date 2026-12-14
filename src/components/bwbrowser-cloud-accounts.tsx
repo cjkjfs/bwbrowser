@@ -1690,6 +1690,9 @@ export function BwbrowserCloudAccountsDialog({
     // 与母平台共用登录态；仅母平台匹配 derive_from 时在编辑弹窗显示勾选区
     derived_platforms: [] as string[],
   });
+  // 「Cookie 来源」开关的弹窗回填初值（2026-12-14）：保存时只在用户真的改动了
+  // 该开关才提交 set_account_cookie_source，避免原样保存也走归属校验报错
+  const cookieSourceInitRef = useRef(false);
   // Google 备用验证码已用序号（1 基）：detail 回填，chips 上点按切换，保存随 codes 一起上行
   const [editGoogleCodesUsed, setEditGoogleCodesUsed] = useState<number[]>([]);
   /** 切换某个备用验证码的已用标记 */
@@ -2777,9 +2780,13 @@ export function BwbrowserCloudAccountsDialog({
             "get_cookie_source_accounts",
           );
           const list = Array.isArray(cs.accounts) ? cs.accounts : [];
+          const csOn = list.includes(account.id);
+          // 记录回填初值：保存时只在用户真的改动了开关才提交，避免「只编辑
+          // 不改开关」也走归属校验报错（如管理员编辑他人账号原样保存）
+          cookieSourceInitRef.current = csOn;
           setEditForm((prev) => ({
             ...prev,
-            cookie_source: list.includes(account.id),
+            cookie_source: csOn,
           }));
         } catch {
           // 读取失败按默认（关闭）处理
@@ -9482,16 +9489,20 @@ export function BwbrowserCloudAccountsDialog({
                       `浏览器扩展保存失败: ${e instanceof Error ? e.message : String(e)}`,
                     );
                   }
-                  // Cookie 来源账号开关（公司 KV 云端同步）；失败只提示，不回滚主保存
-                  try {
-                    await invoke("set_account_cookie_source", {
-                      accountId: editAccount.id,
-                      enabled: editForm.cookie_source,
-                    });
-                  } catch (e) {
-                    showErrorToast(
-                      `Cookie 来源开关保存失败: ${e instanceof Error ? e.message : String(e)}`,
-                    );
+                  // Cookie 来源账号开关（公司 KV 云端同步）；失败只提示，不回滚主保存。
+                  // 只在用户真的改动了开关才提交（2026-12-14）：原样保存不走归属
+                  // 校验，避免「只是编辑账号点保存」也报「该账号不属于你」
+                  if (editForm.cookie_source !== cookieSourceInitRef.current) {
+                    try {
+                      await invoke("set_account_cookie_source", {
+                        accountId: editAccount.id,
+                        enabled: editForm.cookie_source,
+                      });
+                    } catch (e) {
+                      showErrorToast(
+                        `Cookie 来源开关保存失败: ${e instanceof Error ? e.message : String(e)}`,
+                      );
+                    }
                   }
                   // 密码管理工具开关（公司 KV 云端同步）；失败只提示，不回滚主保存
                   try {

@@ -184,6 +184,25 @@ async fn update_remote(edit: impl FnOnce(&mut CookieSourceSettings) -> bool) -> 
 pub async fn set_account_cookie_source(account_id: i64, enabled: bool) -> Result<(), String> {
   // 开启时校验归属（关闭不用校验——移除自己的勾选永远允许）
   if enabled {
+    // 现状重申快速路径（2026-12-14）：账号已在 Cookie 来源清单中——编辑弹窗
+    // 回填后原样保存、或多台机器重复勾选同一账号——用户并未改变开关状态，
+    // 跳过归属校验直接成功。先吸收云端最新，保证判断的是公司最新清单。
+    if let Ok(Some((json, _))) =
+      crate::bwbrowser_cloud::company_setting_get(COMPANY_KEY).await
+    {
+      if let Ok(remote) = serde_json::from_str::<CookieSourceSettings>(&json) {
+        if remote.updated_at > load().updated_at {
+          let _ = persist(&remote);
+        }
+      }
+    }
+    if load().accounts.contains(&account_id) {
+      crate::bwbrowser_cloud::log_bwbrowser(
+        "cookie_source",
+        &format!("账号 {account_id} 已在 Cookie 来源清单中，原样保存跳过归属校验"),
+      );
+      return Ok(());
+    }
     let uid = crate::bwbrowser_cloud::BWBROWSER_AUTH
       .get_user_id()
       .ok_or_else(|| "未登录，无法确认身份".to_string())?;
