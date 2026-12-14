@@ -1034,13 +1034,18 @@ pub async fn set_account_extensions(
 
   let mut store = load_store();
   let now = crate::proxy_manager::now_secs();
-  let acct_slice = [account_id];
 
-  // 当前该 (owner, account) 的账号限定绑定集合
+  // 当前该账号「实际生效」的账号限定绑定集合（2026-12-14 与 assignment_applies
+  // 同口径：account_ids 包含该账号即生效，不看条目挂在谁名下——批量绑定
+  // （如嗅探扩展跟随 Cookie 来源清单的一条多账号条目）也算）。
   let current: std::collections::BTreeSet<String> = store
     .items
     .iter()
-    .filter(|a| a.user_id == owner_id && a.account_ids.as_deref() == Some(acct_slice.as_slice()))
+    .filter(|a| {
+      a.account_ids
+        .as_deref()
+        .map_or(false, |list| list.contains(&account_id))
+    })
     .map(|a| a.extension_id.clone())
     .collect();
 
@@ -1059,14 +1064,23 @@ pub async fn set_account_extensions(
     });
     added += 1;
   }
-  // 摘除：有条目但没勾上的（条目存在才删，纯靠归属人全局分配生效的不动）
-  let before = store.items.len();
-  store.items.retain(|a| {
-    !(a.user_id == owner_id
-      && a.account_ids.as_deref() == Some(acct_slice.as_slice())
-      && !desired.contains(a.extension_id.as_str()))
-  });
-  let removed = before - store.items.len();
+  // 摘除（2026-12-14 重写）：所有 account_ids 包含该账号的条目（不看条目归属，
+  // 与生效口径一致）把该账号移出——多账号条目裁剪成少一个账号，单账号条目
+  // 整条删除；account_ids 为 None 的归属人全局分配/vps 条目一律不碰。
+  // 修复：此前只匹配「恰好 [account_id] 单账号条目」，多账号批量绑定里的账号
+  // 取消不掉（弹窗重开又显示勾上）。
+  let mut removed = 0usize;
+  for a in store.items.iter_mut() {
+    if let Some(list) = a.account_ids.as_mut() {
+      if list.contains(&account_id) && !desired.contains(a.extension_id.as_str()) {
+        list.retain(|&x| x != account_id);
+        removed += 1;
+      }
+    }
+  }
+  store
+    .items
+    .retain(|a| a.account_ids.as_deref().map_or(true, |l| !l.is_empty()));
 
   if added == 0 && removed == 0 {
     return Ok(serde_json::json!({ "added": 0, "removed": 0 }));

@@ -2029,7 +2029,13 @@ export function BwbrowserCloudAccountsDialog({
       setEditExtsLoading(true);
       try {
         const [exts, assignments] = await Promise.all([
-          invoke<{ id: string; name: string }[]>("list_extensions"),
+          invoke<
+            {
+              id: string;
+              name: string;
+              file_name?: string | null;
+            }[]
+          >("list_extensions"),
           invoke<
             {
               extension_id: string;
@@ -2053,7 +2059,12 @@ export function BwbrowserCloudAccountsDialog({
         setEditAccountExts(
           await Promise.all(
             (exts ?? [])
-              .filter((e) => e.name !== "视频嗅探下载")
+              // 视频嗅探由上方开关单独控制（跟随 Cookie 来源清单自动绑定），
+              // 不在扩展勾选区出现——按名字和 file_name 双保险过滤，防改名绕过
+              .filter(
+                (e) =>
+                  e.name !== "视频嗅探下载" && e.file_name !== "video-sniffer",
+              )
               .map(async (e) => {
                 let icon: string | undefined;
                 try {
