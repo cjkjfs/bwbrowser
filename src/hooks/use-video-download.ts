@@ -29,6 +29,8 @@ export interface DownloadTask {
   thumbnail: string | null;
   /** 本次下载 Cookie 的实际来源（如「账号 3926（本机 profile「xx」）」） */
   cookie_source: string | null;
+  /** 本次下载实际走的线路（如「跟随账号 3984 节点：socks5 经本机侧车转发」/「http://1.2.3.4:8080」/「直连」） */
+  proxy_route: string | null;
   /** 下载时的播放量（yt-dlp view_count；平台不提供或旧任务为 undefined/null） */
   view_count?: number | null;
   /** 下载时的点赞数 */
@@ -209,9 +211,10 @@ export function useVideoDownload() {
   }, []);
 
   // 加载代理列表：先把公司云端代理同步到本地（公司代理平时不落本地库，
-  // 只在代理管理页增删时同步），再读本地列表——保证「下载代理」下拉里
+  // 只在代理管理页增删时同步），再读本地列表——保证「下载代理」选择器里
   // 始终能看到公司代理资源。未登录云端 / 网络失败时静默降级为本地已有代理。
-  const loadProxies = useCallback(async () => {
+  // 返回最新列表：调用方（下载页确认选择时）需要用它做云端 id → 本地 uuid 映射。
+  const loadProxies = useCallback(async (): Promise<ProxyItem[]> => {
     try {
       await invoke("bwbrowser_sync_proxies_to_local");
     } catch {
@@ -220,8 +223,10 @@ export function useVideoDownload() {
     try {
       const result = await invoke<ProxyItem[]>("video_download_list_proxies");
       setProxyList(result);
+      return result;
     } catch (e) {
       console.error("[video_download] 加载代理列表失败:", e);
+      return [];
     }
   }, []);
 
@@ -470,9 +475,10 @@ export function useVideoDownload() {
       const unlistenStatus = await listen("video-download:status", (event) => {
         const payload = event.payload as {
           taskId: string;
-          statusText: string;
-          status: string;
+          statusText?: string;
+          status?: string;
           cookieSource?: string;
+          proxyRoute?: string;
         };
         if (cancelled) return;
         setTasks((prev) =>
@@ -480,10 +486,17 @@ export function useVideoDownload() {
             t.id === payload.taskId
               ? {
                   ...t,
-                  status_text: payload.statusText,
-                  status: payload.status as DownloadStatus,
+                  ...(payload.statusText !== undefined
+                    ? { status_text: payload.statusText }
+                    : {}),
+                  ...(payload.status !== undefined
+                    ? { status: payload.status as DownloadStatus }
+                    : {}),
                   ...(payload.cookieSource !== undefined
                     ? { cookie_source: payload.cookieSource }
+                    : {}),
+                  ...(payload.proxyRoute !== undefined
+                    ? { proxy_route: payload.proxyRoute }
                     : {}),
                 }
               : t,

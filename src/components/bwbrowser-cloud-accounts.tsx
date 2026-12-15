@@ -13,7 +13,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FiCheck, FiX } from "react-icons/fi";
 import {
   LuArrowDown,
   LuArrowUp,
@@ -42,7 +41,6 @@ import {
   LuSettings2,
   LuStickyNote,
   LuTrash2,
-  LuUnplug,
   LuUserCheck,
   LuUserPlus,
   LuUsers,
@@ -50,7 +48,15 @@ import {
   LuX,
 } from "react-icons/lu";
 import { EnvFormDialog } from "@/components/bwbrowser-env-management";
-import { ProxyFormDialog } from "@/components/proxy-form-dialog";
+import {
+  type EditableProxy,
+  type ProxyEditPayload,
+  ProxyPickerDialog,
+  type ProxyPickerSelection,
+  proxyNodeDisplay,
+  proxyNodeKey,
+  proxyNodeStringFromSettings,
+} from "@/components/proxy-picker-dialog";
 import { AnimatedSwitch } from "@/components/ui/animated-switch";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -63,14 +69,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { confirmDialog } from "@/components/ui/confirm-dialog";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -179,7 +178,6 @@ import {
 import { showErrorToast, showSuccessToast } from "@/lib/toast-utils";
 import { extractSecretFromUrl, generateTOTP } from "@/lib/totp";
 import { cn } from "@/lib/utils";
-import type { ProxyCheckResult, StoredProxy } from "@/types";
 
 // ==================== 类型定义 ====================
 
@@ -308,118 +306,6 @@ const PLATFORM_COLORS: Record<string, string> = {
 
 const _PAGE_SIZE = 20;
 
-// 云端代理列表项（对应 Rust 端 BwbrowserProxyItem）
-interface CloudProxyItem {
-  id: string; // "bwbrowser_{proxy_id}"
-  name: string;
-  proxy_type: string;
-  host: string;
-  port: number;
-  username: string | null;
-  password: string | null;
-  vless_uri: string | null;
-  is_cloud_managed: boolean;
-  country?: string | null;
-  city?: string | null;
-}
-
-// 节点使用明细（对应 Rust 端 BwbrowserProxyUsageItem；每账号一条，客户端按平台聚合计数）
-interface CloudProxyUsageItem {
-  proxy_node: string;
-  platform: string;
-  account_name: string;
-  phone_id: string;
-  owner_name: string;
-  owner_real_name: string;
-}
-
-// 平台显示名：直接用库里完整平台名，空值兜底
-function platformShort(p: string): string {
-  return p || "其他";
-}
-
-// 节点使用归属人（去重姓名，多人全部返回，"、"分隔）——供节点列表「谁在用」列
-function usageOwnerNames(
-  usageList:
-    | {
-        proxy_node: string;
-        owner_real_name?: string;
-        owner_name?: string;
-        account_name?: string;
-        platform?: string;
-        phone_id?: string;
-      }[]
-    | undefined,
-): string {
-  if (!usageList || usageList.length === 0) return "";
-  const owners = new Set<string>();
-  for (const u of usageList) {
-    const real = u.owner_real_name || "";
-    const name = u.owner_name || "";
-    owners.add(real && name ? `${real}(${name})` : real || name || "-");
-  }
-  return [...owners].join("、");
-}
-
-// 从代理设置生成写入账号 proxy_node 的节点串（与设置代理保存逻辑一致）：
-// vless/trojan 用完整 URI；其余 type:host:port[:user:pass]
-function proxyNodeStringFromSettings(ps: {
-  proxy_type: string;
-  host: string;
-  port: number;
-  username?: string;
-  password?: string;
-  vless_uri?: string;
-}): string {
-  const proxyType = ps.proxy_type || "http";
-  if (proxyType === "vless" || proxyType === "trojan") {
-    return ps.vless_uri || "";
-  }
-  if (ps.username && ps.password) {
-    return `${proxyType}:${ps.host}:${ps.port}:${ps.username}:${ps.password}`;
-  }
-  return `${proxyType}:${ps.host}:${ps.port}`;
-}
-
-// 账号表 proxy_node 有新旧两种格式（type:host:port[:user:pass] 与旧 host:port），
-// 统一提取匹配 key。凭据参与匹配：同 ip:port 但用户名/密码不同的节点是不同节点，
-// 「谁在用」等按 key 归组时不能把它们混在一起；无凭据时归一为 host:port，
-// 兼容旧格式（host:port）与新格式无凭据（type:host:port）互相匹配。
-// vless/trojan/ss 按 URI 全串匹配
-function proxyNodeKey(pn: string): string {
-  const s = (pn || "").trim();
-  if (!s) return "";
-  if (/^(vless|trojan|ss):\/\//i.test(s)) return s;
-  const parts = s.split(":");
-  const hostIdx = ["http", "socks5"].includes(parts[0].toLowerCase()) ? 1 : 0;
-  const host = parts[hostIdx] ?? "";
-  const port = parts[hostIdx + 1] ?? "";
-  const user = parts[hostIdx + 2] ?? "";
-  const pass = parts[hostIdx + 3] ?? "";
-  if (user && pass) return `${host}:${port}:${user}:${pass}`;
-  return `${host}:${port}`;
-}
-
-// 账号列表「节点IP」列的展示串：VLESS/Trojan 显示 类型:host:port，HTTP/SOCKS5 显示 host:port
-function proxyNodeDisplay(pn: string | null | undefined): string {
-  const proxy = (pn || "").trim();
-  if (!proxy) return "";
-  if (proxy.startsWith("vless://") || proxy.startsWith("trojan://")) {
-    const scheme = proxy.split("://")[0];
-    try {
-      const u = new URL(proxy);
-      return `${scheme}:${u.hostname}:${u.port}`;
-    } catch {
-      return proxy.slice(0, 20);
-    }
-  }
-  const parts = proxy.split(":");
-  const hostIdx = ["http", "socks5"].includes(parts[0].toLowerCase()) ? 1 : 0;
-  return parts.length >= hostIdx + 2
-    ? `${parts[hostIdx]}:${parts[hostIdx + 1]}`
-    : proxy;
-}
-
 // ==================== 节点IP列实测落地 IP ====================
 // proxy_node 存的是节点入口（vless URI / 域名:端口），用户要看实际出口
 // （落地）IP。客户端批量实测（probe_cloud_proxy_exits）：VLESS 起临时
@@ -469,75 +355,6 @@ function saveProxyExitCache(cache: Record<string, ProxyExitEntry>) {
   } catch {
     // 存储满/隐私模式：放弃持久化，本次会话内存态仍可用
   }
-}
-
-// 批量导入解析：socks5://user:pass@host:port、http(s)://…、host:port:user:pass、host:port
-interface BatchParsedProxy {
-  proxy_type: string;
-  host: string;
-  port: number;
-  username?: string;
-  password?: string;
-  vless_uri?: string;
-  name: string;
-}
-
-function parseBatchProxyLine(raw: string): BatchParsedProxy | null {
-  const text = raw.trim();
-  if (!text) return null;
-
-  const uriMatch = text.match(/^(vless|trojan|ss):\/\//i);
-  if (uriMatch) {
-    const hm = text.match(/@([^:?#]+):(\d+)/);
-    if (!hm) return null;
-    const frag = text.split("#")[1] || "";
-    return {
-      proxy_type: uriMatch[1].toLowerCase(),
-      host: hm[1],
-      port: parseInt(hm[2], 10),
-      vless_uri: text,
-      name: frag || `${hm[1]}:${hm[2]}`,
-    };
-  }
-
-  // protocol://user:pass@host:port 或 protocol://host:port
-  const protoMatch = text.match(
-    /^(https?|socks5?):\/\/(?:([^:@/]+)(?::([^@/]+))?@)?([^:@/]+):(\d+)$/i,
-  );
-  if (protoMatch) {
-    const host = protoMatch[4];
-    const port = parseInt(protoMatch[5], 10);
-    return {
-      proxy_type: protoMatch[1].toLowerCase(),
-      host,
-      port,
-      username: protoMatch[2] ? decodeURIComponent(protoMatch[2]) : undefined,
-      password: protoMatch[3] ? decodeURIComponent(protoMatch[3]) : undefined,
-      name: `${host}:${port}`,
-    };
-  }
-
-  // host:port:user:pass 或 host:port
-  const parts = text.split(":");
-  if (parts.length === 4 && /^\d+$/.test(parts[1])) {
-    return {
-      proxy_type: "http",
-      host: parts[0],
-      port: parseInt(parts[1], 10),
-      username: parts[2] || undefined,
-      password: parts[3] || undefined,
-      name: `${parts[0]}:${parts[1]}`,
-    };
-  }
-  if (parts.length === 2 && /^\d+$/.test(parts[1])) {
-    return {
-      proxy_type: "http",
-      host: parts[0],
-      port: parseInt(parts[1], 10),
-      name: `${parts[0]}:${parts[1]}`,
-    };
-  }
-  return null;
 }
 
 // 服务端 platform_config 拉取的全量 code->中文名（如 hongguo -> 红果短剧）。
@@ -1509,11 +1326,6 @@ export function BwbrowserCloudAccountsDialog({
   const [showEditPassword, setShowEditPassword] = useState(false);
   const [copiedPasswordId, setCopiedPasswordId] = useState<number | null>(null);
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false);
-  // 超管专用：代理弹窗浏览节点用的公司 ID（null=我的公司），默认跟随账号页公司切换
-  const [proxyNodeCompanyId, setProxyNodeCompanyId] = useState<number | null>(
-    null,
-  );
-  const [proxyDialogLoading, setProxyDialogLoading] = useState(false);
   // 代理弹窗的目标账号：单个（行内「设置代理」）或多选（批量操作栏）
   const [proxyDialogTargets, setProxyDialogTargets] = useState<
     BwbrowserAccount[]
@@ -1548,37 +1360,8 @@ export function BwbrowserCloudAccountsDialog({
   const [srcIpRuleHint, setSrcIpRuleHint] = useState<string | null>(null);
   const [srcIpRulesOpen, setSrcIpRulesOpen] = useState(false);
   const [srcIpRulesText, setSrcIpRulesText] = useState("");
-  const [selectedProxyId, setSelectedProxyId] = useState<string | null>(null);
+  // 保存代理时的 loading（传给公共弹窗 saving，禁用确认按钮）
   const [isSavingProxy, setIsSavingProxy] = useState(false);
-  const [proxySearchQuery, setProxySearchQuery] = useState("");
-  const [proxyPage, setProxyPage] = useState(0);
-  const [cloudProxyOptions, setCloudProxyOptions] = useState<
-    (StoredProxy & { country?: string | null; city?: string | null })[]
-  >([]);
-  // 节点使用明细：key = proxyNodeKey(账号 proxy_node)，value = 该节点下每账号一条明细
-  const [proxyUsage, setProxyUsage] = useState<
-    Map<string, CloudProxyUsageItem[]>
-  >(new Map());
-  // 代理健康测试结果缓存
-  const [proxyCheckResults, setProxyCheckResults] = useState<
-    Map<
-      string,
-      {
-        checking: boolean;
-        result: ProxyCheckResult | null;
-        error: string | null;
-      }
-    >
-  >(new Map());
-  // 批量测试并发控制
-  const BATCH_TEST_CONCURRENCY = 5;
-  // 创建代理对话框
-  const [createProxyDialogOpen, setCreateProxyDialogOpen] = useState(false);
-  // 批量导入节点对话框
-  const [batchProxyDialogOpen, setBatchProxyDialogOpen] = useState(false);
-  const [batchProxyText, setBatchProxyText] = useState("");
-  const [isBatchImporting, setIsBatchImporting] = useState(false);
-  const PROXY_PAGE_SIZE = 10;
 
   // 环境编辑弹窗
   const [envDialogOpen, setEnvDialogOpen] = useState(false);
@@ -2983,417 +2766,49 @@ export function BwbrowserCloudAccountsDialog({
   }, [codeEditAccount, editSafeLink, editBindPhone, refresh]);
 
   // 打开代理设置弹窗（单账号或批量多账号）
-  const handleOpenProxyDialog = useCallback(
-    async (targets: BwbrowserAccount[]) => {
-      if (targets.length === 0) return;
-      setProxyDialogTargets(targets);
-      setProxySearchQuery("");
-      setProxyPage(0);
-      // 单账号时按 device_id 查映射表，弹窗里提示对应的 SRC-IP-CIDR 行
-      setSrcIpRuleHint(
-        targets.length === 1 ? computeSrcIpRuleHint(targets[0]) : null,
-      );
-      setSrcIpRulesOpen(false);
-      // 先打开弹窗，再直接拉云端代理列表，避免弹窗被远程请求卡住
-      setProxyDialogOpen(true);
-      // 弹窗内节点浏览的公司初始跟随账号页当前公司（超管可在弹窗内再切换）
-      setProxyNodeCompanyId(selectedCompanyId);
-      setProxyDialogLoading(true);
-      try {
-        // 直接拉云端代理列表（数据以云端为准，不读本地缓存、不同步到本地）
-        // 超级管理员切换公司时，使用当前选中的公司 ID 拉取对应公司的代理
-        let proxies: StoredProxy[] = [];
-        try {
-          const cloud = await invoke<CloudProxyItem[]>(
-            "bwbrowser_list_proxies",
-            { companyId: selectedCompanyId ? selectedCompanyId : null },
-          );
-          proxies = (cloud ?? []).map((item) => ({
-            id: item.id,
-            name: item.name,
-            proxy_settings: {
-              proxy_type: item.proxy_type,
-              host: item.host,
-              port: item.port,
-              username: item.username ?? undefined,
-              password: item.password ?? undefined,
-              vless_uri: item.vless_uri ?? undefined,
-            },
-            is_cloud_managed: item.is_cloud_managed,
-            country: item.country ?? undefined,
-            city: item.city ?? undefined,
-          }));
-          setCloudProxyOptions(proxies);
-        } catch (e) {
-          console.warn("拉取云端代理列表失败:", e);
-          setCloudProxyOptions([]);
-        }
-
-        // 并行拉节点使用统计（失败不影响弹窗，只是「使用」列显示为空）
-        try {
-          const usage = await invoke<CloudProxyUsageItem[]>(
-            "bwbrowser_list_proxy_usage",
-            { companyId: selectedCompanyId ? selectedCompanyId : null },
-          );
-          const map = new Map<string, CloudProxyUsageItem[]>();
-          for (const u of usage ?? []) {
-            const key = proxyNodeKey(u.proxy_node);
-            if (!key) continue;
-            const list = map.get(key);
-            if (list) {
-              list.push(u);
-            } else {
-              map.set(key, [u]);
-            }
-          }
-          setProxyUsage(map);
-        } catch (e) {
-          console.warn("拉取节点使用统计失败:", e);
-          setProxyUsage(new Map());
-        }
-
-        // 如果账号已有代理，自动选中（基于云端代理列表）；批量多账号时
-        // 各自代理可能不同，不预选，由用户明确指定
-        if (targets.length === 1 && targets[0].proxy_node) {
-          const pn = targets[0].proxy_node;
-          let existing: StoredProxy | undefined;
-          // VLESS/Trojan: 按 URI 匹配
-          if (pn.startsWith("vless://") || pn.startsWith("trojan://")) {
-            existing = proxies.find((p) => p.proxy_settings.vless_uri === pn);
-          } else {
-            // HTTP/SOCKS5: 按 host:port 匹配（支持 type:host:port 和旧格式 host:port）
-            const parts = pn.split(":");
-            const hostIdx = ["http", "socks5"].includes(parts[0].toLowerCase())
-              ? 1
-              : 0;
-            const host = parts[hostIdx];
-            const port =
-              parts.length >= hostIdx + 2
-                ? parseInt(parts[hostIdx + 1], 10)
-                : 0;
-            existing = proxies.find(
-              (p) =>
-                p.proxy_settings.host === host &&
-                p.proxy_settings.port === port,
-            );
-          }
-          setSelectedProxyId(existing ? existing.id : null);
-        } else {
-          // 没有设置代理时，默认选中直连
-          setSelectedProxyId("__direct__");
-        }
-      } finally {
-        setProxyDialogLoading(false);
-      }
-    },
-    [selectedCompanyId],
-  );
-
-  // 刷新云端代理列表（不重新打开弹窗）；companyIdOverride 供弹窗内切换节点公司时传新值
-  const refreshCloudProxyList = useCallback(
-    async (companyIdOverride?: number | null) => {
-      const cid =
-        companyIdOverride !== undefined
-          ? companyIdOverride
-          : proxyNodeCompanyId;
-      setProxyDialogLoading(true);
-      try {
-        const cloud = await invoke<CloudProxyItem[]>("bwbrowser_list_proxies", {
-          companyId: cid ? cid : null,
-        });
-        const proxies = (cloud ?? []).map((item) => ({
-          id: item.id,
-          name: item.name,
-          proxy_settings: {
-            proxy_type: item.proxy_type,
-            host: item.host,
-            port: item.port,
-            username: item.username ?? undefined,
-            password: item.password ?? undefined,
-            vless_uri: item.vless_uri ?? undefined,
-          },
-          is_cloud_managed: item.is_cloud_managed,
-          country: item.country ?? undefined,
-          city: item.city ?? undefined,
-        }));
-        setCloudProxyOptions(proxies);
-        // 同步刷新「谁在用」统计（跟随节点公司，失败不影响列表）
-        try {
-          const usage = await invoke<CloudProxyUsageItem[]>(
-            "bwbrowser_list_proxy_usage",
-            { companyId: cid ? cid : null },
-          );
-          const map = new Map<string, CloudProxyUsageItem[]>();
-          for (const u of usage ?? []) {
-            const key = proxyNodeKey(u.proxy_node);
-            if (!key) continue;
-            const list = map.get(key);
-            if (list) {
-              list.push(u);
-            } else {
-              map.set(key, [u]);
-            }
-          }
-          setProxyUsage(map);
-        } catch (e) {
-          console.warn("刷新节点使用统计失败:", e);
-        }
-      } catch (e) {
-        console.warn("刷新云端代理列表失败:", e);
-      } finally {
-        setProxyDialogLoading(false);
-      }
-    },
-    [proxyNodeCompanyId],
-  );
-
-  // 测试成功后把落地国家/城市/时区回传云端（云端节点列表的国家/城市列靠这个补全），
-  // 并就地更新弹窗节点列表，国家徽标立即可见
-  const syncProxyGeoToCloud = useCallback(
-    async (proxy: StoredProxy, result: ProxyCheckResult) => {
-      if (!proxy.is_cloud_managed) return;
-      const numericId = Number(proxy.id.replace(/^bwbrowser_/, ""));
-      if (!numericId) return;
-      if (!result.country && !result.city && !result.timezone) return;
-      try {
-        await invoke("bwbrowser_sync_proxy_geo", {
-          proxyId: numericId,
-          country: result.country ?? null,
-          city: result.city ?? null,
-          timezone: result.timezone ?? null,
-        });
-        setCloudProxyOptions((prev) =>
-          prev.map((p) =>
-            p.id === proxy.id
-              ? {
-                  ...p,
-                  country: result.country ?? p.country,
-                  city: result.city ?? p.city,
-                }
-              : p,
-          ),
-        );
-      } catch (e) {
-        console.warn("回传节点地理信息失败:", e);
-      }
-    },
-    [],
-  );
-
-  // 测试单个代理健康状态
-  const testSingleProxy = useCallback(
-    async (proxy: StoredProxy) => {
-      setProxyCheckResults((prev) => {
-        const next = new Map(prev);
-        next.set(proxy.id, { checking: true, result: null, error: null });
-        return next;
-      });
-      try {
-        const result = await invoke<ProxyCheckResult>("check_proxy_validity", {
-          proxyId: proxy.id,
-          proxySettings: proxy.proxy_settings,
-        });
-        setProxyCheckResults((prev) => {
-          const next = new Map(prev);
-          next.set(proxy.id, { checking: false, result, error: null });
-          return next;
-        });
-        // 探测到真实落地信息（IP/城市）后回传云端并就地更新列表
-        if (result.is_valid) void syncProxyGeoToCloud(proxy, result);
-        return result;
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        setProxyCheckResults((prev) => {
-          const next = new Map(prev);
-          next.set(proxy.id, {
-            checking: false,
-            result: {
-              ip: "",
-              timestamp: Math.floor(Date.now() / 1000),
-              is_valid: false,
-            },
-            error: msg,
-          });
-          return next;
-        });
-        throw e;
-      }
-    },
-    [syncProxyGeoToCloud],
-  );
-
-  // 批量测试代理（并发控制）
-  const batchTestProxies = useCallback(
-    async (proxies: StoredProxy[]) => {
-      if (proxies.length === 0) return;
-
-      // 先全部标记为测试中
-      setProxyCheckResults((prev) => {
-        const next = new Map(prev);
-        for (const p of proxies) {
-          next.set(p.id, { checking: true, result: null, error: null });
-        }
-        return next;
-      });
-
-      // 并发控制：最多同时跑 BATCH_TEST_CONCURRENCY 个
-      let index = 0;
-      const results: Map<string, ProxyCheckResult | null> = new Map();
-      const errors: Map<string, string> = new Map();
-
-      async function worker() {
-        while (index < proxies.length) {
-          const currentIndex = index++;
-          const proxy = proxies[currentIndex];
-          try {
-            const result = await invoke<ProxyCheckResult>(
-              "check_proxy_validity",
-              {
-                proxyId: proxy.id,
-                proxySettings: proxy.proxy_settings,
-              },
-            );
-            results.set(proxy.id, result);
-            // 探测到真实落地信息（IP/城市）后回传云端并就地更新列表
-            if (result.is_valid) void syncProxyGeoToCloud(proxy, result);
-            // 逐个更新 UI，显示进度
-            setProxyCheckResults((prev) => {
-              const next = new Map(prev);
-              next.set(proxy.id, { checking: false, result, error: null });
-              return next;
-            });
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            errors.set(proxy.id, msg);
-            setProxyCheckResults((prev) => {
-              const next = new Map(prev);
-              next.set(proxy.id, {
-                checking: false,
-                result: {
-                  ip: "",
-                  timestamp: Math.floor(Date.now() / 1000),
-                  is_valid: false,
-                },
-                error: msg,
-              });
-              return next;
-            });
-          }
-        }
-      }
-
-      const workers = Array.from(
-        { length: Math.min(BATCH_TEST_CONCURRENCY, proxies.length) },
-        () => worker(),
-      );
-      await Promise.all(workers);
-    },
-    [syncProxyGeoToCloud],
-  );
-
-  // 创建新代理（云端）
-  const handleCreateCloudProxy = useCallback(
-    async (payload: {
-      name: string;
-      proxySettings: {
-        proxy_type: string;
-        host: string;
-        port: number;
-        username?: string;
-        password?: string;
-        vless_uri?: string;
-      };
-    }) => {
-      const isUriType =
-        payload.proxySettings.proxy_type === "vless" ||
-        payload.proxySettings.proxy_type === "trojan";
-      await invoke("bwbrowser_sync_proxy", {
-        proxyId: null,
-        proxyName: payload.name,
-        proxyType: payload.proxySettings.proxy_type,
-        host: payload.proxySettings.host,
-        port: payload.proxySettings.port,
-        username: payload.proxySettings.username ?? null,
-        password: payload.proxySettings.password ?? null,
-        country: null,
-        city: null,
-        timezone: null,
-        protocolConfig: isUriType
-          ? (payload.proxySettings.vless_uri ?? null)
-          : null,
-        companyId: proxyNodeCompanyId ?? null,
-      });
-      showSuccessToast("代理创建成功");
-      // 创建成功后立即刷新列表
-      await refreshCloudProxyList();
-    },
-    [refreshCloudProxyList, proxyNodeCompanyId],
-  );
-
-  // 批量导入节点：逐行解析并调用同一个 bwbrowser_sync_proxy 后端通道
-  const handleBatchImportProxies = useCallback(async () => {
-    const lines = batchProxyText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-    if (lines.length === 0) {
-      showErrorToast("请粘贴节点列表", { description: "每行一条" });
-      return;
-    }
-    setIsBatchImporting(true);
-    let created = 0;
-    const failed: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const parsed = parseBatchProxyLine(lines[i]);
-      if (!parsed?.host || parsed.port <= 0) {
-        failed.push(`第${i + 1}行：无法解析`);
-        continue;
-      }
-      const isUriType =
-        parsed.proxy_type === "vless" || parsed.proxy_type === "trojan";
-      try {
-        await invoke("bwbrowser_sync_proxy", {
-          proxyId: null,
-          proxyName: parsed.name,
-          proxyType: parsed.proxy_type,
-          host: parsed.host,
-          port: parsed.port,
-          username: parsed.username ?? null,
-          password: parsed.password ?? null,
-          country: null,
-          city: null,
-          timezone: null,
-          protocolConfig: isUriType ? (parsed.vless_uri ?? null) : null,
-          companyId: proxyNodeCompanyId ?? null,
-        });
-        created++;
-      } catch (e) {
-        failed.push(`第${i + 1}行：${String(e)}`);
-      }
-    }
-    setIsBatchImporting(false);
-    await refreshCloudProxyList();
-    if (failed.length === 0) {
-      showSuccessToast(`批量导入完成，成功 ${created} 个节点`);
-      setBatchProxyDialogOpen(false);
-    } else {
-      showErrorToast(`成功 ${created} 个，失败 ${failed.length} 个`, {
-        description: failed.slice(0, 5).join("；"),
-      });
-      if (created > 0) setBatchProxyDialogOpen(false);
-    }
-  }, [batchProxyText, refreshCloudProxyList, proxyNodeCompanyId]);
-
-  // 保存账号代理
-  const handleSaveAccountProxy = useCallback(async () => {
-    const targets = proxyDialogTargets;
+  const handleOpenProxyDialog = useCallback((targets: BwbrowserAccount[]) => {
     if (targets.length === 0) return;
+    setProxyDialogTargets(targets);
+    // 单账号时按 device_id 查映射表，弹窗里提示对应的 SRC-IP-CIDR 行
+    setSrcIpRuleHint(
+      targets.length === 1 ? computeSrcIpRuleHint(targets[0]) : null,
+    );
+    setSrcIpRulesOpen(false);
+    // 数据加载/预选/缓存预填全部由公共 ProxyPickerDialog 内部完成，
+    // 这里只负责传参（initialProxyNode 单账号=账号已有节点串，多账号=不预选）
+    setProxyDialogOpen(true);
+  }, []);
 
-    // 批量下发：逐个账号调用，统计成功/失败后汇总提示（服务端按账号解析
-    // 时区/语言，无法合并为一次请求）
-    let applyProxyNodeStr = "";
-    const applyProxyNode = async (proxyNode: string) => {
-      applyProxyNodeStr = proxyNode;
+  // 保存账号代理：由公共 ProxyPickerDialog onConfirm 回调，selection 已含最终选择
+  const handleSaveAccountProxy = useCallback(
+    async (selection: ProxyPickerSelection) => {
+      const targets = proxyDialogTargets;
+      if (targets.length === 0) return;
+
+      // 从 selection 生成写入账号 proxy_node 的节点串：直连=空串（清除代理）
+      let proxyNode: string;
+      if (selection.kind === "direct") {
+        proxyNode = "";
+      } else if (selection.kind === "follow") {
+        // 账号侧不存在"跟随"概念（账号必须绑定具体节点或直连），
+        // 该分支仅为了补全判别联合：任何调用方误传都按直连兜底
+        proxyNode = "";
+      } else {
+        const ps = selection.proxy.proxy_settings;
+        const proxyType = ps.proxy_type || "http";
+        if (proxyType === "vless" || proxyType === "trojan") {
+          proxyNode = ps.vless_uri || "";
+          if (!proxyNode) {
+            showErrorToast("该代理缺少协议 URI，请在代理管理中重新编辑");
+            return;
+          }
+        } else {
+          proxyNode = proxyNodeStringFromSettings(ps);
+        }
+      }
+
+      // 批量下发：逐个账号调用，统计成功/失败后汇总提示（服务端按账号解析
+      // 时区/语言，无法合并为一次请求）
       setIsSavingProxy(true);
       let ok = 0;
       let geoPending = 0;
@@ -3477,79 +2892,25 @@ export function BwbrowserCloudAccountsDialog({
           const target = proxyDialogTargets[0];
           setEditDetail((prev) =>
             prev && prev.id === target.id
-              ? {
-                  ...prev,
-                  proxy_node:
-                    selectedProxyId === "__direct__" ? "" : applyProxyNodeStr,
-                }
+              ? { ...prev, proxy_node: proxyNode }
               : prev,
           );
         }
       } finally {
         setIsSavingProxy(false);
       }
-    };
-
-    // 直连模式：传空字符串清除代理
-    if (selectedProxyId === "__direct__") {
-      await applyProxyNode("");
-      return;
-    }
-
-    if (!selectedProxyId) return;
-
-    const proxy = cloudProxyOptions.find((p) => p.id === selectedProxyId);
-    if (!proxy) return;
-
-    const ps = proxy.proxy_settings;
-    const proxyType = ps.proxy_type || "http";
-    let proxyNode: string;
-    if (proxyType === "vless" || proxyType === "trojan") {
-      proxyNode = ps.vless_uri || "";
-      if (!proxyNode) {
-        showErrorToast("该代理缺少协议 URI，请在代理管理中重新编辑");
-        return;
-      }
-    } else if (ps.username && ps.password) {
-      proxyNode = `${proxyType}:${ps.host}:${ps.port}:${ps.username}:${ps.password}`;
-    } else {
-      proxyNode = `${proxyType}:${ps.host}:${ps.port}`;
-    }
-
-    await applyProxyNode(proxyNode);
-  }, [
-    proxyDialogTargets,
-    selectedProxyId,
-    cloudProxyOptions,
-    selectedCompanyId,
-    refresh,
-    patchAccountLocal,
-  ]);
-
-  // 编辑云端节点：修改后把绑定旧节点的账号自动切换到新节点
-  const [editCloudProxy, setEditCloudProxy] = useState<StoredProxy | null>(
-    null,
+    },
+    [proxyDialogTargets, selectedCompanyId, refresh, patchAccountLocal],
   );
-  const [isSavingEditProxy, setIsSavingEditProxy] = useState(false);
+
+  // 编辑云端节点：修改后把绑定旧节点的账号自动切换到新节点。
+  // 由公共 ProxyPickerDialog 的 onEditProxySave(payload, target) 回调。
   const handleEditCloudProxySave = useCallback(
-    async (payload: {
-      name: string;
-      proxySettings: {
-        proxy_type: string;
-        host: string;
-        port: number;
-        username?: string;
-        password?: string;
-        vless_uri?: string;
-      };
-    }) => {
-      const target = editCloudProxy;
-      if (!target) return;
+    async (payload: ProxyEditPayload, target: EditableProxy) => {
       const numericId = Number(target.id.replace(/^bwbrowser_/, "")) || null;
       const isUriType =
         payload.proxySettings.proxy_type === "vless" ||
         payload.proxySettings.proxy_type === "trojan";
-      setIsSavingEditProxy(true);
       try {
         await invoke("bwbrowser_sync_proxy", {
           proxyId: numericId,
@@ -3634,16 +2995,12 @@ export function BwbrowserCloudAccountsDialog({
               .join("；")}${failed.length > 3 ? "…" : ""}`,
           );
         }
-        setEditCloudProxy(null);
-        void refreshCloudProxyList();
         void refresh();
       } catch (err) {
         showErrorToast(`节点保存失败: ${translateBackendError(t, err)}`);
-      } finally {
-        setIsSavingEditProxy(false);
       }
     },
-    [editCloudProxy, selectedCompanyId, refresh, refreshCloudProxyList, t],
+    [selectedCompanyId, refresh, t],
   );
 
   // 批量清除代理：不开弹窗，直接逐个账号置为直连
@@ -3915,72 +3272,6 @@ export function BwbrowserCloudAccountsDialog({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refresh]);
-
-  // 代理弹窗：搜索过滤 + 分页
-  const filteredProxies = useMemo(() => {
-    if (!proxySearchQuery.trim()) return cloudProxyOptions;
-    const q = proxySearchQuery.toLowerCase();
-    return cloudProxyOptions.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.proxy_settings.host.includes(q) ||
-        p.proxy_settings.proxy_type.toLowerCase().includes(q),
-    );
-  }, [cloudProxyOptions, proxySearchQuery]);
-
-  const proxyTotalPages = Math.max(
-    1,
-    Math.ceil(filteredProxies.length / PROXY_PAGE_SIZE),
-  );
-  const proxyCurrentPage = Math.min(proxyPage, proxyTotalPages - 1);
-  const proxyPageData = filteredProxies.slice(
-    proxyCurrentPage * PROXY_PAGE_SIZE,
-    (proxyCurrentPage + 1) * PROXY_PAGE_SIZE,
-  );
-  const selectedProxy = selectedProxyId
-    ? cloudProxyOptions.find((p) => p.id === selectedProxyId)
-    : null;
-
-  // 弹窗节点分页变化时：读本地缓存的最近探测结果预填（真实落地 IP/城市），
-  // 已测过的节点无需重测即可看到落地信息；用户手动重测会覆盖缓存值
-  useEffect(() => {
-    const ids = proxyPageData.map((p) => p.id);
-    if (ids.length === 0) return;
-    let cancelled = false;
-    void (async () => {
-      const found = await Promise.all(
-        ids.map(async (id) => {
-          try {
-            const cached = await invoke<ProxyCheckResult | null>(
-              "get_cached_proxy_check",
-              { proxyId: id },
-            );
-            return cached?.is_valid ? ([id, cached] as const) : null;
-          } catch {
-            return null;
-          }
-        }),
-      );
-      if (cancelled) return;
-      setProxyCheckResults((prev) => {
-        let changed = false;
-        const next = new Map(prev);
-        for (const entry of found) {
-          if (!entry || next.has(entry[0])) continue;
-          next.set(entry[0], {
-            checking: false,
-            result: entry[1],
-            error: null,
-          });
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [proxyPageData]);
 
   // 启动浏览器：有环境用环境，没环境则创建 profile + 设置代理后启动
   const [launchingIds, setLaunchingIds] = useState<Set<number>>(new Set());
@@ -6647,737 +5938,152 @@ export function BwbrowserCloudAccountsDialog({
     </Dialog>
   );
 
-  const proxyDialog = (
-    <Dialog
-      open={proxyDialogOpen}
-      onOpenChange={(open) => !open && setProxyDialogOpen(false)}
-    >
-      {/* 自定义标题栏自带关闭按钮：hideClose 隐藏 DialogContent 内置的右上角 X，避免出现两个 */}
-      <DialogContent
-        hideClose
-        className="flex max-h-[92vh] w-[880px] max-w-[95vw] flex-col overflow-hidden p-0"
-      >
-        {/* 标题栏 */}
-        <div className="flex shrink-0 items-center justify-between border-b px-4 py-3">
-          <div className="flex items-center gap-2">
-            <LuNetwork className="h-4 w-4 text-primary" />
-            <span className="text-sm font-semibold">
-              设置代理 -
-              {proxyDialogTargets.length === 1
-                ? ` ${proxyDialogTargets[0]?.account_name}` +
-                  (proxyDialogTargets[0]?.device_id?.trim()
-                    ? `（设备编号 ${proxyDialogTargets[0]?.device_id?.trim()}）`
-                    : "")
-                : ` ${proxyDialogTargets.length} 个账号`}
+  const proxyDialogSrcIpHeader = (
+    <>
+      {/* 设备 IP 映射提示（来自本地 SRC-IP-CIDR 清单，仅展示，不写入账号数据） */}
+      {proxyDialogTargets.length === 1 && (
+        <div className="flex shrink-0 items-center gap-2 border-b bg-accent/40 px-4 py-2 text-xs">
+          <span className="text-muted-foreground">设备IP映射:</span>
+          {srcIpRuleHint ? (
+            <button
+              type="button"
+              title="点击复制"
+              className="flex items-center gap-1 font-mono text-foreground hover:text-primary"
+              onClick={() => {
+                navigator.clipboard.writeText(srcIpRuleHint);
+                showSuccessToast("已复制");
+              }}
+            >
+              {srcIpRuleHint}
+              <LuCopy className="h-3 w-3" />
+            </button>
+          ) : (
+            <span className="text-muted-foreground">
+              未匹配 (设备编号:{" "}
+              {proxyDialogTargets[0]?.device_id?.trim() || "-"})
             </span>
-          </div>
+          )}
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 w-7 p-0"
-            onClick={() => setProxyDialogOpen(false)}
+            className="ml-auto h-6 px-2 text-xs text-muted-foreground"
+            onClick={async () => {
+              if (!srcIpRulesOpen) {
+                // 打开时始终以云端公司 KV 为准（全公司共享一份），避免
+                // 多台电脑各留旧数据互相漂移；旧的用户级设置作为迁移源
+                let text = "";
+                try {
+                  const remote = await invoke<string | null>(
+                    "bwbrowser_get_company_setting",
+                    { settingKey: "src_ip_rules" },
+                  );
+                  if (remote?.trim()) {
+                    text = remote;
+                  } else {
+                    // 迁移：公司 KV 还没有 → 继承旧的用户级设置
+                    const legacy = await invoke<string | null>(
+                      "bwbrowser_get_user_setting",
+                      { settingKey: "src_ip_rules" },
+                    );
+                    if (legacy?.trim()) {
+                      text = legacy;
+                      await invoke("bwbrowser_save_company_setting", {
+                        settingKey: "src_ip_rules",
+                        data: legacy,
+                      });
+                    }
+                  }
+                } catch {
+                  // 未登录或网络失败 → 退回本机缓存，让用户手动粘贴
+                  text = loadSrcIpRulesText();
+                }
+                localStorage.setItem(SRC_IP_RULES_KEY, text);
+                setSrcIpRulesText(text);
+              }
+              setSrcIpRulesOpen(!srcIpRulesOpen);
+            }}
           >
-            <LuX className="h-4 w-4" />
+            <LuWrench className="mr-1 h-3 w-3" />
+            映射表
           </Button>
         </div>
-
-        {/* 同步云端代理提示 */}
-        {proxyDialogLoading && (
-          <div className="flex items-center justify-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
-            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-muted-foreground" />
-            正在同步云端代理列表...
-          </div>
-        )}
-
-        {/* 设备 IP 映射提示（来自本地 SRC-IP-CIDR 清单，仅展示，不写入账号数据） */}
-        {proxyDialogTargets.length === 1 && (
-          <div className="flex shrink-0 items-center gap-2 border-b bg-accent/40 px-4 py-2 text-xs">
-            <span className="text-muted-foreground">设备IP映射:</span>
-            {srcIpRuleHint ? (
-              <button
-                type="button"
-                title="点击复制"
-                className="flex items-center gap-1 font-mono text-foreground hover:text-primary"
-                onClick={() => {
-                  navigator.clipboard.writeText(srcIpRuleHint);
-                  showSuccessToast("已复制");
-                }}
-              >
-                {srcIpRuleHint}
-                <LuCopy className="h-3 w-3" />
-              </button>
-            ) : (
-              <span className="text-muted-foreground">
-                未匹配 (设备编号:{" "}
-                {proxyDialogTargets[0]?.device_id?.trim() || "-"})
-              </span>
-            )}
+      )}
+      {srcIpRulesOpen && (
+        <div className="shrink-0 border-b px-4 py-2">
+          <textarea
+            value={srcIpRulesText}
+            onChange={(e) => setSrcIpRulesText(e.target.value)}
+            placeholder="粘贴 SRC-IP-CIDR 清单，每行: SRC-IP-CIDR,192.168.168.5/32,us031-70.39.192.115"
+            className="h-40 w-full resize-y rounded border bg-background p-2 font-mono text-xs"
+          />
+          <div className="mt-2 flex items-center gap-2">
+            <Button
+              size="sm"
+              className="h-7 px-3 text-xs"
+              onClick={async () => {
+                const text = srcIpRulesText;
+                localStorage.setItem(SRC_IP_RULES_KEY, text);
+                setSrcIpRuleHint(computeSrcIpRuleHint(proxyDialogTargets[0]));
+                setSrcIpRulesOpen(false);
+                try {
+                  await invoke("bwbrowser_save_company_setting", {
+                    settingKey: "src_ip_rules",
+                    data: text,
+                  });
+                  showSuccessToast("映射表已保存（全公司共享）");
+                } catch {
+                  showSuccessToast(
+                    "映射表已保存本机，云端同步失败（仅管理员/经理可保存）",
+                  );
+                }
+              }}
+            >
+              保存
+            </Button>
             <Button
               variant="ghost"
               size="sm"
-              className="ml-auto h-6 px-2 text-xs text-muted-foreground"
-              onClick={async () => {
-                if (!srcIpRulesOpen) {
-                  // 打开时始终以云端公司 KV 为准（全公司共享一份），避免
-                  // 多台电脑各留旧数据互相漂移；旧的用户级设置作为迁移源
-                  let text = "";
-                  try {
-                    const remote = await invoke<string | null>(
-                      "bwbrowser_get_company_setting",
-                      { settingKey: "src_ip_rules" },
-                    );
-                    if (remote?.trim()) {
-                      text = remote;
-                    } else {
-                      // 迁移：公司 KV 还没有 → 继承旧的用户级设置
-                      const legacy = await invoke<string | null>(
-                        "bwbrowser_get_user_setting",
-                        { settingKey: "src_ip_rules" },
-                      );
-                      if (legacy?.trim()) {
-                        text = legacy;
-                        await invoke("bwbrowser_save_company_setting", {
-                          settingKey: "src_ip_rules",
-                          data: legacy,
-                        });
-                      }
-                    }
-                  } catch {
-                    // 未登录或网络失败 → 退回本机缓存，让用户手动粘贴
-                    text = loadSrcIpRulesText();
-                  }
-                  localStorage.setItem(SRC_IP_RULES_KEY, text);
-                  setSrcIpRulesText(text);
-                }
-                setSrcIpRulesOpen(!srcIpRulesOpen);
-              }}
+              className="h-7 px-3 text-xs"
+              onClick={() => setSrcIpRulesOpen(false)}
             >
-              <LuWrench className="mr-1 h-3 w-3" />
-              映射表
+              取消
             </Button>
-          </div>
-        )}
-        {srcIpRulesOpen && (
-          <div className="shrink-0 border-b px-4 py-2">
-            <textarea
-              value={srcIpRulesText}
-              onChange={(e) => setSrcIpRulesText(e.target.value)}
-              placeholder="粘贴 SRC-IP-CIDR 清单，每行: SRC-IP-CIDR,192.168.168.5/32,us031-70.39.192.115"
-              className="h-40 w-full resize-y rounded border bg-background p-2 font-mono text-xs"
-            />
-            <div className="mt-2 flex items-center gap-2">
-              <Button
-                size="sm"
-                className="h-7 px-3 text-xs"
-                onClick={async () => {
-                  const text = srcIpRulesText;
-                  localStorage.setItem(SRC_IP_RULES_KEY, text);
-                  setSrcIpRuleHint(computeSrcIpRuleHint(proxyDialogTargets[0]));
-                  setSrcIpRulesOpen(false);
-                  try {
-                    await invoke("bwbrowser_save_company_setting", {
-                      settingKey: "src_ip_rules",
-                      data: text,
-                    });
-                    showSuccessToast("映射表已保存（全公司共享）");
-                  } catch {
-                    showSuccessToast(
-                      "映射表已保存本机，云端同步失败（仅管理员/经理可保存）",
-                    );
-                  }
-                }}
-              >
-                保存
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 px-3 text-xs"
-                onClick={() => setSrcIpRulesOpen(false)}
-              >
-                取消
-              </Button>
-              <span className="text-xs text-muted-foreground">
-                保存后同步到云端账号，换电脑登录可用
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* 搜索栏 */}
-        <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2">
-          {/* 超管：切换节点浏览公司（可跨公司给账号选节点） */}
-          {isSuperAdmin && companies.length > 0 && (
-            <Select
-              value={
-                proxyNodeCompanyId !== null
-                  ? String(proxyNodeCompanyId)
-                  : undefined
-              }
-              onValueChange={(val) => {
-                const cid = Number(val);
-                setProxyNodeCompanyId(cid);
-                // 切换公司后原选中节点不适用，回直连并重置搜索/翻页
-                setSelectedProxyId("__direct__");
-                setProxySearchQuery("");
-                setProxyPage(0);
-                void refreshCloudProxyList(cid);
-              }}
-            >
-              <SelectTrigger className="h-8 w-auto min-w-[110px] max-w-[220px] shrink-0 text-xs">
-                <SelectValue placeholder="节点公司" />
-              </SelectTrigger>
-              <SelectContent>
-                {companies.map((company) => (
-                  <SelectItem key={company.id} value={String(company.id)}>
-                    {company.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          <div className="relative flex-1">
-            <LuSearch className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={proxySearchQuery}
-              onChange={(e) => {
-                setProxySearchQuery(e.target.value);
-                setProxyPage(0);
-              }}
-              placeholder="搜索代理名称、IP、类型..."
-              className="h-8 pl-7 text-xs"
-            />
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1 text-xs"
-            onClick={() => void batchTestProxies(filteredProxies)}
-            disabled={filteredProxies.length === 0}
-          >
-            <LuPlay className="h-3 w-3" />
-            批量测试
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1 text-xs"
-            onClick={() => void refreshCloudProxyList()}
-          >
-            <LuRefreshCw className="h-3 w-3" />
-            刷新
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 gap-1 text-xs"
-            onClick={() => setCreateProxyDialogOpen(true)}
-          >
-            <LuPlus className="h-3 w-3" />
-            创建节点
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1 text-xs"
-            onClick={() => {
-              setBatchProxyText("");
-              setBatchProxyDialogOpen(true);
-            }}
-          >
-            批量导入
-          </Button>
-          <span className="shrink-0 text-xs text-muted-foreground">
-            共 {filteredProxies.length} 个
-          </span>
-        </div>
-
-        {/* 代理列表表格 */}
-        <div className="min-h-[460px] flex-1 overflow-y-auto">
-          {filteredProxies.length === 0 ? (
-            <div className="p-8 text-center text-sm text-muted-foreground">
-              暂无可用代理，请先在代理中心添加
-            </div>
-          ) : (
-            <table className="w-full table-fixed">
-              <thead className="sticky top-0 bg-muted/50 backdrop-blur-sm">
-                <tr className="border-b">
-                  <th className="w-8 px-3 py-2 text-left">
-                    <Checkbox
-                      checked={
-                        proxyPageData.length > 0 &&
-                        proxyPageData.every((p) => p.id === selectedProxyId)
-                      }
-                      onCheckedChange={() => {}}
-                      className="pointer-events-none opacity-0"
-                    />
-                  </th>
-                  <th className="w-[30%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    代理信息
-                  </th>
-                  <th className="w-[9%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    类型
-                  </th>
-                  <th className="w-[8%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    来源
-                  </th>
-                  <th className="w-[26%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    使用
-                  </th>
-                  <th className="w-[10%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    状态
-                  </th>
-                  <th className="w-[9%] px-2 py-2 text-left text-xs font-medium text-muted-foreground">
-                    操作
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {/* 不使用代理（直连）选项 */}
-                <tr
-                  onClick={() => setSelectedProxyId("__direct__")}
-                  className={cn(
-                    "cursor-pointer border-b transition-colors",
-                    selectedProxyId === "__direct__"
-                      ? "bg-primary/5"
-                      : "hover:bg-muted/30",
-                  )}
-                >
-                  <td className="px-3 py-2">
-                    <Checkbox
-                      checked={selectedProxyId === "__direct__"}
-                      onCheckedChange={() => setSelectedProxyId("__direct__")}
-                    />
-                  </td>
-                  <td className="px-2 py-2">
-                    <div className="flex items-center gap-2">
-                      <LuUnplug className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span className="text-xs font-medium">
-                        不使用代理（直连）
-                      </span>
-                    </div>
-                  </td>
-                  <td className="px-2 py-2">
-                    <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      直连
-                    </span>
-                  </td>
-                  <td className="px-2 py-2">
-                    <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      系统
-                    </span>
-                  </td>
-                  <td className="px-2 py-2">
-                    {selectedProxyId === "__direct__" && (
-                      <LuCheck className="h-3.5 w-3.5 text-primary" />
-                    )}
-                  </td>
-                </tr>
-                {proxyPageData.map((proxy) => {
-                  const isSelected = selectedProxyId === proxy.id;
-                  return (
-                    <tr
-                      key={proxy.id}
-                      onClick={() => setSelectedProxyId(proxy.id)}
-                      className={cn(
-                        "cursor-pointer border-b transition-colors",
-                        isSelected ? "bg-primary/5" : "hover:bg-muted/30",
-                      )}
-                    >
-                      <td className="px-3 py-2">
-                        <Checkbox
-                          checked={isSelected}
-                          onCheckedChange={() => setSelectedProxyId(proxy.id)}
-                        />
-                      </td>
-                      <td className="px-2 py-2">
-                        <div className="flex flex-col">
-                          <div className="flex min-w-0 items-center gap-1">
-                            {proxy.country && (
-                              <span className="inline-flex shrink-0 rounded bg-muted px-1 py-px text-[10px] font-medium text-muted-foreground">
-                                {proxy.country}
-                              </span>
-                            )}
-                            <span
-                              className="truncate text-xs font-medium"
-                              title={proxy.name}
-                            >
-                              {proxy.name}
-                            </span>
-                          </div>
-                          <span
-                            className="truncate font-mono text-[11px] text-muted-foreground"
-                            title={`${proxy.proxy_settings.host}:${proxy.proxy_settings.port}`}
-                          >
-                            {proxy.proxy_settings.host}:
-                            {proxy.proxy_settings.port}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="px-2 py-2">
-                        <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium">
-                          {proxy.proxy_settings.proxy_type}
-                        </span>
-                      </td>
-                      <td className="px-2 py-2">
-                        {proxy.is_cloud_managed ? (
-                          <span className="inline-flex rounded bg-green-500/10 px-1.5 py-0.5 text-[11px] font-medium text-green-600 dark:text-green-400">
-                            云端
-                          </span>
-                        ) : (
-                          <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                            本地
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-2 py-2">
-                        {(() => {
-                          const t = proxy.proxy_settings.proxy_type || "http";
-                          // 匹配 key 与 proxyUsage Map 同口径（proxyNodeKey）：
-                          // 有凭据时带上用户名/密码，避免同 ip:port 不同凭据的节点互串
-                          const key = /^(vless|trojan|ss)$/i.test(t)
-                            ? proxy.proxy_settings.vless_uri || ""
-                            : (() => {
-                                const ps = proxy.proxy_settings;
-                                const cred =
-                                  ps.username && ps.password
-                                    ? `:${ps.username}:${ps.password}`
-                                    : "";
-                                return `${ps.host}:${ps.port}${cred}`;
-                              })();
-                          const usageList = key
-                            ? proxyUsage.get(key)
-                            : undefined;
-                          if (!usageList || usageList.length === 0) {
-                            return (
-                              <span className="text-[11px] text-muted-foreground/60">
-                                未使用
-                              </span>
-                            );
-                          }
-                          // 列内只显示平台+数量；悬停 title 显示明细：手机编号 归属人 账号名 平台
-                          const counts = new Map<string, number>();
-                          const lines: string[] = [];
-                          for (const u of usageList) {
-                            const ps = platformShort(u.platform);
-                            counts.set(ps, (counts.get(ps) ?? 0) + 1);
-                            const owner =
-                              u.owner_real_name || u.owner_name || "-";
-                            const ownerFull =
-                              u.owner_real_name && u.owner_name
-                                ? `${owner}(${u.owner_name})`
-                                : owner;
-                            lines.push(
-                              `${u.phone_id || "-"}  ${ownerFull}  ${u.account_name || "-"}  ${ps}`,
-                            );
-                          }
-                          const owners = usageOwnerNames(usageList);
-                          return (
-                            <span
-                              className="inline-block max-w-full cursor-help border-b border-dashed border-muted-foreground/40 text-[11px] leading-5"
-                              title={lines.join("\n")}
-                            >
-                              {[...counts.entries()].map(([ps, n]) => (
-                                <span
-                                  key={ps}
-                                  className="mr-2 whitespace-nowrap"
-                                >
-                                  <span className="font-medium">{ps}</span> {n}{" "}
-                                  个
-                                </span>
-                              ))}
-                              {owners && (
-                                <span className="mt-0.5 block whitespace-normal text-muted-foreground">
-                                  谁在用：{owners}
-                                </span>
-                              )}
-                            </span>
-                          );
-                        })()}
-                      </td>
-                      <td className="px-2 py-2">
-                        {(() => {
-                          const check = proxyCheckResults.get(proxy.id);
-                          const checking = check?.checking ?? false;
-                          const result = check?.result ?? null;
-                          const error = check?.error ?? null;
-                          if (checking) {
-                            return (
-                              <div className="flex items-center gap-1.5">
-                                <span className="inline-block h-3 w-3 animate-spin rounded-full border border-muted-foreground/40 border-t-muted-foreground" />
-                                <span className="text-[11px] text-muted-foreground">
-                                  测试中
-                                </span>
-                              </div>
-                            );
-                          }
-                          if (result?.is_valid) {
-                            return (
-                              <div className="flex flex-col gap-0.5">
-                                <div className="flex items-center gap-1">
-                                  <FiCheck className="h-3 w-3 text-success" />
-                                  <span className="text-[11px] font-medium text-success">
-                                    可达
-                                  </span>
-                                  {typeof result.latency_ms === "number" && (
-                                    <span className="text-[10px] text-muted-foreground">
-                                      {result.latency_ms}ms
-                                    </span>
-                                  )}
-                                </div>
-                                {(result.ip ||
-                                  result.city ||
-                                  result.country) && (
-                                  <span
-                                    className="truncate text-[10px] text-muted-foreground"
-                                    title={
-                                      [result.isp, result.timezone]
-                                        .filter(Boolean)
-                                        .join(" · ") || undefined
-                                    }
-                                  >
-                                    {result.ip && (
-                                      <span className="font-mono">
-                                        {result.ip}
-                                      </span>
-                                    )}
-                                    {(result.city || result.country) && (
-                                      <span>
-                                        {result.ip ? " · " : ""}
-                                        {[result.city, result.country]
-                                          .filter(Boolean)
-                                          .join(", ")}
-                                      </span>
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          }
-                          if (result && !result.is_valid) {
-                            return (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void testSingleProxy(proxy);
-                                }}
-                                className="flex items-start gap-1 text-left hover:opacity-80"
-                                title={error ?? "不可达，点击重试"}
-                              >
-                                <FiX className="mt-0.5 h-3 w-3 text-destructive-text" />
-                                <div className="flex flex-col">
-                                  <span className="text-[11px] font-medium text-destructive-text">
-                                    不可达
-                                  </span>
-                                  <span className="text-[10px] text-muted-foreground">
-                                    点击重试
-                                  </span>
-                                </div>
-                              </button>
-                            );
-                          }
-                          return (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void testSingleProxy(proxy);
-                              }}
-                              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-                            >
-                              <LuPlay className="h-3 w-3" />
-                              测试
-                            </button>
-                          );
-                        })()}
-                      </td>
-                      <td className="px-2 py-2">
-                        {isSelected && (
-                          <LuCheck className="h-3.5 w-3.5 text-primary" />
-                        )}
-                        {proxy.is_cloud_managed && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditCloudProxy(proxy);
-                            }}
-                            title="编辑该节点（绑定的账号自动切换到新节点）"
-                            className="mr-1 inline-flex items-center text-[11px] text-muted-foreground hover:text-foreground"
-                          >
-                            <LuPencil className="h-3 w-3" />
-                          </button>
-                        )}
-                        {proxy.is_cloud_managed && (
-                          <button
-                            type="button"
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              const numericId = Number(
-                                proxy.id.replace(/^bwbrowser_/, ""),
-                              );
-                              if (!numericId) return;
-                              const ok = await confirmDialog(
-                                `确定删除节点「${proxy.name}」吗？\n删除后使用该节点的账号将失去代理。`,
-                                { title: "删除节点", kind: "danger" },
-                              ).catch(() => false);
-                              if (!ok) return;
-                              try {
-                                await invoke("bwbrowser_delete_proxy", {
-                                  proxyId: numericId,
-                                });
-                                if (selectedProxyId === proxy.id) {
-                                  setSelectedProxyId(null);
-                                }
-                                showSuccessToast("节点已删除");
-                                void refreshCloudProxyList();
-                              } catch (err) {
-                                showErrorToast(
-                                  `删除失败: ${translateBackendError(t, err)}`,
-                                );
-                              }
-                            }}
-                            title="删除该节点"
-                            className="ml-1 inline-flex items-center text-[11px] text-muted-foreground hover:text-destructive"
-                          >
-                            <LuTrash2 className="h-3 w-3" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </div>
-
-        {/* 底部分页 + 操作 */}
-        <div className="flex shrink-0 items-center justify-between border-t px-4 py-2">
-          <div className="flex items-center gap-3">
             <span className="text-xs text-muted-foreground">
-              每页 {PROXY_PAGE_SIZE} 条
+              保存后同步到云端账号，换电脑登录可用
             </span>
-            <div className="flex items-center gap-1">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-6 w-6 p-0"
-                disabled={proxyCurrentPage === 0}
-                onClick={() => setProxyPage(proxyCurrentPage - 1)}
-              >
-                <LuChevronLeft className="h-3 w-3" />
-              </Button>
-              <span className="px-1 text-xs text-muted-foreground">
-                {proxyCurrentPage + 1} / {proxyTotalPages}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-6 w-6 p-0"
-                disabled={proxyCurrentPage >= proxyTotalPages - 1}
-                onClick={() => setProxyPage(proxyCurrentPage + 1)}
-              >
-                <LuChevronRight className="h-3 w-3" />
-              </Button>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            {selectedProxyId === "__direct__" && (
-              <span className="text-xs text-muted-foreground">
-                已选择：不使用代理（直连）
-              </span>
-            )}
-            {selectedProxy && selectedProxyId !== "__direct__" && (
-              <span className="text-xs text-muted-foreground">
-                已选择：{selectedProxy.name}~{selectedProxy.proxy_settings.host}
-              </span>
-            )}
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7"
-                onClick={() => setProxyDialogOpen(false)}
-                disabled={isSavingProxy}
-              >
-                取消
-              </Button>
-              <Button
-                size="sm"
-                className="h-7"
-                onClick={handleSaveAccountProxy}
-                disabled={!selectedProxyId || isSavingProxy}
-              >
-                {isSavingProxy ? "保存中..." : "设置"}
-              </Button>
-            </div>
           </div>
         </div>
-      </DialogContent>
-    </Dialog>
+      )}
+    </>
   );
 
-  const createProxyDialog = (
-    <ProxyFormDialog
-      isOpen={createProxyDialogOpen}
-      onClose={() => setCreateProxyDialogOpen(false)}
-      onSave={handleCreateCloudProxy}
-      saveLabel="创建到云端"
-    />
-  );
-
-  const batchProxyDialog = (
-    <Dialog
-      open={batchProxyDialogOpen}
-      onOpenChange={(open) => {
-        if (!isBatchImporting) setBatchProxyDialogOpen(open);
-      }}
-    >
-      <DialogContent className="w-[560px] max-w-[92vw]">
-        <DialogHeader>
-          <DialogTitle>批量导入节点</DialogTitle>
-          <DialogDescription>
-            每行一条，支持
-            socks5://用户:密码@主机:端口、http(s)://…、host:port:user:pass
-            等格式
-          </DialogDescription>
-        </DialogHeader>
-        <Textarea
-          value={batchProxyText}
-          onChange={(e) => setBatchProxyText(e.target.value)}
-          placeholder={
-            "socks5://proxy-64577:b31c1468de408406@123.99.195.199:12472\nsocks5://user2:pass2@123.99.195.199:12472"
-          }
-          className="min-h-[220px] font-mono text-xs"
-          disabled={isBatchImporting}
-        />
-        <DialogFooter>
-          <Button
-            variant="outline"
-            onClick={() => setBatchProxyDialogOpen(false)}
-            disabled={isBatchImporting}
-          >
-            取消
-          </Button>
-          <Button
-            onClick={() => void handleBatchImportProxies()}
-            disabled={isBatchImporting}
-          >
-            {isBatchImporting ? "导入中…" : "开始导入"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-
-  const editCloudProxyDialog = (
-    <ProxyFormDialog
-      isOpen={editCloudProxy !== null}
-      editingProxy={editCloudProxy}
-      onClose={() => setEditCloudProxy(null)}
-      onSave={handleEditCloudProxySave}
-      saveLabel={isSavingEditProxy ? "保存并切换中..." : "保存并切换绑定账号"}
+  const proxyDialog = (
+    <ProxyPickerDialog
+      open={proxyDialogOpen}
+      onOpenChange={setProxyDialogOpen}
+      companyId={selectedCompanyId}
+      superAdmin={isSuperAdmin}
+      companies={companies}
+      headerTitle={
+        proxyDialogTargets.length === 1
+          ? `设置代理 - ${proxyDialogTargets[0]?.account_name ?? ""}${
+              proxyDialogTargets[0]?.device_id?.trim()
+                ? `（设备编号 ${proxyDialogTargets[0]?.device_id?.trim()}）`
+                : ""
+            }`
+          : `设置代理 - ${proxyDialogTargets.length} 个账号`
+      }
+      headerAction={proxyDialogSrcIpHeader}
+      saving={isSavingProxy}
+      confirmLabel="设置"
+      confirmLoadingLabel="保存中..."
+      initialProxyNode={
+        proxyDialogTargets.length === 1
+          ? (proxyDialogTargets[0]?.proxy_node ?? null)
+          : null
+      }
+      onConfirm={handleSaveAccountProxy}
+      onEditProxySave={handleEditCloudProxySave}
     />
   );
 
@@ -10269,10 +8975,6 @@ export function BwbrowserCloudAccountsDialog({
         {ownerDialog}
         {remarkDialog}
         {phoneIdDialog}
-        {createProxyDialog}
-        {batchProxyDialog}
-        {editCloudProxyDialog}
-        {editCloudProxyDialog}
         {envDialog}
         {boundEnvDialog}
         {codeEditDialog}
@@ -10362,8 +9064,6 @@ export function BwbrowserCloudAccountsDialog({
       {ownerDialog}
       {remarkDialog}
       {phoneIdDialog}
-      {createProxyDialog}
-      {batchProxyDialog}
       {envDialog}
       {boundEnvDialog}
       {codeEditDialog}

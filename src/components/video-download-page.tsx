@@ -25,16 +25,12 @@ import {
   LuX,
 } from "react-icons/lu";
 import { toast } from "sonner";
+import {
+  ProxyPickerDialog,
+  type ProxyPickerSelection,
+} from "@/components/proxy-picker-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
 import { confirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
@@ -44,11 +40,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -195,14 +186,69 @@ export function VideoDownloadPage({
   // 瞬间全量渲染会卡死 UI。默认只渲染前 50 条，点「显示更多」每次加 100 条。
   const [visibleTaskCount, setVisibleTaskCount] = useState(50);
 
-  // 打开「下载代理」下拉（点击修改）时：重新同步+刷新一次代理列表，
-  // 保证公司云端代理（新增/删除）即时反映在下拉里
-  const handleProxySelectOpenChange = useCallback(
-    (open: boolean) => {
-      setProxySelectOpen(open);
-      if (open) void loadProxies();
+  // 「下载代理」选择弹窗（公共 ProxyPickerDialog）。
+  // proxy_id 语义（见 use-video-download）：null = 跟随 Cookie 源账号后台登录节点；
+  // "direct" = 直连；本地 uuid = 指定本地代理。
+  // 云端代理通过 ProxyPickerDialog 选择（云端 id "bwbrowser_{n}"），确认时先把
+  // 云端代理同步到本地（loadProxies），再按 host:port / URI 匹配出本地 uuid 写入。
+
+  // 当前选中代理的展示串：跟随 / 直连 / 本地代理名（供按钮文案显示）
+  const proxyLabel = useMemo(() => {
+    const pid = settings.proxy_id;
+    if (pid === null) return "跟随 Cookie 源账号（推荐）";
+    if (pid === "direct") return "直连（不使用代理）";
+    if (pid === "follow" || pid === "") return "跟随 Cookie 源账号（推荐）";
+    const p = proxyList.find((x) => x.id === pid);
+    if (p) {
+      return `${p.name} (${p.proxy_type === "vless" || p.proxy_type === "trojan" ? `${p.proxy_type} 节点` : `${p.proxy_type}://${p.host}:${p.port}`})`;
+    }
+    // 本地库中找不到（可能被删除）：显示占位，提示重新选择
+    return "跟随 Cookie 源账号（推荐）";
+  }, [settings.proxy_id, proxyList]);
+
+  // 确认选择：把公共组件返回的 selection 映射为 settings.proxy_id 写入
+  // （公共组件不负责关闭弹窗，关闭由调用方处理——这里确认后立即关）
+  const handleProxySelection = useCallback(
+    (selection: ProxyPickerSelection) => {
+      if (selection.kind === "follow") {
+        // 跟随 Cookie 源账号的后台登录节点
+        setProxySelectOpen(false);
+        void updateSettings({ ...settings, proxy_id: null });
+        return;
+      }
+      if (selection.kind === "direct") {
+        setProxySelectOpen(false);
+        void updateSettings({ ...settings, proxy_id: "direct" });
+        return;
+      }
+      // 云端代理：先同步到本地再映射为本地 uuid（Rust 端 build_proxy_url
+      // 按本地 uuid 查找，云 id "bwbrowser_{n}" 不能直接落库）
+      setProxySelectOpen(false);
+      const cloudProxy = selection.proxy;
+      void (async () => {
+        try {
+          const list = await loadProxies();
+          // 同步到本地后 host/port/type 与云端一致（vless/trojan 也按此匹配，
+          // 本地 ProxyItem 不含 URI，没有必要按 URI 全串匹配）
+          const local = list.find(
+            (lp) =>
+              lp.proxy_type === cloudProxy.proxy_settings.proxy_type &&
+              lp.host === cloudProxy.proxy_settings.host &&
+              lp.port === cloudProxy.proxy_settings.port,
+          );
+          if (local) {
+            await updateSettings({ ...settings, proxy_id: local.id });
+            toast.success(`已选用代理：${local.name}`);
+          } else {
+            toast.error("云端代理同步到本地失败，请稍后重试");
+          }
+        } catch (e) {
+          console.error("[video_download] 同步/映射云端代理失败:", e);
+          toast.error("代理选择失败，请稍后重试");
+        }
+      })();
     },
-    [loadProxies],
+    [settings, updateSettings, loadProxies],
   );
 
   /** 把已完成的本地视频投递给 AI 洗稿：后端后台运行（wait:false，条目自动落盘），
@@ -2017,109 +2063,18 @@ export function VideoDownloadPage({
           {/* 下载代理 */}
           <div className="space-y-2">
             <Label>下载代理</Label>
-            <Popover
-              open={proxySelectOpen}
-              onOpenChange={handleProxySelectOpenChange}
+            <Button
+              variant="outline"
+              role="combobox"
+              aria-expanded={proxySelectOpen}
+              onClick={() => setProxySelectOpen(true)}
+              className="h-9 w-full justify-between px-3 font-normal"
             >
-              <PopoverTrigger asChild>
-                <Button
-                  variant="outline"
-                  role="combobox"
-                  aria-expanded={proxySelectOpen}
-                  className="h-9 w-full justify-between px-3 font-normal"
-                >
-                  <span className="min-w-0 flex-1 truncate text-left">
-                    {(() => {
-                      const pid = settings.proxy_id;
-                      if (pid === null) return "跟随 Cookie 源账号（推荐）";
-                      if (pid === "direct") return "直连（不使用代理）";
-                      const p = proxyList.find((x) => x.id === pid);
-                      return p
-                        ? `${p.name} (${
-                            p.proxy_type === "vless" ||
-                            p.proxy_type === "trojan"
-                              ? `${p.proxy_type} 节点`
-                              : `${p.proxy_type}://${p.host}:${p.port}`
-                          })`
-                        : "跟随 Cookie 源账号（推荐）";
-                    })()}
-                  </span>
-                  <LuChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-[--radix-popover-trigger-width] p-0">
-                <Command>
-                  <CommandInput placeholder="搜索代理..." />
-                  <CommandList>
-                    <CommandEmpty>无匹配代理</CommandEmpty>
-                    <CommandGroup>
-                      <CommandItem
-                        value="follow 跟随 cookie 源账号"
-                        onSelect={() => {
-                          updateSettings({ ...settings, proxy_id: null });
-                          setProxySelectOpen(false);
-                        }}
-                      >
-                        <LuCheck
-                          className={`mr-2 size-4 ${
-                            settings.proxy_id === null
-                              ? "opacity-100"
-                              : "opacity-0"
-                          }`}
-                        />
-                        跟随 Cookie 源账号（推荐）
-                      </CommandItem>
-                      <CommandItem
-                        value="direct 直连"
-                        onSelect={() => {
-                          updateSettings({ ...settings, proxy_id: "direct" });
-                          setProxySelectOpen(false);
-                        }}
-                      >
-                        <LuCheck
-                          className={`mr-2 size-4 ${
-                            settings.proxy_id === "direct"
-                              ? "opacity-100"
-                              : "opacity-0"
-                          }`}
-                        />
-                        直连（不使用代理）
-                      </CommandItem>
-                    </CommandGroup>
-                    <CommandGroup heading="本地代理">
-                      {proxyList.length === 0 && (
-                        <div className="px-2 py-1.5 text-xs text-muted-foreground">
-                          暂无代理，请先添加代理
-                        </div>
-                      )}
-                      {proxyList.map((p) => (
-                        <CommandItem
-                          key={p.id}
-                          value={`${p.name} ${p.proxy_type}://${p.host}:${p.port}`}
-                          onSelect={() => {
-                            updateSettings({ ...settings, proxy_id: p.id });
-                            setProxySelectOpen(false);
-                          }}
-                        >
-                          <LuCheck
-                            className={`mr-2 size-4 ${
-                              settings.proxy_id === p.id
-                                ? "opacity-100"
-                                : "opacity-0"
-                            }`}
-                          />
-                          {p.name} (
-                          {p.proxy_type === "vless" || p.proxy_type === "trojan"
-                            ? `${p.proxy_type} 节点（经 Xray 转 socks5）`
-                            : `${p.proxy_type}://${p.host}:${p.port}`}
-                          )
-                        </CommandItem>
-                      ))}
-                    </CommandGroup>
-                  </CommandList>
-                </Command>
-              </PopoverContent>
-            </Popover>
+              <span className="min-w-0 flex-1 truncate text-left">
+                {proxyLabel}
+              </span>
+              <LuChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
+            </Button>
             {settings.proxy_id === null && (
               <p className="text-xs text-muted-foreground">
                 跟随模式：自动跟随实际提供 Cookie 的账号（前台运行窗口 →
@@ -2145,6 +2100,40 @@ export function VideoDownloadPage({
                 </p>
               )}
           </div>
+
+          {/* 下载代理选择弹窗（公共 ProxyPickerDialog）：
+              companyId=null 展示默认公司云端代理（与 bwbrowser_sync_proxies_to_local
+              同步范围一致）；选中云端节点后在 handleProxySelection 里同步到本地并
+              映射为本地 uuid 写入 settings.proxy_id。
+              打开时顺带刷新本地列表，保证按钮文案回显（跟随/直连/代理名）不过期 */}
+          <ProxyPickerDialog
+            open={proxySelectOpen}
+            onOpenChange={(open) => {
+              setProxySelectOpen(open);
+              if (open) void loadProxies();
+            }}
+            companyId={null}
+            headerTitle="下载代理"
+            confirmLabel="选用"
+            followLabel="跟随 Cookie 源账号（推荐）"
+            initialFollow={settings.proxy_id === null}
+            initialSelectedId={
+              settings.proxy_id === "direct" ? "__direct__" : null
+            }
+            initialProxyNode={
+              settings.proxy_id === null ||
+              settings.proxy_id === "direct" ||
+              settings.proxy_id === "follow"
+                ? null
+                : (() => {
+                    const p = proxyList.find((x) => x.id === settings.proxy_id);
+                    // 本地代理按 host:port 在云端列表里找等价节点预选
+                    // （公共组件 host:port 匹配不区分协议，vless/trojan 同 IP:端口也能命中）
+                    return p ? `${p.host}:${p.port}` : null;
+                  })()
+            }
+            onConfirm={(selection) => handleProxySelection(selection)}
+          />
 
           {/* Cookie 来源（唯一来源：嗅探窗口直取） */}
           <div className="space-y-2">
@@ -2781,6 +2770,15 @@ const TaskRow = memo(function TaskRow({
               >
                 <LuKey className="w-3 h-3 inline mr-1 -mt-px" />
                 {task.cookie_source}
+              </p>
+            )}
+            {task.proxy_route && (
+              <p
+                className="text-xs text-muted-foreground mt-0.5 truncate"
+                title={task.proxy_route}
+              >
+                <LuGlobe className="w-3 h-3 inline mr-1 -mt-px" />
+                {task.proxy_route}
               </p>
             )}
             {task.error_msg && (

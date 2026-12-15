@@ -55,6 +55,11 @@ pub struct DownloadTask {
   /// 本次下载 Cookie 的实际来源（任务列表展示，如「账号 3926（本机 profile「xx」）」）
   #[serde(default)]
   pub cookie_source: Option<String>,
+  /// 本次下载实际走的线路（任务列表展示，随任务持久化）；如
+  /// 「跟随账号 3984 节点（socks5 经本机侧车转发）」「指定代理：http://1.2.3.4:8080」
+  /// 「直连（未使用代理）」。等待中/未解析到任务为 None。
+  #[serde(default)]
+  pub proxy_route: Option<String>,
   /// 下载时的播放量（yt-dlp view_count；平台不提供或解析失败为 None）
   #[serde(default)]
   pub view_count: Option<u64>,
@@ -106,6 +111,7 @@ impl DownloadTask {
       finished_at: None,
       thumbnail: None,
       cookie_source: None,
+      proxy_route: None,
       view_count: None,
       like_count: None,
       comment_count: None,
@@ -257,6 +263,32 @@ fn urlencode(s: &str) -> String {
     }
   }
   encoded
+}
+
+/// 代理 URL → 任务列表展示的「线路」文案（脱敏：去掉 user:pass@ 凭据段）。
+/// socks5://127.0.0.1:xxxxx（vless/trojan 侧车）→ 「socks5 经本机侧车转发」
+/// http://1.2.3.4:8080 → 「http://1.2.3.4:8080」；None → 「直连（未使用代理）」
+fn proxy_url_to_route_display(url: Option<&str>) -> String {
+  let Some(u) = url else {
+    return "直连（未使用代理）".to_string();
+  };
+  // 去掉 scheme:// 之后的 user:pass@ 凭据段：只在最后一个 @ 前截掉
+  let sanitized = match u.find("://") {
+    Some(idx) => {
+      let (scheme, rest) = u.split_at(idx + 3);
+      match rest.rfind('@') {
+        Some(at) => format!("{}{}", scheme, &rest[at + 1..]),
+        None => u.to_string(),
+      }
+    }
+    None => u.to_string(),
+  };
+  // 本机侧车（127.0.0.1 带随机端口）→ 语义化描述，不看具体端口
+  if sanitized.contains("127.0.0.1:") || sanitized.contains("localhost:") {
+    let scheme = sanitized.split("://").next().unwrap_or(sanitized.as_str());
+    return format!("{scheme} 经本机侧车转发");
+  }
+  sanitized
 }
 
 /// 嗅探来源窗口 profile 的归属账号 id（profile 名 `_账号id` 后缀，>0 才算）。
@@ -1093,6 +1125,14 @@ impl VideoDownloader {
     }
   }
 
+  /// 设置实际走的线路描述（任务列表展示，随任务持久化，完成后仍可查看）
+  async fn set_task_proxy_route(&self, task_id: &str, text: String) {
+    let mut inner = self.inner.lock().await;
+    if let Some(task) = inner.tasks.get_mut(task_id) {
+      task.proxy_route = Some(text);
+    }
+  }
+
   /// 标记任务来源（局域网下载站用）：add_task 后由 LAN 服务调用，"lan" =
   /// 局域网网页提交。标记随任务持久化，重启不丢。
   pub async fn set_task_source(&self, task_id: &str, source: &str) {
@@ -1498,7 +1538,6 @@ impl VideoDownloader {
         }
       }
 
-
       // ===== 任务失败汇总（2026-12-12）：整条链路收口 =====
       // 各环节的 ✗ 记录散在日志各处，这里把「重试了几轮、每轮错在哪、
       // Cookie 提取结果」汇总成一段，失败排查时看结尾即可，不用全文翻找。
@@ -1764,7 +1803,14 @@ async fn run_single_download<R: Runtime>(
   attempt: u32,
 ) -> Result<(), String> {
   run_single_download_inner(
-    yt_dlp, task_id, url, settings, dl, app, force_refresh_cookie, attempt,
+    yt_dlp,
+    task_id,
+    url,
+    settings,
+    dl,
+    app,
+    force_refresh_cookie,
+    attempt,
   )
   .await
 }
@@ -2041,6 +2087,23 @@ async fn run_single_download_inner<R: Runtime>(
   if let Some(proxy_url) = effective_proxy.clone() {
     args.push("--proxy".to_string());
     args.push(proxy_url);
+  }
+
+  // 任务线路（非跟随模式）：显式选代理=脱敏后的代理地址；直连=直连
+  if !is_follow_mode {
+    let route = match &effective_proxy {
+      Some(url) => proxy_url_to_route_display(Some(url.as_str())),
+      None => proxy_url_to_route_display(None), // 显式直连 / 本地代理失效回落
+    };
+    dl.set_task_proxy_route(task_id, route.clone()).await;
+    let _ = app.emit(
+      "video-download:status",
+      &serde_json::json!({
+        "taskId": task_id,
+        "status": "downloading",
+        "proxyRoute": route
+      }),
+    );
   }
 
   // 代理信息 + 完整命令 写入日志
@@ -2333,6 +2396,15 @@ async fn run_single_download_inner<R: Runtime>(
     let follow_proxy = effective_proxy_url(settings, follow_aid).await;
     match follow_proxy {
       Some(proxy_url) => {
+        // 任务线路（跟随模式且成功解析到代理）：标注跟随的账号 + 脱敏地址。
+        // 必须在 args.push(proxy_url) 之前计算（proxy_url 随后被 move 进 args）
+        let account_route = match follow_aid {
+          Some(aid) => format!(
+            "跟随账号 {aid} 节点：{}",
+            proxy_url_to_route_display(Some(proxy_url.as_str()))
+          ),
+          None => proxy_url_to_route_display(Some(proxy_url.as_str())),
+        };
         args.push("--proxy".to_string());
         let line = format!("代理（跟随实际 Cookie 源账号）: {}\n", proxy_url);
         let _ = std::fs::OpenOptions::new()
@@ -2344,6 +2416,16 @@ async fn run_single_download_inner<R: Runtime>(
             f.write_all(line.as_bytes())
           });
         args.push(proxy_url);
+        dl.set_task_proxy_route(task_id, account_route.clone())
+          .await;
+        let _ = app.emit(
+          "video-download:status",
+          &serde_json::json!({
+            "taskId": task_id,
+            "status": "downloading",
+            "proxyRoute": account_route
+          }),
+        );
       }
       None => {
         let line = "代理（跟随模式）: Cookie 提供账号节点不可用/转代理失败 → 直连\n".to_string();
@@ -2355,6 +2437,17 @@ async fn run_single_download_inner<R: Runtime>(
             use std::io::Write;
             f.write_all(line.as_bytes())
           });
+        // 任务线路（跟随模式但无可跟随节点）→ 直连
+        let direct_route = proxy_url_to_route_display(None);
+        dl.set_task_proxy_route(task_id, direct_route.clone()).await;
+        let _ = app.emit(
+          "video-download:status",
+          &serde_json::json!({
+            "taskId": task_id,
+            "status": "downloading",
+            "proxyRoute": direct_route
+          }),
+        );
       }
     }
   }
@@ -4543,10 +4636,7 @@ async fn export_vps_cookies_to_file<R: Runtime>(
             }
           }
           Err(e) => {
-            log_task(&format!(
-              "嗅探来源窗口「{}」CDP 导出失败: {e}",
-              sp.name
-            ));
+            log_task(&format!("嗅探来源窗口「{}」CDP 导出失败: {e}", sp.name));
           }
         }
       } else {
@@ -4689,7 +4779,10 @@ async fn export_vps_cookies_to_file<R: Runtime>(
       "没有视频嗅探账号能提供目标平台登录 Cookie（各账号本地库均无有效登录态）：请在目标平台已登录的窗口里点嗅探「下载」按钮发起下载".to_string(),
     );
   }
-  Err("嗅探来源窗口 Cookie 提取失败：请确认该窗口已登录目标平台且浏览器正在运行，再重新发起下载".to_string())
+  Err(
+    "嗅探来源窗口 Cookie 提取失败：请确认该窗口已登录目标平台且浏览器正在运行，再重新发起下载"
+      .to_string(),
+  )
 }
 
 /// 把 CDP 导出的 cookie JSON 数组转成 Netscape cookies.txt 格式
