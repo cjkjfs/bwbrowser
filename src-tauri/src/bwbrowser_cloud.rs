@@ -7888,15 +7888,8 @@ async fn watch_account_browser_close(
                   && cookie_json.trim() != "{}"
                   && cookie_json.trim() != "null" =>
               {
-                match sync_cookies_to_cloud(
-                  &app_handle,
-                  account_id,
-                  &cookie_json,
-                  "",
-                  true,
-                  false,
-                )
-                .await
+                match sync_cookies_to_cloud(&app_handle, account_id, &cookie_json, "", true, false)
+                  .await
                 {
                   Ok((uploaded, local_total, cloud_total)) => {
                     if uploaded {

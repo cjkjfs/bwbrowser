@@ -52,6 +52,11 @@ pub const AI_AGENT_CRON_API_URL: &str =
 pub const PLATFORM_CONFIG_API_URL: &str =
   concat!("https://", cloud_host!(), "/tk/api_get_platform_config.php");
 
+/// 视频下载工具镜像（yt-dlp / ffmpeg 归档 / quickjs，nginx 静态托管在
+/// dl/tools/）。GitHub releases 从国内直连极慢，初次装工具/缺组件时优先走
+/// 这里（自家服务器直连秒级），失败再回退官方源。
+pub const SERVER_TOOLS_BASE_URL: &str = concat!("https://", cloud_host!(), "/dl/tools/");
+
 /// 短信验证码 API（按手机号取最新短信验证码，自动填表 phone/sms 步骤用）
 pub const SMS_CODE_API_URL: &str = concat!("https://", cloud_host!(), "/tk/api_phone_sms.php");
 

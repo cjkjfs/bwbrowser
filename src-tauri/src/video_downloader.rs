@@ -1247,7 +1247,13 @@ impl VideoDownloader {
   /// 每日 yt-dlp 升级检测：在真正启动下载任务（try_start_next）时触发。
   /// 触发条件 = 今天还没检测过（本地日期去重）。此刻 exe 尚未被下载进程
   /// 占用，Windows 上才能成功替换二进制。检测失败只记日志，不阻塞本次下载。
-  async fn daily_update_check_if_needed<R: Runtime>(&self, app: &tauri::AppHandle<R>) {
+  /// `account_hint` = 即将启动任务的嗅探窗口归属账号：更新流量（GitHub）跟随
+  /// 该账号的后台节点（2026-12-15 用户拍板），无节点/无账号上下文则直连。
+  async fn daily_update_check_if_needed<R: Runtime>(
+    &self,
+    app: &tauri::AppHandle<R>,
+    account_hint: Option<i64>,
+  ) {
     let today = local_today();
 
     // 快速路径：今天已检测过（无锁读，几乎零开销）
@@ -1287,6 +1293,29 @@ impl VideoDownloader {
       .arg("-U")
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped());
+    // GitHub 从国内直连极慢：触发任务归属账号有后台节点 → -U 走该节点；
+    // 无节点 / 手填任务无账号上下文 → 直连（保持旧行为）
+    match account_hint {
+      Some(aid) => match cookie_account_proxy_url(aid).await {
+        Some(purl) => {
+          log::info!(
+            "[video_download] 每日检测: yt-dlp -U 走账号 {} 节点 {}",
+            aid,
+            purl
+          );
+          tcmd.arg("--proxy").arg(&purl);
+        }
+        None => {
+          log::info!(
+            "[video_download] 每日检测: 账号 {} 无后台节点，yt-dlp -U 直连",
+            aid
+          );
+        }
+      },
+      None => {
+        log::info!("[video_download] 每日检测: 无账号上下文（手填任务），yt-dlp -U 直连");
+      }
+    }
     #[cfg(target_os = "windows")]
     {
       tcmd.creation_flags(0x08000000);
@@ -1331,8 +1360,17 @@ impl VideoDownloader {
 
   pub async fn try_start_next<R: Runtime>(&self, app: &tauri::AppHandle<R>) {
     // 每天第一次真正启动下载时，自动检测 yt-dlp 升级（内部自带当日去重，
-    // 已检测过时几乎零开销直接返回）
-    self.daily_update_check_if_needed(app).await;
+    // 已检测过时几乎零开销直接返回）。账号上下文 = 即将启动任务的嗅探窗口
+    // 归属账号：更新流量（GitHub）跟随该账号的后台节点，无节点直连。
+    let account_hint = {
+      let inner = self.inner.lock().await;
+      inner
+        .tasks
+        .values()
+        .find(|t| t.status == DownloadStatus::Waiting)
+        .and_then(|t| sniffer_window_account_id(t.sniffer_profile_id.as_deref()))
+    };
+    self.daily_update_check_if_needed(app, account_hint).await;
 
     let (yt_dlp, settings, task_id, task_url) = {
       let mut inner = self.inner.lock().await;
@@ -6101,6 +6139,41 @@ pub async fn check_tools() -> ToolStatus {
   })
 }
 
+/// 工具下载：优先自家服务器镜像（SERVER_TOOLS_BASE_URL，国内直连快），
+/// 失败回退官方源（GitHub）。官方源下载时若带代理提示（触发任务账号的
+/// 节点，2026-12-15 用户拍板）则走代理，无提示则直连。
+async fn download_tool_file<R: Runtime>(
+  server_url: Option<&str>,
+  fallback_url: &str,
+  target: &std::path::Path,
+  app: &tauri::AppHandle<R>,
+  tool_name: &str,
+  proxy_hint: Option<String>,
+) -> Result<(), String> {
+  if let Some(surl) = server_url {
+    match download_file_with_progress(surl, target, app, tool_name, None).await {
+      Ok(()) => {
+        log::info!(
+          "[video_download] {} 已从服务器镜像下载: {}",
+          tool_name,
+          surl
+        );
+        return Ok(());
+      }
+      Err(e) => {
+        log::warn!(
+          "[video_download] {} 服务器镜像下载失败（{}），回退官方源: {}",
+          tool_name,
+          e,
+          fallback_url
+        );
+        let _ = std::fs::remove_file(target);
+      }
+    }
+  }
+  download_file_with_progress(fallback_url, target, app, tool_name, proxy_hint.as_deref()).await
+}
+
 /// 运行工具获取版本输出（带 5 秒超时，避免卡住下载流程）
 fn get_tool_version(path: &std::path::Path, arg: &str) -> Result<String, String> {
   let path = path.to_path_buf();
@@ -6179,9 +6252,18 @@ async fn download_yt_dlp_inner<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<
 
   let target = dir.join(yt_dlp_filename());
   let url = yt_dlp_download_url();
+  // 服务器镜像：yt-dlp.exe 已托管；其他平台文件未上传，None 直接走官方源
+  #[cfg(target_os = "windows")]
+  let server_url = Some(format!(
+    "{}/{}",
+    crate::cloud_domain::SERVER_TOOLS_BASE_URL,
+    yt_dlp_filename()
+  ));
+  #[cfg(not(target_os = "windows"))]
+  let server_url: Option<String> = None;
 
   log::info!("[video_download] 下载 yt-dlp...");
-  download_file_with_progress(url, &target, app, "yt-dlp").await?;
+  download_tool_file(server_url.as_deref(), url, &target, app, "yt-dlp", None).await?;
 
   // macOS/Linux 上需要加执行权限
   #[cfg(not(target_os = "windows"))]
@@ -6293,9 +6375,19 @@ async fn ensure_quickjs_inner<R: Runtime>(
 ) -> Option<(String, PathBuf)> {
   let url = quickjs_download_url();
   let target = qjs_path.to_path_buf();
+  // 服务器镜像：qjs-windows-x86_64.exe 已托管；其他平台未上传走官方源
+  #[cfg(target_os = "windows")]
+  let server_url = Some(format!(
+    "{}/qjs-windows-x86_64.exe",
+    crate::cloud_domain::SERVER_TOOLS_BASE_URL
+  ));
+  #[cfg(not(target_os = "windows"))]
+  let server_url: Option<String> = None;
   log::info!("[video_download] 下载 QuickJS（yt-dlp n-challenge JS 运行时，约 2MB）...");
   // quickjs-ng 的 release 资产是原生二进制本体（非压缩包），直接下载落位
-  if let Err(e) = download_file_with_progress(url, &target, app, "quickjs").await {
+  if let Err(e) =
+    download_tool_file(server_url.as_deref(), url, &target, app, "quickjs", None).await
+  {
     log::warn!(
       "[video_download] QuickJS 下载失败（{e}），本次跳过（n-challenge 将无法求解，YouTube 可能只返回图片格式）"
     );
@@ -6344,8 +6436,25 @@ async fn download_ffmpeg_inner<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<
   #[cfg(not(target_os = "linux"))]
   let archive_path = dir.join("ffmpeg.zip");
 
+  // 服务器镜像：Windows 的 BtbN 归档已托管（与 GitHub 同名）；其他平台走官方源
+  #[cfg(target_os = "windows")]
+  let server_url = Some(format!(
+    "{}/ffmpeg-master-latest-win64-gpl.zip",
+    crate::cloud_domain::SERVER_TOOLS_BASE_URL
+  ));
+  #[cfg(not(target_os = "windows"))]
+  let server_url: Option<String> = None;
+
   log::info!("[video_download] 下载 ffmpeg...");
-  download_file_with_progress(url, &archive_path, app, "ffmpeg").await?;
+  download_tool_file(
+    server_url.as_deref(),
+    url,
+    &archive_path,
+    app,
+    "ffmpeg",
+    None,
+  )
+  .await?;
 
   // 解压
   log::info!("[video_download] 解压 ffmpeg...");
@@ -6375,6 +6484,7 @@ async fn download_ffmpeg_inner<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<
       &ffprobe_archive,
       app,
       "ffprobe",
+      None,
     )
     .await?;
     extractor
@@ -6485,14 +6595,20 @@ async fn download_ffmpeg_inner<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<
   Ok(())
 }
 
-/// 带进度的文件下载
+/// 带进度的文件下载。`proxy_url` = Some 时走该代理（socks5://...），官方源
+///（GitHub）下载跟随账号节点用；自家服务器镜像国内直连更快，传 None。
 async fn download_file_with_progress<R: Runtime>(
   url: &str,
   target: &std::path::Path,
   app: &tauri::AppHandle<R>,
   tool_name: &str,
+  proxy_url: Option<&str>,
 ) -> Result<(), String> {
-  let client = reqwest::Client::builder()
+  let mut builder = reqwest::Client::builder();
+  if let Some(p) = proxy_url {
+    builder = builder.proxy(reqwest::Proxy::all(p).map_err(|e| format!("代理配置失败: {}", e))?);
+  }
+  let client = builder
     .build()
     .map_err(|e| format!("创建客户端失败: {}", e))?;
 
@@ -6502,6 +6618,19 @@ async fn download_file_with_progress<R: Runtime>(
     .await
     .map_err(|e| format!("下载失败: {}", e))?;
 
+  // 非 2xx 一律失败（404/5xx 的 HTML 错误页绝不能落盘当成二进制——2026-12-15
+  // 实测镜像文件名对不上时 404 页被存成 qjs.exe，138 字节垃圾导致 n-challenge 挂）
+  let status = resp.status();
+  if !status.is_success() {
+    return Err(format!("HTTP {}: {}", status.as_u16(), url));
+  }
+  // 服务器返回的错误页有时也带 200（反代层），再按内容类型和大小兜底拦一道
+  if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
+    let ct = ct.to_str().unwrap_or("").to_lowercase();
+    if ct.contains("text/html") {
+      return Err(format!("下载到 HTML 错误页（疑似反代拦截）: {}", url));
+    }
+  }
   let total_size = resp.content_length().unwrap_or(0);
   let mut downloaded: u64 = 0;
 
@@ -6633,14 +6762,31 @@ pub async fn video_download_update_tool<R: Runtime>(
     }
   }
 
-  // 文件不存在或自更新失败，从 GitHub 下载
+  // 文件不存在或自更新失败：优先服务器镜像（国内直连快），失败再走 GitHub。
+  // 无账号上下文（前端手动触发），两段都直连。
   let _ = app.emit(
     "video-download:tool-update-status",
-    serde_json::json!({ "status": "downloading", "message": "正在从 GitHub 下载 yt-dlp..." }),
+    serde_json::json!({ "status": "downloading", "message": "正在下载 yt-dlp（优先服务器镜像）..." }),
   );
 
   let url = yt_dlp_download_url();
-  download_file_with_progress(url, &yt_dlp_path, &app, "yt-dlp").await?;
+  #[cfg(target_os = "windows")]
+  let server_url = Some(format!(
+    "{}/{}",
+    crate::cloud_domain::SERVER_TOOLS_BASE_URL,
+    yt_dlp_filename()
+  ));
+  #[cfg(not(target_os = "windows"))]
+  let server_url: Option<String> = None;
+  download_tool_file(
+    server_url.as_deref(),
+    url,
+    &yt_dlp_path,
+    &app,
+    "yt-dlp",
+    None,
+  )
+  .await?;
 
   // macOS/Linux 上需要加执行权限
   #[cfg(not(target_os = "windows"))]
