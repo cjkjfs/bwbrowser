@@ -81,6 +81,7 @@ session-recover.yaml
 
 # Large binary archives
 wayfern-*.zip
+ffmpeg-*.zip
 *.dmg
 *.exe
 *.msi
