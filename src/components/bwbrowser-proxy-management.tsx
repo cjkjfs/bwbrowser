@@ -33,6 +33,7 @@ import {
   LuZap,
 } from "react-icons/lu";
 import { LoadingButton } from "@/components/loading-button";
+import { ProxyTrashDialog } from "@/components/proxy-trash-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -548,6 +549,9 @@ export function BwbrowserProxyManagementDialog({
   const [editingProxy, setEditingProxy] = useState<BwbrowserProxy | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<BwbrowserProxy | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // 回收站（共用组件 ProxyTrashDialog 自包含，这里只管开关）
+  const [trashOpen, setTrashOpen] = useState(false);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchText, setBatchText] = useState("");
   const [isBatchImporting, setIsBatchImporting] = useState(false);
@@ -680,7 +684,9 @@ export function BwbrowserProxyManagementDialog({
     setIsDeleting(true);
     try {
       await deleteProxy(numId);
-      showSuccessToast("代理已删除");
+      showSuccessToast("已移入回收站", {
+        description: "可在回收站中恢复或彻底删除",
+      });
       setDeleteTarget(null);
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -693,6 +699,12 @@ export function BwbrowserProxyManagementDialog({
       setIsDeleting(false);
     }
   };
+
+  // === 回收站操作（共用组件 ProxyTrashDialog 承担全部逻辑） ===
+
+  const handleOpenTrash = useCallback(() => {
+    setTrashOpen(true);
+  }, []);
 
   const handleImport = () => {
     showErrorToast("功能开发中", { description: "导入功能即将上线，敬请期待" });
@@ -1114,6 +1126,16 @@ export function BwbrowserProxyManagementDialog({
             <LuDownload className="h-3.5 w-3.5" />
             导出
           </button>
+          {/* 回收站 */}
+          <button
+            type="button"
+            onClick={() => void handleOpenTrash()}
+            className="flex h-8 items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 text-xs font-medium text-amber-600 transition-colors hover:border-amber-500/50 hover:bg-amber-500/10 dark:text-amber-400"
+            title="回收站：恢复或彻底删除"
+          >
+            <LuTrash2 className="h-3.5 w-3.5" />
+            回收站
+          </button>
           {/* 创建 - 主按钮 */}
           <button
             type="button"
@@ -1433,6 +1455,14 @@ export function BwbrowserProxyManagementDialog({
         </DialogContent>
       </Dialog>
 
+      {/* ========== 回收站（共用组件） ========== */}
+      <ProxyTrashDialog
+        open={trashOpen}
+        onOpenChange={setTrashOpen}
+        companyId={selectedCompanyId}
+        onRestored={() => void refresh()}
+      />
+
       {/* ========== 删除确认对话框 ========== */}
       <Dialog
         open={deleteTarget !== null}
@@ -1440,9 +1470,10 @@ export function BwbrowserProxyManagementDialog({
       >
         <DialogContent className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>确认删除代理</DialogTitle>
+            <DialogTitle>删除代理</DialogTitle>
             <DialogDescription>
-              确定要删除代理「{deleteTarget?.name}」吗？此操作不可撤销。
+              确定要删除代理「{deleteTarget?.name}
+              」吗？将移入回收站，可在回收站中恢复或彻底删除。
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

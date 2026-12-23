@@ -60,6 +60,12 @@ pub struct DownloadTask {
   /// 「直连（未使用代理）」。等待中/未解析到任务为 None。
   #[serde(default)]
   pub proxy_route: Option<String>,
+  /// Cookie 提取失败时的操作建议（任务失败红字下方独立展示，2026-12-16
+  /// 三层兜底方案）：如「请在窗口「xx」里登录 YouTube 后重新点下载」
+  /// 「请在 A窗口、B窗口 登录 YouTube…」。任务最终下载成功时清空
+  /// （裸跑成功的公开视频不需要建议）。
+  #[serde(default)]
+  pub advice: Option<String>,
   /// 下载时的播放量（yt-dlp view_count；平台不提供或解析失败为 None）
   #[serde(default)]
   pub view_count: Option<u64>,
@@ -112,6 +118,7 @@ impl DownloadTask {
       thumbnail: None,
       cookie_source: None,
       proxy_route: None,
+      advice: None,
       view_count: None,
       like_count: None,
       comment_count: None,
@@ -128,6 +135,11 @@ pub struct DownloadSettings {
   pub download_dir: String,
   pub max_concurrent: u32, // 0 = 无限制
   pub max_height: u32,     // 0 = 最高
+  /// 失败重试次数（2026-12-16 用户要求可配，默认 2）：任务失败后再重试几次，
+  /// 总尝试次数 = 1 + 该值。YouTube 的播放器策略阶梯（mweb/web_embedded/tv…）
+  /// 按 attempt 序号取用，次数少了只是少试几个策略。
+  #[serde(default = "default_max_retries")]
+  pub max_retries: u32,
   pub auto_paste_download: bool,
   pub cookie_from_browser: bool,
   // VPS 登录 profile 的 Cookie 取不到时，回退到系统浏览器（Chrome/Edge/Firefox）提取
@@ -172,6 +184,10 @@ fn default_lan_server_port() -> u16 {
   10130
 }
 
+fn default_max_retries() -> u32 {
+  2
+}
+
 fn default_true() -> bool {
   true
 }
@@ -192,6 +208,7 @@ impl Default for DownloadSettings {
       download_dir: default_download_dir().to_string_lossy().to_string(),
       max_concurrent: 10,
       max_height: 0,
+      max_retries: 2,
       auto_paste_download: false,
       cookie_from_browser: true,
       cookie_from_system_browser: true,
@@ -1133,6 +1150,15 @@ impl VideoDownloader {
     }
   }
 
+  /// 设置 Cookie 提取失败的操作建议（任务失败红字下方独立展示）。同一任务
+  /// 重试时会被新一轮提取覆盖更新。
+  async fn set_task_advice(&self, task_id: &str, text: String) {
+    let mut inner = self.inner.lock().await;
+    if let Some(task) = inner.tasks.get_mut(task_id) {
+      task.advice = Some(text);
+    }
+  }
+
   /// 标记任务来源（局域网下载站用）：add_task 后由 LAN 服务调用，"lan" =
   /// 局域网网页提交。标记随任务持久化，重启不丢。
   pub async fn set_task_source(&self, task_id: &str, source: &str) {
@@ -1200,6 +1226,8 @@ impl VideoDownloader {
         task.status = DownloadStatus::Completed;
         task.progress = 100.0;
         task.finished_at = Some(now_secs());
+        // 提取失败后裸跑成功的任务：操作建议已无意义，清掉避免误导
+        task.advice = None;
       }
     }
     self.save_to_disk().await;
@@ -1446,7 +1474,10 @@ impl VideoDownloader {
 
     tauri::async_runtime::spawn(async move {
       let is_youtube = task_url.contains("youtube.com") || task_url.contains("youtu.be");
-      let max_attempts = if is_youtube { 6u32 } else { 3u32 };
+      // 失败重试次数走设置（2026-12-16 用户要求，默认 2）：总尝试 = 1 + 重试次数。
+      // YouTube 策略阶梯（mweb/web_embedded/tv/web+mweb/web）按 attempt 序号取用，
+      // 次数少了只是少试几个策略；旧逻辑 YouTube 6 次/其他 3 次写死，已废弃。
+      let max_attempts = settings.max_retries.saturating_add(1).max(1);
       let mut last_error: Option<String> = None;
       let mut cookie_refreshed = false;
       // 任务日志路径：Cookie 提取各环节记录直接落盘到 download_<task>.log，
@@ -2302,6 +2333,7 @@ async fn run_single_download_inner<R: Runtime>(
       Some(url),
       Some(&log_path),
       sniffer_profile_id.as_deref(),
+      Some(task_id),
     )
     .await
     {
@@ -3508,7 +3540,7 @@ pub async fn download_audio_for_asr<R: Runtime>(
 
   // Cookie：沿用「视频下载」的浏览器 Cookie 提取逻辑（抖音/YouTube 等需要）
   if settings.cookie_from_browser && !is_tiktok {
-    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None).await {
+    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None, None).await {
       Ok(outcome) => {
         cookie_provider = outcome.provider;
         common.push("--cookies".to_string());
@@ -3700,7 +3732,7 @@ pub async fn fetch_native_subtitles<R: Runtime>(
   // Cookie：登录墙/年龄限制/会员视频的字幕也需要登录态，与「视频下载」同一套提取逻辑
   let is_tiktok = lower.contains("tiktok.com");
   if settings.cookie_from_browser && !is_tiktok {
-    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None).await {
+    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None, None).await {
       Ok(outcome) => {
         cookie_provider = outcome.provider;
         args.push("--cookies".to_string());
@@ -3822,7 +3854,7 @@ pub async fn fetch_video_meta<R: Runtime>(
     args.push("Referer:https://www.youtube.com/".to_string());
   }
   if settings.cookie_from_browser && !is_tiktok {
-    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None).await {
+    match export_vps_cookies_to_file(true, dl, app, Some(url), None, None, None).await {
       Ok(outcome) => {
         cookie_provider = outcome.provider;
         args.push("--cookies".to_string());
@@ -4497,6 +4529,241 @@ async fn account_has_proxy_node(account_id: i64) -> bool {
   }
 }
 
+/// 当前登录用户名下的云端账号 id 集合（归属隔离，2026-12-15 用户拍板
+/// 「按归属隔离，自己用自己的」）。服务端按 owner_id=当前用户 过滤，管理员
+/// 传自己的 uid 也拿不到全公司账号，因此这台机器上其它归属人的 profile 不会
+/// 被手填/批量候选池拿来提取 Cookie（12-14 精简 Cookie 链后，本地 profile
+/// 遍历事实上又形成了一种共享池，这里补上归属边界）。
+/// 60 秒缓存：一次下载任务的重试轮次（YouTube 最多 6 轮）不必反复拉列表，
+/// 也不至于账号归属变动后长期不生效。
+type OwnedAccountIdsCache =
+  std::sync::Mutex<Option<(std::time::Instant, std::collections::HashSet<i64>)>>;
+static OWNED_ACCOUNT_IDS_CACHE: once_cell::sync::Lazy<OwnedAccountIdsCache> =
+  once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+const OWNED_ACCOUNT_IDS_TTL_SECS: u64 = 60;
+
+async fn owned_account_ids() -> Option<std::collections::HashSet<i64>> {
+  if let Ok(g) = OWNED_ACCOUNT_IDS_CACHE.lock() {
+    if let Some((t, ids)) = g.as_ref() {
+      if t.elapsed().as_secs() < OWNED_ACCOUNT_IDS_TTL_SECS {
+        return Some(ids.clone());
+      }
+    }
+  }
+  let uid = crate::bwbrowser_cloud::BWBROWSER_AUTH.get_user_id()?;
+  if uid <= 0 {
+    return None;
+  }
+  // 服务端 page_size 硬上限 200，按页拉全，避免账号多的时候漏掉后半段。
+  const PAGE_SIZE: i32 = 200;
+  let mut set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+  for page in 1..=50 {
+    let resp = crate::bwbrowser_cloud::BWBROWSER_AUTH
+      .list_cloud_accounts(
+        page, PAGE_SIZE, None, None, Some(uid), None, None, None, None, None,
+      )
+      .await
+      .ok()?;
+    let accounts = resp.accounts.unwrap_or_default();
+    let got = accounts.len();
+    for a in accounts {
+      // 「自己用自己的」（2026-12-16 收窄）：只收主归属=我的账号。
+      // 服务端按 owner_id 过滤后还会做主/子账号家族展开——名下母账号的
+      // 子账号即使归属别人也会被附加进返回（2026-12-16 实测：bjz 名下
+      // 1769 的子账号 1416 归属 dhq，混进候选池被提取 Cookie）。家族
+      // 附加行带的是真实 owner_id，在这里精确收窄。
+      if a.id > 0 && a.owner_id == Some(uid) {
+        set.insert(a.id);
+      }
+    }
+    if got < PAGE_SIZE as usize {
+      break;
+    }
+  }
+  if let Ok(mut g) = OWNED_ACCOUNT_IDS_CACHE.lock() {
+    *g = Some((std::time::Instant::now(), set.clone()));
+  }
+  Some(set)
+}
+
+/// 从 profile 名后缀解析云端账号 id（`xxx_<账号id>`）；本地自建 profile 返回 None。
+fn profile_account_id(profile_name: &str) -> Option<i64> {
+  profile_name
+    .rsplit_once('_')
+    .and_then(|(_, sfx)| sfx.parse::<i64>().ok())
+    .filter(|id| *id > 0)
+}
+
+/// 平台显示名（任务操作建议文案用）
+fn platform_display_name(platform_tag: &str) -> &'static str {
+  match platform_tag {
+    "douyin" => "抖音",
+    "tiktok" => "TikTok",
+    "bilibili" => "B站",
+    _ => "YouTube",
+  }
+}
+
+/// 保底登录窗口的平台起始页：下载哪个平台就开哪个站，员工点登录即可
+fn login_helper_start_url(platform_tag: &str) -> &'static str {
+  match platform_tag {
+    "douyin" => "https://www.douyin.com",
+    "tiktok" => "https://www.tiktok.com",
+    "bilibili" => "https://www.bilibili.com",
+    _ => "https://www.youtube.com",
+  }
+}
+
+/// 保底登录窗口（2026-12-16 三层兜底第 3 层，用户拍板「全部自动弹」）：
+/// 固定名本地 profile，不绑云端账号、不属于任何归属人——每台机器自己的，
+/// 不违反归属隔离。名字无 _账号id 后缀 → 嗅探扩展默认注入
+/// （is_profile_sniffer_allowed 对本地 profile 放行）、手填候选池放行
+/// （profile_account_id 返回 None）：员工在里面对平台登录后，嗅探入口和
+/// 手填兜底两条路都能用它的登录态。直连起步（用户拍板），YouTube 直连
+/// 下载仍可能遇人机验证，节点方案后续再议。
+static LAST_LOGIN_WINDOW_LAUNCH: once_cell::sync::Lazy<
+  std::sync::Mutex<Option<std::time::Instant>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+const LOGIN_WINDOW_DEDUPE_SECS: u64 = 300;
+const LOGIN_HELPER_PROFILE_NAME: &str = "下载登录助手";
+
+/// 自动弹出保底登录窗口（5 分钟去重：批量任务一次失败一排，不能连弹）。
+/// 创建失败/内核未下载时静默降级为 false（任务建议文案仍然保留）。
+/// 注意：create_profile_with_group / launch_browser_profile_impl 都吃具体
+/// 类型 AppHandle（非泛型），所以这里从 ai_agent::APP_HANDLE 全局拿句柄，
+/// 不经 export 泛型参数转发。
+async fn open_login_helper_window(
+  platform_tag: &str,
+  task_id: Option<&str>,
+  log_task: &impl Fn(&str),
+) -> bool {
+  {
+    let mut last = match LAST_LOGIN_WINDOW_LAUNCH.lock() {
+      Ok(g) => g,
+      Err(_) => return false,
+    };
+    if let Some(t) = last.as_ref() {
+      if t.elapsed().as_secs() < LOGIN_WINDOW_DEDUPE_SECS {
+        log_task("保底登录窗口刚弹过（5 分钟去重窗口内），本次跳过自动弹出");
+        return false;
+      }
+    }
+    *last = Some(std::time::Instant::now());
+  }
+
+  let app = match crate::ai_agent::APP_HANDLE.get() {
+    Some(a) => a,
+    None => {
+      log_task("保底登录窗口启动失败：应用句柄尚未初始化");
+      return false;
+    }
+  };
+
+  let pm = crate::profile::manager::ProfileManager::instance();
+  let profile = match pm.list_profiles() {
+    Ok(profiles) => profiles
+      .into_iter()
+      .find(|p| p.name == LOGIN_HELPER_PROFILE_NAME),
+    Err(_) => None,
+  };
+  let profile = match profile {
+    Some(p) => p,
+    None => {
+      // 首次：自动创建（wayfern 内核，取一个已下载的版本；无内核则降级）
+      let version = crate::downloaded_browsers_registry::get_downloaded_browser_versions(
+        "wayfern".to_string(),
+      )
+      .ok()
+      .and_then(|v| v.into_iter().next());
+      let Some(version) = version else {
+        log_task("保底登录窗口创建失败：没有已下载的浏览器内核");
+        return false;
+      };
+      match pm
+        .create_profile_with_group(
+          app,
+          LOGIN_HELPER_PROFILE_NAME,
+          "wayfern",
+          &version,
+          "stable",
+          None,
+          None,
+          None,
+          None,
+          false,
+          None,
+          None,
+        )
+        .await
+      {
+        Ok(p) => p,
+        Err(e) => {
+          log_task(&format!("保底登录窗口创建失败: {e}"));
+          return false;
+        }
+      }
+    }
+  };
+
+  // 登录窗口固定直连（2026-12-16 用户拍板「和其他无节点账号一样走直连」）：
+  // 11:40 版本曾自动往这个 profile 挂云端代理，坏节点会导致整窗断网
+  // （实测挂了 cloud_1289 后窗口显示「Connect to the internet」）。现在
+  // 任何残留代理统一清掉——这个 profile 是固定用途的直连窗口，不承载用户
+  // 手动代理配置；要代理登录请直接用账号窗口。
+  if profile
+    .proxy_id
+    .as_deref()
+    .map(|s| !s.trim().is_empty())
+    .unwrap_or(false)
+  {
+    log_task(&format!(
+      "清理登录窗口残留代理 {}（旧版自动挂载，坏节点会导致断网），固定直连",
+      profile.proxy_id.as_deref().unwrap_or("")
+    ));
+    let _ = pm
+      .update_profile_proxy(app.clone(), &profile.id.to_string(), None)
+      .await;
+  }
+
+  let start_url = login_helper_start_url(platform_tag);
+  // 开小窗（980x760）并自动避开主程序窗口，不全屏不遮挡（2026-12-16 用户要求）
+  // 硬件加速 Some(true)：登录页面渲染更流畅（WebGL 指纹后端不动，只加合成/光栅 GPU 开关）
+  let options = crate::browser_runner::LaunchOptions {
+    gate: crate::launch_gate::FingerprintGate::Advisory,
+    window_override: Some((980, 760)),
+    gpu_acceleration: Some(true),
+    ..Default::default()
+  };
+  match crate::browser_runner::launch_browser_profile_impl(
+    app.clone(),
+    profile,
+    Some(start_url.to_string()),
+    options,
+  )
+  .await
+  {
+    Ok(_) => {
+      log_task(&format!(
+        "已自动打开保底登录窗口「{LOGIN_HELPER_PROFILE_NAME}」（起始页 {start_url}），请在窗口里登录后重新发起下载"
+      ));
+      let _ = app.emit(
+        "video-download:login-window-opened",
+        &serde_json::json!({
+          "profileName": LOGIN_HELPER_PROFILE_NAME,
+          "startUrl": start_url,
+          "platform": platform_tag,
+          "taskId": task_id,
+        }),
+      );
+      true
+    }
+    Err(e) => {
+      log_task(&format!("保底登录窗口启动失败: {e}"));
+      false
+    }
+  }
+}
+
 // 近期被目标平台判定 Cookie 失效的账号（yt-dlp 报 cookies invalid / 人机验证
 // 后登记）：本地库里的 Cookie 可能已被浏览器轮换作废（yt-dlp 的警告原话
 // "no longer valid ... rotated in the browser"），同一轮重试继续用它只会死磕
@@ -4537,19 +4804,23 @@ fn profile_cookie_mtime(profile: &crate::profile::types::BrowserProfile) -> std:
   .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
-/// 嗅探来源窗口直取 Cookie（2026-12-14 精简后是**唯一** Cookie 来源）。
-/// 用户在某个窗口点嗅探「下载」按钮时，扩展分身随请求上报了该窗口的
-/// profile id——直接锁定这个窗口 CDP 实时导出。批量任务/手填入口没有窗口
-/// 身份，直接报错提示。旧「候选账号链 + 公司共享池」两级降级已整体移除
-/// （功能选择越多问题越多，用户拍板只保留这一条最短路径）。
+/// Cookie 提取（2026-12-14 精简后只认本地 profile，不再有云端快照/共享池）。
+/// ① 用户在某个窗口点嗅探「下载」按钮时，扩展分身随请求上报该窗口的
+/// profile id——锁定这个窗口 CDP 实时导出（窗口关了则读同账号本地库）。
+/// ② 批量/手填入口没有窗口身份，才降级遍历本机 profile：只取「归属当前
+/// 登录用户 + 开了视频嗅探」的账号（2026-12-15 归属隔离），逐个尝试直到
+/// platform_check 通过。旧「候选账号链 + 公司共享池」两级降级已整体移除。
 async fn export_vps_cookies_to_file<R: Runtime>(
   _force_refresh: bool,
   dl: &VideoDownloader,
-  _app: &tauri::AppHandle<R>,
+  _app: &tauri::AppHandle<R>, // 2026-12-14 Cookie 链精简后不再用 AppHandle，保留占位（按位置传参，调用点不受影响）
   download_url: Option<&str>,
   task_log_path: Option<&std::path::Path>,
   // 嗅探来源窗口的 profile id（Some = 用户点该窗口嗅探下载按钮）
   sniffer_profile_id: Option<&str>,
+  // 关联任务的 id（Some = 用户可见的下载任务）：失败操作建议写到任务上 +
+  // 保底登录窗口只对用户交互任务自动弹出；AI 洗稿等后台链路传 None。
+  task_id: Option<&str>,
 ) -> Result<CookieExportOutcome, String> {
   // 返回值：cookie 文件路径 + 窗口归属账号 id（从 profile 名后缀解析，供代理
   // 跟随使用，无法识别时 None）+ 来源描述。
@@ -4664,17 +4935,50 @@ async fn export_vps_cookies_to_file<R: Runtime>(
                   sp.name,
                   cookies.len()
                 ));
+                if let Some(tid) = task_id {
+                  dl.set_task_advice(
+                    tid,
+                    format!(
+                      "请在窗口「{}」里登录 {} 后重新点下载（此入口只使用你点的这个窗口的登录态，不会自动换号）",
+                      sp.name,
+                      platform_display_name(platform_tag)
+                    ),
+                  )
+                  .await;
+                }
               }
               Err(e) => {
                 log_task(&format!(
                   "嗅探来源窗口「{}」CDP cookie 解析失败: {e}",
                   sp.name
                 ));
+                if let Some(tid) = task_id {
+                  dl.set_task_advice(
+                    tid,
+                    format!(
+                      "请在窗口「{}」里登录 {} 后重新点下载（此入口只使用你点的这个窗口的登录态，不会自动换号）",
+                      sp.name,
+                      platform_display_name(platform_tag)
+                    ),
+                  )
+                  .await;
+                }
               }
             }
           }
           Err(e) => {
             log_task(&format!("嗅探来源窗口「{}」CDP 导出失败: {e}", sp.name));
+            if let Some(tid) = task_id {
+              dl.set_task_advice(
+                tid,
+                format!(
+                  "请确认窗口「{}」已打开并登录 {}，然后重新点下载（此入口只使用你点的这个窗口的登录态，不会自动换号）",
+                  sp.name,
+                  platform_display_name(platform_tag)
+                ),
+              )
+              .await;
+            }
           }
         }
       } else {
@@ -4704,8 +5008,33 @@ async fn export_vps_cookies_to_file<R: Runtime>(
                 });
               }
               log_task("本地 profile 读取的 Cookie 无目标平台登录态，视为提取失败");
+              if let Some(tid) = task_id {
+                dl.set_task_advice(
+                  tid,
+                  format!(
+                    "窗口「{}」已关闭且本地 Cookie 无 {} 登录态：请重新打开该窗口并登录 {} 后重新点下载",
+                    sp.name,
+                    platform_display_name(platform_tag),
+                    platform_display_name(platform_tag)
+                  ),
+                )
+                .await;
+              }
             }
-            Err(e) => log_task(&format!("本地 profile Cookie 读取失败: {e}")),
+            Err(e) => {
+              log_task(&format!("本地 profile Cookie 读取失败: {e}"));
+              if let Some(tid) = task_id {
+                dl.set_task_advice(
+                  tid,
+                  format!(
+                    "窗口「{}」已关闭且本地 Cookie 读取失败：请重新打开该窗口并登录 {} 后重新点下载",
+                    sp.name,
+                    platform_display_name(platform_tag)
+                  ),
+                )
+                .await;
+              }
+            }
           }
         } else {
           log_task("账号未开启视频嗅探，窗口未开时不读本地 Cookie");
@@ -4716,22 +5045,44 @@ async fn export_vps_cookies_to_file<R: Runtime>(
     }
   }
 
-  // 没有嗅探窗口身份（手填/批量入口）：从「开了视频嗅探的账号」本地 profile
-  // 读 Cookie（2026-12-14 21:26 用户拍板）。仅本地读取——无云端候选清单、
-  // 无服务端快照、无共享池；逐个尝试直到 platform_check 通过（拿到目标
-  // 平台登录态），全失败才报错走访客裸跑。
+  // 没有嗅探窗口身份（手填/批量入口）：从「开了视频嗅探、且归属当前登录
+  // 用户」的账号本地 profile 读 Cookie（2026-12-14 21:26 用户拍板，
+  // 2026-12-15 补归属隔离）。仅本地读取——无云端候选清单、无服务端快照、
+  // 无共享池；逐个尝试直到 platform_check 通过（拿到目标平台登录态），
+  // 全失败才报错走访客裸跑。
   if sniffer_profile_id
     .filter(|s| !s.trim().is_empty())
     .is_none()
   {
+    // 归属隔离（2026-12-15 用户拍板「按归属隔离，自己用自己的」）：候选池
+    // 只保留当前登录用户名下的云端账号 profile，管理员也不越界到全公司。
+    // 本地自建 profile（名字无 _账号id 后缀）不属于任何云端归属人，天然是
+    // 本机使用者自己的，照旧放行。拿不到归属集合（未登录/云端不可用）时不
+    // 放行任何云端账号，宁可让员工在已登录窗口点嗅探「下载」按钮，也不冒
+    // 越界用别人 Cookie 的风险。
+    let owned_ids = owned_account_ids().await;
+    match &owned_ids {
+      Some(s) => log_task(&format!(
+        "归属隔离：当前用户名下 {} 个云端账号参与 Cookie 候选",
+        s.len()
+      )),
+      None => log_task(
+        "归属隔离：未能获取当前用户账号归属（未登录/云端不可用），云端账号候选全部跳过；请在已登录的窗口里点嗅探「下载」按钮发起下载",
+      ),
+    }
     // 有后台节点的账号排前面：Cookie 与下载 IP 同源，避免直连 IP 触发
     // 人机验证（2026-12-14 21:32 实测：3873 Cookie 有效但无节点→直连→挂）
     let mut node_first: Vec<&crate::profile::types::BrowserProfile> = Vec::new();
     let mut node_less: Vec<&crate::profile::types::BrowserProfile> = Vec::new();
-    for p in profiles
-      .iter()
-      .filter(|p| crate::video_sniffer_settings::is_profile_sniffer_allowed(&p.name))
-    {
+    for p in profiles.iter().filter(|p| {
+      if !crate::video_sniffer_settings::is_profile_sniffer_allowed(&p.name) {
+        return false;
+      }
+      match profile_account_id(&p.name) {
+        Some(aid) => owned_ids.as_ref().is_some_and(|s| s.contains(&aid)),
+        None => true,
+      }
+    }) {
       let aid = p
         .name
         .rsplit_once('_')
@@ -4767,7 +5118,10 @@ async fn export_vps_cookies_to_file<R: Runtime>(
         None => true,
       }
     });
+    // 本次实际尝试过的窗口名（失败建议文案列出可登录的窗口清单）
+    let mut tried_names: Vec<String> = Vec::new();
     for sp in tryable.into_iter().chain(degraded) {
+      tried_names.push(sp.name.clone());
       let aid_for_log = sp
         .name
         .rsplit_once('_')
@@ -4813,8 +5167,53 @@ async fn export_vps_cookies_to_file<R: Runtime>(
         Err(e) => log_task(&format!("账号「{}」本地读取失败: {e}", sp.name)),
       }
     }
+    // 三层兜底（2026-12-16 用户拍板）第 2+3 层：候选全部失效时给出可登录
+    // 窗口名单 + 自动弹出保底登录窗口（仅用户交互任务）。
+    let platform_name = platform_display_name(platform_tag);
+    if let Some(tid) = task_id {
+      let advice = if tried_names.is_empty() {
+        if owned_ids.is_none() {
+          "未能获取你的账号归属（未登录云端/网络不可用）：请登录云端账号，或在一个已登录目标平台的窗口里点嗅探「下载」按钮发起下载".to_string()
+        } else {
+          format!(
+            "你没有可用的视频嗅探账号窗口：请在账号列表为账号开启视频嗅探，或在一个已登录 {platform_name} 的窗口里点嗅探「下载」按钮发起下载"
+          )
+        }
+      } else {
+        // 文案分场景（2026-12-16 用户反馈：没开嗅探时唯一候选是登录助手，
+        // 统一叫「视频嗅探账号」让人困惑）：登录助手单独措辞，嗅探账号照旧。
+        let helper_tried = tried_names
+          .iter()
+          .any(|n| n == LOGIN_HELPER_PROFILE_NAME);
+        let sniff: Vec<String> = tried_names
+          .iter()
+          .filter(|n| **n != LOGIN_HELPER_PROFILE_NAME)
+          .take(5)
+          .map(|n| format!("「{n}」窗口"))
+          .collect();
+        if helper_tried && sniff.is_empty() {
+          format!(
+            "还没有可用的登录态：请在「下载登录助手」窗口登录 {platform_name}，登录成功后点「重试」继续下载"
+          )
+        } else {
+          let mut listed = sniff.join("、");
+          if tried_names.len() > 5 {
+            listed += &format!(" 等{}个窗口", tried_names.len());
+          }
+          if helper_tried {
+            listed = format!("{listed}、「{LOGIN_HELPER_PROFILE_NAME}」窗口");
+          }
+          format!(
+            "这些账号窗口的登录态均已失效：请在 {listed} 登录 {platform_name}，至少有一个窗口登录成功才能正常下载"
+          )
+        }
+      };
+      dl.set_task_advice(tid, advice).await;
+      // 保底：自动弹出专用登录窗口（5 分钟去重在函数内），仅用户交互任务
+      open_login_helper_window(platform_tag, Some(tid), &log_task).await;
+    }
     return Err(
-      "没有视频嗅探账号能提供目标平台登录 Cookie（各账号本地库均无有效登录态）：请在目标平台已登录的窗口里点嗅探「下载」按钮发起下载".to_string(),
+      "没有归属你名下的账号能提供目标平台登录 Cookie（各账号本地库均无有效登录态，其它归属人的账号不会使用）：请在目标平台已登录的窗口里点嗅探「下载」按钮发起下载".to_string(),
     );
   }
   Err(
@@ -5523,6 +5922,33 @@ pub fn get_downloader() -> &'static Arc<VideoDownloader> {
 #[tauri::command]
 pub async fn video_download_list_tasks() -> Result<Vec<DownloadTask>, String> {
   Ok(get_downloader().list_tasks().await)
+}
+
+/// 用户点「知道了」关闭等待横幅后重置保底登录窗口的 5 分钟去重：
+/// 否则去重窗口内点「重试」不会再弹登录窗口（2026-12-16 用户反馈）。
+#[tauri::command]
+pub async fn video_download_reset_login_helper_dedupe() -> Result<(), String> {
+  if let Ok(mut last) = LAST_LOGIN_WINDOW_LAUNCH.lock() {
+    *last = None;
+  }
+  Ok(())
+}
+
+/// 手动打开「下载登录助手」窗口（下载页按钮兜底，2026-12-16）：当前用户
+/// 名下没有开启视频嗅探的账号时，点「下载登录助手」按钮直接拉起固定登录
+/// profile——和下载失败自动弹的是同一个窗口，在里面登录后重试即可。
+/// 手动点击绕过 5 分钟去重（先清零再弹，保证一定弹出）。
+#[tauri::command]
+pub async fn video_download_open_login_helper(
+  platform: Option<String>,
+) -> Result<bool, String> {
+  if let Ok(mut last) = LAST_LOGIN_WINDOW_LAUNCH.lock() {
+    *last = None;
+  }
+  let tag = platform.as_deref().unwrap_or("youtube");
+  // 手动路径没有任务日志文件，写 log::info（调试包可见），方便排查挂节点/断网问题
+  let logger = |msg: &str| log::info!("[登录助手] {msg}");
+  Ok(open_login_helper_window(tag, None, &logger).await)
 }
 
 #[tauri::command]

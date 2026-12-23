@@ -37,6 +37,7 @@ import {
   LuX,
 } from "react-icons/lu";
 import { ProxyFormDialog } from "@/components/proxy-form-dialog";
+import { ProxyTrashDialog } from "@/components/proxy-trash-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { confirmDialog } from "@/components/ui/confirm-dialog";
@@ -413,6 +414,7 @@ export function ProxyPickerDialog({
     >
   >(new Map());
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [trashDialogOpen, setTrashDialogOpen] = useState(false);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchText, setBatchText] = useState("");
   const [isBatchImporting, setIsBatchImporting] = useState(false);
@@ -965,6 +967,15 @@ export function ProxyPickerDialog({
             <Button
               variant="outline"
               size="sm"
+              className="h-8 gap-1 border-amber-500/30 bg-amber-500/5 text-xs text-amber-600 hover:bg-amber-500/10 dark:text-amber-400"
+              onClick={() => setTrashDialogOpen(true)}
+            >
+              <LuTrash2 className="h-3 w-3" />
+              回收站
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               className="h-8 gap-1 text-xs"
               onClick={() => {
                 setBatchText("");
@@ -1466,6 +1477,14 @@ export function ProxyPickerDialog({
         onClose={() => setCreateDialogOpen(false)}
         onSave={handleCreateCloudProxy}
         saveLabel="创建到云端"
+      />
+
+      {/* 回收站（共用组件） */}
+      <ProxyTrashDialog
+        open={trashDialogOpen}
+        onOpenChange={setTrashDialogOpen}
+        companyId={browseCompanyId}
+        onRestored={() => void loadProxies(browseCompanyId)}
       />
 
       {/* 批量导入 */}

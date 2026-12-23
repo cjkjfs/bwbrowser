@@ -41,6 +41,7 @@ import {
 } from "@/components/login-prompt-dialog";
 import { ONBOARDING_TOUR } from "@/components/onboarding-provider";
 import { PermissionDialog } from "@/components/permission-dialog";
+import { PinnedAccountsStrip } from "@/components/pinned-accounts-strip";
 import {
   type GateDecision,
   type GateFindings,
@@ -2704,6 +2705,7 @@ export default function Home() {
                     }
                   : undefined
               }
+              pinnedAccountsSlot={<PinnedAccountsStrip />}
             />
             <div className="flex min-h-0 flex-1">
               <div

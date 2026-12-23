@@ -3,7 +3,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { GoPlus } from "react-icons/go";
 import {
@@ -73,6 +79,8 @@ interface Props {
     active: boolean;
     onChange: (active: boolean) => void;
   };
+  /** 工具库右侧的置顶账号快捷入口（2026-12-23） */
+  pinnedAccountsSlot?: ReactNode;
 }
 
 /**
@@ -366,6 +374,7 @@ const HomeHeader = ({
   pageTitle,
   baowenkuTab,
   toolsTab,
+  pinnedAccountsSlot,
 }: Props) => {
   const { t } = useTranslation();
   const profileDrag = useProfileGroupDrag();
@@ -607,6 +616,8 @@ const HomeHeader = ({
           </button>
         )}
       </div>
+
+      {pinnedAccountsSlot}
 
       {/* pageTitle（2026-12-02）：不再渲染标题文字——爆文库 TAB 右侧不显示
           任何文字；该 prop 仅保留用于判断是否隐藏工作台工具条 */}

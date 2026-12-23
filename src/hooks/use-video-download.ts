@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { showToast } from "@/lib/toast-utils";
 
 export type DownloadStatus =
   | "waiting"
@@ -31,6 +32,8 @@ export interface DownloadTask {
   cookie_source: string | null;
   /** 本次下载实际走的线路（如「跟随账号 3984 节点：socks5 经本机侧车转发」/「http://1.2.3.4:8080」/「直连」） */
   proxy_route: string | null;
+  /** Cookie 提取失败时的操作建议（失败红字下方独立展示，2026-12-16 三层兜底） */
+  advice?: string | null;
   /** 下载时的播放量（yt-dlp view_count；平台不提供或旧任务为 undefined/null） */
   view_count?: number | null;
   /** 下载时的点赞数 */
@@ -45,6 +48,8 @@ export interface DownloadSettings {
   download_dir: string;
   max_concurrent: number;
   max_height: number;
+  /** 失败重试次数（2026-12-16）：任务失败后再重试几次，总尝试 = 1 + 该值，默认 2。 */
+  max_retries: number;
   auto_paste_download: boolean;
   cookie_from_browser: boolean;
   cookie_from_system_browser: boolean;
@@ -90,6 +95,7 @@ const defaultSettings: DownloadSettings = {
   download_dir: "",
   max_concurrent: 10,
   max_height: 0,
+  max_retries: 2,
   auto_paste_download: false,
   cookie_from_browser: true,
   cookie_from_system_browser: true,
@@ -128,6 +134,20 @@ export function useVideoDownload() {
   const [lastUpdateCheck, setLastUpdateCheck] = useState<number>(0);
   const [proxyList, setProxyList] = useState<ProxyItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+
+  /** 保底登录窗口等待登录中（2026-12-16）：窗口弹出后持续横幅提示，
+   *  用户点「重试」或对应任务下载成功后清除；不自动消失（循环等待登录）。 */
+  const [loginHelper, setLoginHelper] = useState<{
+    taskId?: string | null;
+    platform?: string;
+    startUrl?: string;
+  } | null>(null);
+  const dismissLoginHelper = useCallback(() => {
+    setLoginHelper(null);
+    // 点「知道了」= 用户明确关闭提示：同步重置保底登录窗口的 5 分钟去重，
+    // 否则去重窗口内点「重试」失败时不会再弹登录窗口（2026-12-16 用户反馈）
+    invoke("video_download_reset_login_helper_dedupe").catch(() => {});
+  }, []);
   const [isCheckingTools, setIsCheckingTools] = useState(false);
   const unlistenRef = useRef<Array<() => void>>([]);
   // 进度事件节流：yt-dlp 每条进度行都发一次事件，10 个并发下载时每秒几十条，
@@ -479,6 +499,7 @@ export function useVideoDownload() {
           status?: string;
           cookieSource?: string;
           proxyRoute?: string;
+          advice?: string;
         };
         if (cancelled) return;
         setTasks((prev) =>
@@ -498,11 +519,39 @@ export function useVideoDownload() {
                   ...(payload.proxyRoute !== undefined
                     ? { proxy_route: payload.proxyRoute }
                     : {}),
+                  ...(payload.advice !== undefined
+                    ? { advice: payload.advice }
+                    : {}),
                 }
               : t,
           ),
         );
       });
+
+      // 保底登录窗口已自动打开（2026-12-16 三层兜底第 3 层）：持久横幅 + toast 提醒
+      const unlistenLoginWindow = await listen(
+        "video-download:login-window-opened",
+        (event) => {
+          const payload = event.payload as {
+            profileName: string;
+            startUrl: string;
+            platform?: string;
+            taskId?: string | null;
+          };
+          if (cancelled) return;
+          setLoginHelper({
+            taskId: payload.taskId ?? null,
+            platform: payload.platform,
+            startUrl: payload.startUrl,
+          });
+          showToast({
+            type: "success",
+            title: "已打开登录窗口",
+            description: `已在窗口「${payload.profileName}」打开 ${payload.startUrl}，请先在窗口里登录，然后点下载页的「重试」`,
+            duration: 8000,
+          });
+        },
+      );
 
       // 进度更新（高频，节流合并见 pendingProgressRef 注释）
       const unlistenProgress = await listen(
@@ -554,6 +603,12 @@ export function useVideoDownload() {
           setTasks((prev) =>
             prev.map((t) => (t.id === task.id ? { ...t, ...task } : t)),
           );
+          // 等待登录的目标任务下载成功 → 清掉登录等待横幅
+          setLoginHelper((prev) =>
+            prev && prev.taskId === task.id && task.status === "completed"
+              ? null
+              : prev,
+          );
         },
       );
 
@@ -602,6 +657,7 @@ export function useVideoDownload() {
         unlistenAdded,
         unlistenTaskDeleted,
         unlistenTaskUpdated,
+        unlistenLoginWindow,
       ];
     };
 
@@ -734,6 +790,8 @@ export function useVideoDownload() {
     lastUpdateCheck,
     proxyList,
     isLoading,
+    loginHelper,
+    dismissLoginHelper,
     isCheckingTools,
     loadTasks,
     addDownload,

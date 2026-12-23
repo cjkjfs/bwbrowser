@@ -25,6 +25,8 @@ interface UseBwbrowserCompanyReturn {
 }
 
 const STORAGE_KEY = "bwbrowser_selected_company_id";
+/** 跨组件同步公司选择（顶部置顶快捷入口与云端账号页各自持有 hook 实例） */
+export const BROWSER_COMPANY_CHANGED_EVENT = "bwbrowser-company-changed";
 
 export function useBwbrowserCompany(
   isSuperAdmin: boolean,
@@ -76,6 +78,11 @@ export function useBwbrowserCompany(
             ) {
               const first = result.companies[0].id;
               localStorage.setItem(STORAGE_KEY, String(first));
+              window.dispatchEvent(
+                new CustomEvent(BROWSER_COMPANY_CHANGED_EVENT, {
+                  detail: first,
+                }),
+              );
               return first;
             }
             return cur;
@@ -97,6 +104,9 @@ export function useBwbrowserCompany(
     } else {
       localStorage.setItem(STORAGE_KEY, String(id));
     }
+    window.dispatchEvent(
+      new CustomEvent(BROWSER_COMPANY_CHANGED_EVENT, { detail: id }),
+    );
   }, []);
 
   useEffect(() => {

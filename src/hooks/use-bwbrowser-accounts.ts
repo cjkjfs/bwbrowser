@@ -1,7 +1,7 @@
 "use client";
 
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBwbrowserAuth } from "./use-bwbrowser-auth";
 
 // ==================== 类型定义（与 Simprint API 对齐）====================
@@ -98,17 +98,20 @@ export interface BwbrowserAccount {
    * 与母平台共用登录态（derive_from）；服务端 platform_config.json 配置派生关系，
    * 平台统计按派生 code 拆成独立行 */
   derived_platforms?: string | null;
-  /** 主/子账号：主/普通账号为 undefined；子账号存其主账号 id，仅在其主账号下以展开态显示 */
+  /** 关联账号（2026-12-23）：首母 id（兼容旧数据的 legacy 字段，列表展示不再用它分层） */
   parent_id?: number;
-  /** 多母列表附加行：同一子账号挂到第 2 个及以后母账号时，由服务端以该母账号 id 附加*/
+  /** （已废弃 2026-12-23）多母附加行标记：服务端已不再下发重复行，每个账号只出现一行 */
   virtual_parent?: number;
-  /** 该账号的所有母账号名（多母用「、」连接）；非子账号为 undefined */
+  /** 🔗 双向关联计数（挂靠到谁 + 名下关联，去重后）；账号一行一行平铺展示时做徽章用 */
+  assoc_count?: number;
+  /** 🔗 名下关联的账号 id 列表（本账号作为 parent） */
+  assoc_child_ids?: number[];
+  /** 🔗 挂靠到的账号 id 列表（本账号作为 child，含首母兜底） */
+  assoc_parent_ids?: number[];
+  /** 该账号挂靠的所有账号名（多母用「、」连接）；无挂靠为 undefined */
   parent_names?: string;
-  /** 母账号详细信息数组（含 id/手机编号/登录账号/平台/归属人），快速定位用 */
+  /** 挂靠账号详细信息数组（含 id/手机编号/登录账号/平台/归属人），快速定位用 */
   parent_accounts?: ParentAccountInfo[];
-
-  /** 置顶标记：由本 hook 内部注入，仅用于展示层识别置顶行（勿持久化/上行） */
-  __pinned?: boolean;
 }
 
 /** 母账号摘要信息（parent_accounts 元素） */
@@ -216,37 +219,11 @@ interface UseBwbrowserAccountsReturn {
     accountId: number,
     patch: Partial<BwbrowserAccount>,
   ) => void;
-  // 置顶：本地持久化（localStorage，按公司隔离）；置顶账号绕过平台/人员/
-  // 关键词筛选与分页，始终注入结果首部（不受服务端筛选限制）
-  pinnedIds: number[];
-  togglePin: (accountId: number) => void;
-  isPinned: (accountId: number) => boolean;
 }
 
 /**
  * Bwbrowser 云端账号 Hook（对接 Simprint 账号 API）
  */
-const platformFilterKey = (companyId: number | null | undefined) =>
-  `bwbrowser_platform_filter:${companyId ?? "default"}`;
-const ownerFilterKey = (companyId: number | null | undefined) =>
-  `bwbrowser_owner_filter:${companyId ?? "default"}`;
-const pinnedKey = (companyId: number | null | undefined) =>
-  `bwbrowser_pinned_accounts:${companyId ?? "default"}`;
-
-/** 从 localStorage 读置顶 id 列表（JSON 数组，按置顶先后排序） */
-const readPinnedIds = (companyId: number | null | undefined): number[] => {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(pinnedKey(companyId));
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr)
-      ? arr.filter((n) => Number.isFinite(n)).map(Number)
-      : [];
-  } catch {
-    return [];
-  }
-};
-
 export function useBwbrowserAccounts(
   companyId?: number | null,
 ): UseBwbrowserAccountsReturn {
@@ -274,98 +251,17 @@ export function useBwbrowserAccounts(
       localStorage.setItem("bwbrowser_page_size", String(n));
     } catch {}
   }, []);
-  // 平台/归属人筛选按公司持久化到 localStorage。重挂时恢复筛选是期望行为
-  // （页面顶部有筛选标签明示当前状态）；key 带公司后缀避免跨公司接管，
-  // 已删除用户的幽灵 owner 由 users 到齐后的校验重置兜底。
-  const [platformFilter, setPlatformFilterState] = useState(() => {
-    if (typeof window === "undefined") return "all";
-    return localStorage.getItem(platformFilterKey(companyId)) || "all";
-  });
-  const [ownerFilter, setOwnerFilterState] = useState<number | null>(() => {
-    if (typeof window === "undefined") return null;
-    const saved = localStorage.getItem(ownerFilterKey(companyId));
-    return saved !== null && saved !== "" ? Number(saved) : null;
-  });
+  // 平台/归属人筛选不持久化（2026-12-23）：持久化筛选会在重新打开时自动恢复，
+  // 触发「筛选时结果完整」放行分支，导致默认账号模式一进来就显示关联账号。
+  // 每次打开/切换公司一律回到「全部」，只有本次会话主动点筛选/搜索才放行关联账号。
+  const [platformFilter, setPlatformFilterState] = useState<string>("all");
+  const [ownerFilter, setOwnerFilterState] = useState<number | null>(null);
   const [keyword, setKeywordState] = useState("");
   // 服务端排序：点击粉丝量表头时置位，云端 SQL ORDER BY 全量排序
   const [serverSort, setServerSortState] = useState<{
     by: string;
     order: "asc" | "desc";
   } | null>(null);
-
-  // ========== 置顶（本地持久化 + 绕过服务端筛选） ==========
-  // pinnedIds 存 localStorage（按公司隔离）；pinnedAccounts 是各置顶账号的
-  // 详情数据（get_account_detail 逐个拉取，天然绕过列表接口的平台/人员/
-  // 关键词筛选与分页）。展示时注入结果首部，当前页已有的置顶账号去重。
-  const [pinnedIds, setPinnedIdsState] = useState<number[]>(() =>
-    readPinnedIds(companyId),
-  );
-  const [pinnedAccounts, setPinnedAccounts] = useState<BwbrowserAccount[]>([]);
-  const pinnedFetchSeqRef = useRef(0);
-
-  const togglePin = useCallback(
-    (accountId: number) => {
-      setPinnedIdsState((prev) => {
-        const next = prev.includes(accountId)
-          ? prev.filter((x) => x !== accountId)
-          : [...prev, accountId];
-        try {
-          localStorage.setItem(pinnedKey(companyId), JSON.stringify(next));
-        } catch {
-          /* ignore */
-        }
-        return next;
-      });
-      // 取消置顶时立即从展示列表移除（详情 effect 到达前不残留）
-      setPinnedAccounts((prev) => prev.filter((p) => p.id !== accountId));
-    },
-    [companyId],
-  );
-
-  const isPinned = useCallback(
-    (accountId: number) => pinnedIds.includes(accountId),
-    [pinnedIds],
-  );
-
-  // 切换公司时重读该公司的置顶列表（与平台/归属人筛选同模式）
-  useEffect(() => {
-    setPinnedIdsState(readPinnedIds(companyId));
-    setPinnedAccounts([]);
-  }, [companyId]);
-
-  // 置顶账号详情拉取：pinnedIds 或登录态变化时逐个取详情（并发），失败静默
-  // 跳过（如权限变化后不可见的账号），id 保留、下次变化时重试
-  useEffect(() => {
-    if (!isLoggedIn || pinnedIds.length === 0) {
-      setPinnedAccounts([]);
-      return;
-    }
-    const seq = ++pinnedFetchSeqRef.current;
-    void (async () => {
-      const results = await Promise.allSettled(
-        pinnedIds.map((id) =>
-          invoke<BwbrowserAccount>("bwbrowser_get_account_detail", {
-            accountId: id,
-          }),
-        ),
-      );
-      if (pinnedFetchSeqRef.current !== seq) return; // 已过期，丢弃
-      const list: BwbrowserAccount[] = [];
-      for (let i = 0; i < pinnedIds.length; i++) {
-        const r = results[i];
-        if (r.status === "fulfilled") {
-          list.push({ ...r.value, __pinned: true });
-        } else {
-          console.warn(
-            "[BwbrowserAccounts] 置顶账号详情获取失败:",
-            pinnedIds[i],
-            r.reason,
-          );
-        }
-      }
-      setPinnedAccounts(list);
-    })();
-  }, [pinnedIds, isLoggedIn]);
 
   // 汇总数据
   const [summary, setSummary] = useState<AccountSummary | null>(null);
@@ -425,17 +321,6 @@ export function useBwbrowserAccounts(
         setTotal(result.total || 0);
         setCurrentPage(page);
         setPageSizeState(pSize);
-        // 置顶账号数据保鲜：当前页里含置顶账号时，以列表最新数据覆盖详情缓存
-        setPinnedAccounts((prev) => {
-          if (prev.length === 0) return prev;
-          const fresh = new Map(
-            (result.accounts || []).map((a) => [a.id, a] as const),
-          );
-          return prev.map((p) => {
-            const f = fresh.get(p.id);
-            return f ? { ...f, __pinned: true } : p;
-          });
-        });
         if (typeof result.can_view_password === "boolean") {
           setCanViewPassword(result.can_view_password);
         }
@@ -532,44 +417,33 @@ export function useBwbrowserAccounts(
     return fetchSummary(ownerFilter);
   }, [fetchSummary, ownerFilter]);
 
-  const setPlatformFilter = useCallback(
-    (platform: string) => {
-      setPlatformFilterState(platform);
-      if (typeof window !== "undefined") {
-        localStorage.setItem(platformFilterKey(companyId), platform);
-      }
-      setCurrentPage(1);
-    },
-    [companyId],
-  );
+  const setPlatformFilter = useCallback((platform: string) => {
+    setPlatformFilterState(platform);
+    setCurrentPage(1);
+  }, []);
 
-  const setOwnerFilter = useCallback(
-    (ownerId: number | null) => {
-      setOwnerFilterState(ownerId);
-      if (typeof window !== "undefined") {
-        if (ownerId === null) {
-          localStorage.removeItem(ownerFilterKey(companyId));
-        } else {
-          localStorage.setItem(ownerFilterKey(companyId), String(ownerId));
-        }
-      }
-      setCurrentPage(1);
-    },
-    [companyId],
-  );
+  const setOwnerFilter = useCallback((ownerId: number | null) => {
+    setOwnerFilterState(ownerId);
+    setCurrentPage(1);
+  }, []);
 
   const setKeyword = useCallback((kw: string) => {
     setKeywordState(kw);
   }, []);
 
-  // 切换公司时载入该公司持久化的筛选（挂载时重读一次无害）
+  // 切换公司 / 热更新时清掉旧版持久化的筛选残留并回到无筛选状态
+  // （保证默认账号模式干净、不显示关联账号，无需手动刷新窗口）
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    setPlatformFilterState(
-      localStorage.getItem(platformFilterKey(companyId)) || "all",
-    );
-    const saved = localStorage.getItem(ownerFilterKey(companyId));
-    setOwnerFilterState(saved !== null && saved !== "" ? Number(saved) : null);
+    try {
+      localStorage.removeItem(
+        `bwbrowser_platform_filter:${companyId ?? "default"}`,
+      );
+      localStorage.removeItem(
+        `bwbrowser_owner_filter:${companyId ?? "default"}`,
+      );
+    } catch {}
+    setPlatformFilterState("all");
+    setOwnerFilterState(null);
     setCurrentPage(1);
   }, [companyId]);
 
@@ -641,32 +515,8 @@ export function useBwbrowserAccounts(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platformFilter, keyword, ownerFilter, pageSize, isLoggedIn, fetchPage]);
 
-  // 展示数据 = 置顶行（按置顶顺序，详情已到的）+ 当前页去重行。
-  // 置顶行不受平台/人员/关键词筛选与分页影响；组件所有派生逻辑
-  // （子账号树、列宽估算、全选等）直接消费该合并结果。
-  const displayAccounts = useMemo(() => {
-    if (pinnedIds.length === 0) return accounts;
-    const detailById = new Map(pinnedAccounts.map((p) => [p.id, p] as const));
-    const pinnedRows = pinnedIds
-      .map((id) => detailById.get(id))
-      .filter((a): a is BwbrowserAccount => Boolean(a));
-    const pinnedSet = new Set(pinnedIds);
-    return [
-      ...pinnedRows,
-      // 多母 VP 附加行不参与置顶 id 去重（2026-12-01）：按 id 一刀切会把置顶
-      // 子账号挂在第 2/3 个母账号展开区的附加行也吃掉，造成「子账号显示不全」
-      // （如置顶 sqyacmyxgs 在 Callingdavitmungro / c0636403510 展开区都应可见）。
-      // VP 行带 virtual_parent 标记，只在母账号展开区内渲染，不会与顶部置顶行重复。
-      ...accounts.filter(
-        (a) =>
-          !pinnedSet.has(a.id) ||
-          (a.virtual_parent != null && a.virtual_parent > 0),
-      ),
-    ];
-  }, [accounts, pinnedAccounts, pinnedIds]);
-
   return {
-    accounts: displayAccounts,
+    accounts,
     /** 局部更新单个账号的字段（乐观更新用；服务端保存失败时由调用方回滚） */
     patchAccountLocal: (
       accountId: number,
@@ -674,9 +524,6 @@ export function useBwbrowserAccounts(
     ) => {
       setAccounts((prev) =>
         prev.map((a) => (a.id === accountId ? { ...a, ...patch } : a)),
-      );
-      setPinnedAccounts((prev) =>
-        prev.map((p) => (p.id === accountId ? { ...p, ...patch } : p)),
       );
     },
     total,
@@ -706,8 +553,5 @@ export function useBwbrowserAccounts(
     keyword,
     serverSort,
     setServerSort,
-    pinnedIds,
-    togglePin,
-    isPinned,
   };
 }

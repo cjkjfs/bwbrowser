@@ -269,6 +269,7 @@ impl BrowserRunner {
     kernel_override: Option<&(String, String)>,
     profile_label: Option<&str>,
     gpu_acceleration: bool,
+    window_override: Option<(u32, u32)>,
   ) -> Result<BrowserProfile, Box<dyn std::error::Error + Send + Sync>> {
     // The override decides which kernel this launch runs on; the profile's own
     // fields are never rewritten, so the on-disk metadata keeps saying Wayfern
@@ -849,6 +850,7 @@ impl BrowserRunner {
           kind,
           profile_label,
           gpu_acceleration,
+          window_override,
         )
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -1303,6 +1305,7 @@ impl BrowserRunner {
     kernel_override: Option<&(String, String)>,
     profile_label: Option<&str>,
     gpu_acceleration: bool,
+    window_override: Option<(u32, u32)>,
   ) -> Result<BrowserProfile, Box<dyn std::error::Error + Send + Sync>> {
     // Wayfern starts (and PID-reconciles) its own local proxy
     // inside `launch_browser_internal`, so we hand it None here rather than
@@ -1321,6 +1324,7 @@ impl BrowserRunner {
         kernel_override,
         profile_label,
         gpu_acceleration,
+        window_override,
       )
       .await
   }
@@ -1340,6 +1344,7 @@ impl BrowserRunner {
     kernel_override: Option<&(String, String)>,
     profile_label: Option<&str>,
     gpu_acceleration: bool,
+    window_override: Option<(u32, u32)>,
   ) -> Result<BrowserProfile, Box<dyn std::error::Error + Send + Sync>> {
     log::info!(
       "launch_or_open_url called for profile: {} (ID: {})",
@@ -1415,6 +1420,10 @@ impl BrowserRunner {
         }
       } else {
         log::info!("Browser is already running and no URL was requested");
+        // 再次启动已运行的 profile：把已有浏览器窗口还原并置前，而不是静默返回。
+        let focused =
+          crate::window_focus::focus_running_browser_window(&final_profile).await;
+        log::info!("Brought existing browser window to front: activated={focused}");
         Ok(final_profile)
       }
     } else {
@@ -1433,6 +1442,7 @@ impl BrowserRunner {
           kernel_override,
           profile_label,
           gpu_acceleration,
+          window_override,
         )
         .await
     }
@@ -2129,6 +2139,7 @@ impl BrowserRunner {
         None,
         None,
         false,
+        None,
       )
       .await
     {
@@ -2208,6 +2219,11 @@ pub struct LaunchOptions {
   /// touched on this path — the kernel keeps its software WebGL so the
   /// spoofed renderer stays consistent. `None` = follow the profile kind.
   pub gpu_acceleration: Option<bool>,
+  /// 辅助窗口开小窗（2026-12-16）：`Some((宽, 高))` 强制本次启动以该尺寸
+  /// 开窗，并自动放在主程序窗口旁边不遮挡（如「下载登录助手」）。指纹
+  /// 尺寸/最大化逻辑全部让位——登录助手这类窗口不需要指纹一致性。
+  /// `None` = 跟随 profile 自身逻辑（指纹尺寸或最大化）。
+  pub window_override: Option<(u32, u32)>,
 }
 
 impl LaunchOptions {
@@ -2225,6 +2241,7 @@ impl LaunchOptions {
       kernel_override: None,
       profile_label: None,
       gpu_acceleration: None,
+      window_override: None,
     }
   }
 }
@@ -2310,6 +2327,11 @@ pub async fn launch_browser_profile_impl(
       if profile.login_credentials.is_some() {
         let profile_id = profile.id.to_string();
         tauri::async_runtime::spawn(async move {
+          // 给 Cookie 健康检查/云端恢复留出窗口：启动后前几秒页面通常还在
+          // Google 登录重定向中，autofill 立刻抢页面会白填邮箱、触发
+          // Runtime.evaluate 受限告警并与 Cookie 恢复争用 CDP。若恢复失败，
+          // 8 秒后 watcher 仍在值守，手动登录的自动填表不受影响。
+          tokio::time::sleep(std::time::Duration::from_secs(8)).await;
           crate::login_autofill::watch_profile(&profile_id).await;
         });
       }
@@ -2347,6 +2369,7 @@ async fn launch_browser_profile_tracked(
     kernel_override,
     profile_label,
     gpu_acceleration,
+    window_override,
   } = options;
   // Per-account override: `Some(true)` arms the compositing GPU switches even
   // for a virtual-fingerprint launch (WebGL stays software either way).
@@ -2458,6 +2481,7 @@ async fn launch_browser_profile_tracked(
         kernel_override.as_ref(),
         profile_label.as_deref(),
         gpu_acceleration,
+        window_override,
       )
       .await
   } else {
@@ -2473,6 +2497,7 @@ async fn launch_browser_profile_tracked(
         kernel_override.as_ref(),
         profile_label.as_deref(),
         gpu_acceleration,
+        window_override,
       )
       .await
   };

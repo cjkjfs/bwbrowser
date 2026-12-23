@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -2656,7 +2656,7 @@ impl WayfernManager {
   #[allow(clippy::too_many_arguments)]
   pub async fn launch_wayfern(
     &self,
-    _app_handle: &AppHandle,
+    app_handle: &AppHandle,
     profile: &BrowserProfile,
     profile_path: &str,
     config: &WayfernConfig,
@@ -2669,6 +2669,7 @@ impl WayfernManager {
     kind: LaunchKind,
     profile_label: Option<&str>,
     gpu_acceleration: bool,
+    window_override: Option<(u32, u32)>,
   ) -> Result<WayfernLaunchResult, Box<dyn std::error::Error + Send + Sync>> {
     let executable_path = BrowserRunner::instance()
       .get_browser_executable_path(profile)
@@ -2811,6 +2812,37 @@ impl WayfernManager {
 
     if headless {
       args.push("--headless=new".to_string());
+    } else if let Some((w, h)) = window_override {
+      // 辅助窗口开小窗（2026-12-16，用户要求）：如「下载登录助手」这类窗口
+      // 不需要指纹一致性，全屏/指纹尺寸都会遮挡主程序。按调用方给的尺寸
+      // 开窗，位置自动放在主程序窗口右侧（放不下则左侧），尽量不遮挡。
+      let mut px: i32 = 0;
+      let mut py: i32 = 0;
+      if let Some(main) = app_handle.get_webview_window("main") {
+        let main_pos = main.outer_position().ok();
+        let main_size = main.outer_size().ok();
+        if let (Some(p), Some(s)) = (main_pos, main_size) {
+          // 主窗口右缘外 8px 起排；屏幕放不下就换到主窗口左侧；再不行贴 0
+          px = p.x + s.width as i32 + 8;
+          py = p.y.max(0);
+          if let Some((sw, sh)) = Self::primary_screen_size() {
+            let (sw, sh) = (sw as i32, sh as i32);
+            if px + w as i32 > sw {
+              px = p.x - w as i32 - 8;
+            }
+            if py + h as i32 > sh {
+              py = 0;
+            }
+          }
+          px = px.max(0);
+        }
+      }
+      log::info!(
+        "Sizing helper window to {w}x{h} at ({px},{py}) to avoid covering the main window"
+      );
+      args.push(format!("--window-size={w},{h}"));
+      args.push(format!("--window-position={px},{py}"));
+      args.push("--force-device-scale-factor=1".to_string());
     } else if let Some((w, h)) = config
       .fingerprint
       .as_deref()
@@ -3288,7 +3320,7 @@ impl WayfernManager {
             .and_then(|value| value.get("identity"))
             .map(ToString::to_string)
           {
-            Self::warn_on_screen_over_host(&device, profile, _app_handle);
+            Self::warn_on_screen_over_host(&device, profile, app_handle);
           }
         }
         Err(reason) => {
@@ -3393,7 +3425,7 @@ impl WayfernManager {
             fingerprint_json.len()
           ),
         );
-        Self::warn_on_screen_over_host(fingerprint_json, profile, _app_handle);
+        Self::warn_on_screen_over_host(fingerprint_json, profile, app_handle);
 
         // Both stored shapes, the bare object and the legacy
         // `{"fingerprint": {...}}` wrapper, are resolved by the same accessor the
@@ -4446,6 +4478,7 @@ impl WayfernManager {
         LaunchKind::Interactive,
         None,
         false,
+        None,
       )
       .await
   }

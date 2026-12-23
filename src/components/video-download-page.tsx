@@ -9,10 +9,13 @@ import {
   LuChevronsUpDown,
   LuCopy,
   LuDownload,
+  LuEye,
   LuFileText,
   LuFolderOpen,
   LuGlobe,
+  LuInfo,
   LuKey,
+  LuLightbulb,
   LuLink,
   LuLoader,
   LuPause,
@@ -40,6 +43,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -178,6 +186,8 @@ export function VideoDownloadPage({
     loadProxies,
     lastUpdateCheck,
     loadLastUpdateCheck,
+    loginHelper,
+    dismissLoginHelper,
   } = useVideoDownload();
 
   const [urlInput, setUrlInput] = useState("");
@@ -906,7 +916,7 @@ export function VideoDownloadPage({
     }
   }, []);
 
-  // ===== 启动嗅探浏览器（2026-11-22） =====
+  // ===== 下载登录助手（原「启动嗅探浏览器」，2026-11-22 建，2026-12-16 改名） =====
   // 从云端账号里找开启了「视频嗅探」的账号，弹选择器（可多选）批量启动；
   // 启动命令复用 bwbrowser_launch_account（不带 override_url），进度事件
   // account-launch-progress 原位显示；同一账号浏览器关闭事件清除已启动状态。
@@ -920,6 +930,8 @@ export function VideoDownloadPage({
     phone_id?: string | null;
     bind_phone?: string | null;
     owner_name?: string | null;
+    /** 主归属人用户 id：候选过滤用（自己用自己的，家族附加子账号排除） */
+    owner_id?: number | null;
     account_nickname?: string | null;
     followers?: number | null;
     cookie_updated_at?: string | null;
@@ -939,6 +951,82 @@ export function VideoDownloadPage({
   // 选择器 3 秒倒计时自动启动：默认勾选=上次启动的账号（localStorage），
   // 倒计时期间手动改勾选/取消/手动启动都会打断。
   const [snifferCountdown, setSnifferCountdown] = useState<number | null>(null);
+
+  // ===== 嗅探账号统计展示（2026-12-16） =====
+  // 页面挂载即加载「已开启视频嗅探 ∩ 本人归属账号」列表，按钮上显示数量，
+  // 点开 Popover 查看账号明细（名称/平台/Cookie 更新时间）；打开时自动刷新。
+  const [snifferStats, setSnifferStats] = useState<SnifferAccount[]>([]);
+  const [snifferStatsLoading, setSnifferStatsLoading] = useState(false);
+  const [snifferStatsOpen, setSnifferStatsOpen] = useState(false);
+  // 使用说明弹层（2026-12-16 用户要求，给小白看的下载指南）
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const loadSnifferStats = useCallback(async () => {
+    setSnifferStatsLoading(true);
+    try {
+      const auth = await invoke<{ user?: { id?: string } } | null>(
+        "bwbrowser_get_user",
+      );
+      const meId = Number(auth?.user?.id ?? 0);
+      if (!meId) {
+        setSnifferStats([]);
+        return;
+      }
+      const [state, accounts] = await Promise.all([
+        invoke<{ accounts?: number[] }>("get_video_sniffer_state"),
+        (async () => {
+          // 翻页拉归属人本人的账号（ownerId=meId，服务端过滤）
+          const all: Array<SnifferAccount> = [];
+          for (let pg = 1; ; pg++) {
+            const result = await invoke<{
+              accounts: Array<SnifferAccount & { launch_allowed?: boolean }>;
+              total?: number;
+            }>("bwbrowser_list_accounts", {
+              page: pg,
+              pageSize: 200,
+              platform: null,
+              keyword: null,
+              ownerId: meId,
+              companyId: null,
+              sortBy: null,
+              sortOrder: null,
+            });
+            const rows = result.accounts ?? [];
+            all.push(...rows);
+            if (
+              rows.length < 200 ||
+              (result.total != null && all.length >= result.total)
+            ) {
+              break;
+            }
+          }
+          return all;
+        })(),
+      ]);
+      const enabled = Array.isArray(state.accounts) ? state.accounts : [];
+      setSnifferStats(
+        accounts.filter(
+          (a) =>
+            enabled.includes(a.id) &&
+            (a.owner_id ?? 0) === meId &&
+            (a as { launch_allowed?: boolean }).launch_allowed !== false,
+        ),
+      );
+    } catch (e) {
+      console.error("[sniffer_stats] 加载嗅探账号统计失败:", e);
+      setSnifferStats([]);
+    } finally {
+      setSnifferStatsLoading(false);
+    }
+  }, []);
+
+  // 挂载时加载一次；每次展开 Popover 自动刷新
+  useEffect(() => {
+    void loadSnifferStats();
+  }, [loadSnifferStats]);
+  useEffect(() => {
+    if (snifferStatsOpen) void loadSnifferStats();
+  }, [snifferStatsOpen, loadSnifferStats]);
 
   // 单个账号启动：进度事件 → snifferProgress；成功标记已启动
   const launchSnifferAccount = useCallback(
@@ -1084,11 +1172,29 @@ export function VideoDownloadPage({
         const candidates = accounts.filter(
           (a) =>
             enabled.includes(a.id) &&
+            (a.owner_id ?? 0) === meId &&
             (a as { launch_allowed?: boolean }).launch_allowed !== false,
         );
         if (candidates.length === 0) {
+          // 兜底（2026-12-16 用户要求）：没有任何开启视频嗅探的账号时，
+          // 「下载登录助手」按钮直接拉起固定登录窗口（与下载失败自动弹的
+          // 是同一个），在窗口里登录后重试；开嗅探开关仍是可选路径。
+          // 平台跟链接输入框走：douyin/tiktok/bilibili 域名命中才切起始页。
+          const platform = /douyin\.com/.test(urlInput)
+            ? "douyin"
+            : /tiktok\.com/.test(urlInput)
+              ? "tiktok"
+              : /bilibili\.com/.test(urlInput)
+                ? "bilibili"
+                : "youtube";
+          const opened = await invoke<boolean>(
+            "video_download_open_login_helper",
+            { platform },
+          );
           toast.info(
-            "没有开启视频嗅探的账号——到「云端账号」页编辑你的账号，打开「视频嗅探」开关后重试",
+            opened
+              ? "没有开启视频嗅探的账号——已打开「下载登录助手」窗口，在窗口里登录后重试；也可以到「云端账号」页给账号打开「视频嗅探」开关"
+              : "没有开启视频嗅探的账号，且「下载登录助手」窗口打开失败（浏览器内核未下载？）——到「云端账号」页给账号打开「视频嗅探」开关后重试",
           );
           return;
         }
@@ -1129,7 +1235,7 @@ export function VideoDownloadPage({
         setSnifferLoadingList(false);
       }
     },
-    [launchSnifferAccount],
+    [launchSnifferAccount, urlInput],
   );
 
   // 选择器「启动」：顺序启动勾选账号（浏览器启动重，避免并发抢占资源）
@@ -1152,7 +1258,7 @@ export function VideoDownloadPage({
     }
     if (targets.length > 1) {
       if (ok === targets.length) {
-        toast.success(`已启动 ${ok} 个嗅探浏览器`);
+        toast.success(`已打开 ${ok} 个登录/嗅探浏览器`);
       } else {
         toast.error(`启动完成：成功 ${ok}/${targets.length}，失败的见上方提示`);
       }
@@ -1496,6 +1602,54 @@ export function VideoDownloadPage({
         value="tasks"
         className="flex-1 flex flex-col mt-4 gap-4 min-h-0"
       >
+        {/* 保底登录窗口等待登录横幅（2026-12-16）：弹出登录窗口后持续提示，
+            点「重试」重新发起下载；下载成功或手动关闭才消失 */}
+        {loginHelper && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-lg p-3 flex items-center gap-3 shrink-0">
+            <LuLightbulb className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
+                等待登录：已打开登录窗口
+                {loginHelper.platform
+                  ? `（${
+                      {
+                        douyin: "抖音",
+                        tiktok: "TikTok",
+                        bilibili: "B站",
+                      }[loginHelper.platform] ?? "YouTube"
+                    }）`
+                  : ""}
+                ，请先在窗口里登录
+              </p>
+              <p className="text-xs text-amber-700 dark:text-amber-400/80 mt-0.5">
+                登录完成后点「重试」继续下载；此提示保留到下载成功或你手动关闭
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                onClick={() => {
+                  let targetId = loginHelper.taskId ?? null;
+                  if (!targetId || !tasks.some((t) => t.id === targetId)) {
+                    // 事件没带任务 id 或任务已不在列表：找最新的失败任务兜底
+                    targetId =
+                      tasks.find((t) => t.status === "error")?.id ?? null;
+                  }
+                  if (targetId) {
+                    // 保留横幅（循环等待登录）：重试成功自动清除；再失败提示仍在
+                    retryTask(targetId);
+                  }
+                }}
+              >
+                <LuRotateCcw className="w-4 h-4 mr-1" />
+                重试
+              </Button>
+              <Button variant="ghost" size="sm" onClick={dismissLoginHelper}>
+                知道了
+              </Button>
+            </div>
+          </div>
+        )}
         {/* 链接输入区 */}
         <div className="bg-card border rounded-lg p-4 shrink-0">
           <div className="flex items-center gap-2 mb-2">
@@ -1575,7 +1729,7 @@ export function VideoDownloadPage({
                 variant="secondary"
                 size="sm"
                 disabled={snifferLoadingList || snifferLaunching.size > 0}
-                title="启动开启了视频嗅探的云端账号浏览器；单一默认账号直接拉起，多个默认账号弹窗 3 秒倒计时确认。Shift+点击强制弹出账号选择器"
+                title="打开开启了视频嗅探的云端账号浏览器（下载 / 登录用）；单一默认账号直接拉起，多个默认账号弹窗 3 秒倒计时确认。Shift+点击强制弹出账号选择器"
                 onClick={(e) => void handleLaunchSnifferBrowser(e.shiftKey)}
               >
                 {snifferLoadingList || snifferLaunching.size > 0 ? (
@@ -1587,8 +1741,158 @@ export function VideoDownloadPage({
                   ? `启动中(${snifferLaunching.size})`
                   : snifferLoadingList
                     ? "查找账号..."
-                    : "启动嗅探浏览器"}
+                    : "下载登录助手"}
               </Button>
+              <Popover
+                open={snifferStatsOpen}
+                onOpenChange={setSnifferStatsOpen}
+              >
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    title="我已开启「视频嗅探」的账号（只统计归属人=当前登录用户的账号）；下载提取 Cookie 只会从这些账号里找"
+                  >
+                    {snifferStatsLoading ? (
+                      <LuLoader className="w-4 h-4 mr-1 animate-spin" />
+                    ) : (
+                      <LuEye className="w-4 h-4 mr-1" />
+                    )}
+                    嗅探账号 {snifferStats.length}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-80 p-3" align="end">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-medium">
+                      已开启视频嗅探的账号（{snifferStats.length}）
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2"
+                      disabled={snifferStatsLoading}
+                      title="刷新列表"
+                      onClick={() => void loadSnifferStats()}
+                    >
+                      <LuRefreshCw
+                        className={cn(
+                          "w-3.5 h-3.5",
+                          snifferStatsLoading && "animate-spin",
+                        )}
+                      />
+                    </Button>
+                  </div>
+                  {snifferStats.length === 0 ? (
+                    <p className="text-xs text-muted-foreground py-4 text-center">
+                      {snifferStatsLoading
+                        ? "加载中..."
+                        : "没有已开启视频嗅探的账号——到「云端账号」页编辑你的账号，打开「视频嗅探」开关"}
+                    </p>
+                  ) : (
+                    <ScrollArea className="max-h-64">
+                      <div className="space-y-1 pr-2">
+                        {snifferStats.map((a) => (
+                          <div
+                            key={a.id}
+                            className="rounded-md border border-border px-3 py-2"
+                          >
+                            <span className="block truncate text-sm font-medium">
+                              {a.account_name || a.id}
+                              {a.account_nickname &&
+                              a.account_nickname !== a.account_name
+                                ? `（${a.account_nickname}）`
+                                : ""}
+                            </span>
+                            <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                              {a.platform && <span>{a.platform}</span>}
+                              {a.phone_id && <span>手机 {a.phone_id}</span>}
+                              <span>
+                                {a.cookie_updated_at
+                                  ? `Cookie ${a.cookie_updated_at.slice(0, 16).replace("T", " ")}`
+                                  : "Cookie 未更新"}
+                              </span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </ScrollArea>
+                  )}
+                </PopoverContent>
+              </Popover>
+              <Popover open={helpOpen} onOpenChange={setHelpOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    title="下载使用说明（新手必看）"
+                  >
+                    <LuInfo className="w-4 h-4 mr-1" />
+                    使用说明
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-[420px] p-0" align="end">
+                  <ScrollArea className="max-h-[70vh]">
+                    <div className="p-4 space-y-4 text-sm">
+                      <div>
+                        <p className="font-medium mb-1.5">
+                          ① 怎么下载（3 步搞定）
+                        </p>
+                        <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-1">
+                          <li>把视频链接粘贴到上面的框里，一行一个</li>
+                          <li>
+                            点「开始下载」；链接在剪贴板里就直接点「粘贴并下载」
+                          </li>
+                          <li>等进度条走完，视频自动保存到下载目录</li>
+                        </ol>
+                      </div>
+                      <div>
+                        <p className="font-medium mb-1.5">
+                          ② 提示「要登录」怎么办
+                        </p>
+                        <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-1">
+                          <li>
+                            点「下载登录助手」按钮，会弹出一个小浏览器窗口
+                          </li>
+                          <li>
+                            在这个小窗里登录对应平台（YouTube / 抖音 / TikTok /
+                            B站）
+                          </li>
+                          <li>回到下载页点「重试」，就能继续下载</li>
+                        </ol>
+                      </div>
+                      <div>
+                        <p className="font-medium mb-1.5">
+                          ③ 「嗅探账号」是什么
+                        </p>
+                        <p className="text-xs text-muted-foreground leading-relaxed">
+                          到「云端账号」页编辑账号，打开「视频嗅探」开关。
+                          开了的账号下载时自动使用它的登录状态，不用每次手动登录。
+                          「嗅探账号 N」按钮可以查看哪些账号开了；
+                          「下载登录助手」按钮平时用来打开账号浏览器，
+                          没有任何嗅探账号时会直接打开登录小窗。
+                        </p>
+                      </div>
+                      <div>
+                        <p className="font-medium mb-1.5">④ 常见提示怎么看</p>
+                        <ul className="text-xs text-muted-foreground space-y-1.5">
+                          <li>
+                            「等待登录」橙色横幅：按提示去登录窗口登录，
+                            登录完点横幅上的「重试」；下载成功后横幅自动消失
+                          </li>
+                          <li>
+                            任务行有提示文字：照着做就行；
+                            点「重试」按钮可重新下载失败的任务
+                          </li>
+                          <li>
+                            右上角设置里可调：最大分辨率（清晰度）、
+                            同时下载数、失败重试次数（失败自动重试几次）
+                          </li>
+                        </ul>
+                      </div>
+                    </div>
+                  </ScrollArea>
+                </PopoverContent>
+              </Popover>
             </div>
           </div>
         </div>
@@ -1820,51 +2124,73 @@ export function VideoDownloadPage({
             </div>
           </div>
 
-          {/* 最大分辨率 */}
-          <div className="space-y-2">
-            <Label>最大分辨率</Label>
-            <Select
-              value={settings.max_height.toString()}
-              onValueChange={(v) =>
-                updateSettings({ ...settings, max_height: parseInt(v, 10) })
-              }
-            >
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="0">最高画质</SelectItem>
-                <SelectItem value="2160">4K (2160p)</SelectItem>
-                <SelectItem value="1440">2K (1440p)</SelectItem>
-                <SelectItem value="1080">1080p</SelectItem>
-                <SelectItem value="720">720p</SelectItem>
-                <SelectItem value="480">480p</SelectItem>
-                <SelectItem value="360">360p</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
+          {/* 最大分辨率 / 同时下载数 / 失败重试次数（2026-12-16 用户要求一行三列） */}
+          <div className="grid grid-cols-3 gap-4">
+            <div className="space-y-2">
+              <Label>最大分辨率</Label>
+              <Select
+                value={settings.max_height.toString()}
+                onValueChange={(v) =>
+                  updateSettings({ ...settings, max_height: parseInt(v, 10) })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">最高画质</SelectItem>
+                  <SelectItem value="2160">4K (2160p)</SelectItem>
+                  <SelectItem value="1440">2K (1440p)</SelectItem>
+                  <SelectItem value="1080">1080p</SelectItem>
+                  <SelectItem value="720">720p</SelectItem>
+                  <SelectItem value="480">480p</SelectItem>
+                  <SelectItem value="360">360p</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
-          {/* 并发数 */}
-          <div className="space-y-2">
-            <Label>同时下载数</Label>
-            <Select
-              value={settings.max_concurrent.toString()}
-              onValueChange={handleConcurrentChange}
-            >
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="0">无限制</SelectItem>
-                <SelectItem value="1">1 个</SelectItem>
-                <SelectItem value="2">2 个</SelectItem>
-                <SelectItem value="3">3 个</SelectItem>
-                <SelectItem value="5">5 个</SelectItem>
-                <SelectItem value="10">10 个</SelectItem>
-                <SelectItem value="20">20 个</SelectItem>
-                <SelectItem value="50">50 个</SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="space-y-2">
+              <Label>同时下载数</Label>
+              <Select
+                value={settings.max_concurrent.toString()}
+                onValueChange={handleConcurrentChange}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">无限制</SelectItem>
+                  <SelectItem value="1">1 个</SelectItem>
+                  <SelectItem value="2">2 个</SelectItem>
+                  <SelectItem value="3">3 个</SelectItem>
+                  <SelectItem value="5">5 个</SelectItem>
+                  <SelectItem value="10">10 个</SelectItem>
+                  <SelectItem value="20">20 个</SelectItem>
+                  <SelectItem value="50">50 个</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label>失败重试次数</Label>
+              <Select
+                value={Number(settings.max_retries ?? 2).toString()}
+                onValueChange={(v) =>
+                  updateSettings({ ...settings, max_retries: parseInt(v, 10) })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">不重试</SelectItem>
+                  <SelectItem value="1">1 次</SelectItem>
+                  <SelectItem value="2">2 次（默认）</SelectItem>
+                  <SelectItem value="3">3 次</SelectItem>
+                  <SelectItem value="5">5 次</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
           {/* 文件名组成六开关（2026-12-02）：拼接顺序按勾选顺序 */}
@@ -2784,6 +3110,15 @@ const TaskRow = memo(function TaskRow({
             {task.error_msg && (
               <p className="text-xs text-destructive mt-1 line-clamp-2 break-all">
                 {task.error_msg}
+              </p>
+            )}
+            {task.status === "error" && task.advice && (
+              <p
+                className="text-xs text-amber-600 dark:text-amber-400 mt-0.5 break-all"
+                title={task.advice}
+              >
+                <LuLightbulb className="w-3 h-3 inline mr-1 -mt-px" />
+                {task.advice}
               </p>
             )}
           </div>

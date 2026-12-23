@@ -1579,6 +1579,10 @@ pub struct BwbrowserProxy {
   pub created_at: Option<String>,
   #[serde(deserialize_with = "deserialize_int_or_string", default)]
   pub updated_at: Option<String>,
+  #[serde(deserialize_with = "deserialize_int_or_string", default)]
+  pub user_name: Option<String>,
+  #[serde(deserialize_with = "deserialize_int_or_string", default)]
+  pub deleted_at: Option<String>,
 }
 
 /// list_proxies 响应
@@ -1840,6 +1844,191 @@ impl BwbrowserAuthManager {
     Ok(())
   }
 
+  /// 回收站：获取云端已删除（软删除）代理列表
+  pub async fn list_deleted_cloud_proxies(
+    &self,
+    company_id: Option<i64>,
+  ) -> Result<Vec<BwbrowserProxy>, String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let mut form_data = format!(
+      "action=list_deleted_proxies&username={}&password={}",
+      urlencode(&username),
+      urlencode(&password)
+    );
+    if let Some(cid) = company_id {
+      form_data.push_str(&format!("&company_id={}", cid));
+    }
+
+    let resp = self
+      .client
+      .post(BWBROWSER_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+
+    let status = resp.status();
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: BwbrowserProxyListResponse = parse_api_response("list_deleted_proxies", status, &body)?;
+
+    if !result.success {
+      let msg = result
+        .message
+        .unwrap_or_else(|| "获取回收站列表失败".to_string());
+      return Err(msg);
+    }
+
+    Ok(result.proxies.unwrap_or_default())
+  }
+
+  /// 回收站：恢复代理（deleted_at 置空，重新出现在代理列表）
+  pub async fn restore_cloud_proxy(&self, proxy_id: i64) -> Result<(), String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let form_data = format!(
+      "action=restore_proxy&username={}&password={}&proxy_id={}",
+      urlencode(&username),
+      urlencode(&password),
+      proxy_id
+    );
+
+    let resp = self
+      .client
+      .post(BWBROWSER_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: serde_json::Value = parse_body("api", &body)?;
+
+    let success = result
+      .get("success")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !success {
+      let msg = result
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("恢复代理失败");
+      return Err(msg.to_string());
+    }
+
+    self.invalidate_proxy_cache();
+    Ok(())
+  }
+
+  /// 回收站：彻底删除单个代理（物理删除，不可恢复）
+  pub async fn purge_cloud_proxy(&self, proxy_id: i64) -> Result<(), String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let form_data = format!(
+      "action=purge_proxy&username={}&password={}&proxy_id={}",
+      urlencode(&username),
+      urlencode(&password),
+      proxy_id
+    );
+
+    let resp = self
+      .client
+      .post(BWBROWSER_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: serde_json::Value = parse_body("api", &body)?;
+
+    let success = result
+      .get("success")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !success {
+      let msg = result
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("彻底删除失败");
+      return Err(msg.to_string());
+    }
+
+    Ok(())
+  }
+
+  /// 回收站：清空（按当前权限范围内全部物理删除），返回删除数量
+  pub async fn purge_all_cloud_proxies(&self, company_id: Option<i64>) -> Result<usize, String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    let mut form_data = format!(
+      "action=purge_all_proxies&username={}&password={}",
+      urlencode(&username),
+      urlencode(&password)
+    );
+    if let Some(cid) = company_id {
+      form_data.push_str(&format!("&company_id={}", cid));
+    }
+
+    let resp = self
+      .client
+      .post(BWBROWSER_API_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: serde_json::Value = parse_body("api", &body)?;
+
+    let success = result
+      .get("success")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !success {
+      let msg = result
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("清空回收站失败");
+      return Err(msg.to_string());
+    }
+
+    self.invalidate_proxy_cache();
+    let purged = result
+      .get("purged")
+      .and_then(|v| v.as_u64())
+      .unwrap_or(0) as usize;
+    Ok(purged)
+  }
+
   /// 仅同步代理的地理信息（国家/城市/时区）到云端，不动其它代理配置。
   /// 用于「测试代理」成功后自动回传探测到的国家。
   pub async fn sync_proxy_geo(
@@ -1901,6 +2090,64 @@ impl BwbrowserAuthManager {
     }
     self.invalidate_proxy_cache();
     log_bwbrowser("sync_proxy_geo", "  ✓ 回传成功");
+    Ok(())
+  }
+
+  /// 删除云端账号（软删除 → 进入服务器 PHP 账号管理页回收站，可恢复/彻底删除）
+  pub async fn delete_cloud_account(
+    &self,
+    account_id: i64,
+    company_id: Option<i64>,
+  ) -> Result<(), String> {
+    let (username, password) = self
+      .get_credentials()
+      .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+
+    log_bwbrowser(
+      "delete_account",
+      &format!("→ 删除云端账号: id={}, user={}", account_id, username),
+    );
+
+    let mut form_data = format!(
+      "action=delete&username={}&password={}&account_id={}",
+      urlencode(&username),
+      urlencode(&password),
+      account_id
+    );
+    if let Some(cid) = company_id {
+      form_data.push_str(&format!("&company_id={}", cid));
+    }
+
+    let resp = self
+      .client
+      .post(SIMPRINT_ACCOUNTS_URL)
+      .header("Content-Type", "application/x-www-form-urlencoded")
+      .body(form_data)
+      .send()
+      .await
+      .map_err(|e| format!("网络请求失败: {}", e))?;
+
+    let body = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    let result: serde_json::Value = parse_body("api", &body)?;
+
+    let success = result
+      .get("success")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    if !success {
+      let msg = result
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("删除账号失败");
+      log_bwbrowser_error("delete_account", msg);
+      return Err(msg.to_string());
+    }
+
+    log_bwbrowser("delete_account", "✓ 已移入服务器回收站");
     Ok(())
   }
 
@@ -2503,11 +2750,19 @@ pub struct BwbrowserAccount {
   /// 列表渲染时子账号折叠进主账号展开区，顶层只显示主账号
   #[serde(default)]
   pub parent_id: Option<i64>,
-  /// 多母列表虚拟扩展行：同一子账号挂到第 2 个及以后母账号时，
-  /// 服务端以该母账号 id 附加一条重复行，前端据此在对应母展开区重复渲染。
-  /// None = 非虚拟扩展行（正常行 / 首母下的子行）
+  /// （已废弃 2026-12-23）多母列表虚拟扩展行标记：服务端已不再下发重复行，
+  /// 每个账号只出现一行；字段保留仅为兼容旧服务端响应
   #[serde(default)]
   pub virtual_parent: Option<i64>,
+  /// 🔗 双向关联计数（挂靠到谁 + 名下关联，去重后）（2026-12-23 关联账号改造）
+  #[serde(default)]
+  pub assoc_count: Option<i64>,
+  /// 🔗 名下关联的账号 id 列表（本账号作为 parent）
+  #[serde(default)]
+  pub assoc_child_ids: Option<Vec<i64>>,
+  /// 🔗 挂靠到的账号 id 列表（本账号作为 child，含首母 parent_id 兜底）
+  #[serde(default)]
+  pub assoc_parent_ids: Option<Vec<i64>>,
   /// 该账号的所有母账号名（多母用「、」连接，服务端从关系表聚合；非子账号为 null）。
   /// 列表行/编辑弹窗据此显示「👑 母账号」
   #[serde(default)]
@@ -2719,6 +2974,43 @@ pub async fn bwbrowser_adsense_options(
       parsed["message"]
         .as_str()
         .unwrap_or("获取 AdSense 历史值失败")
+        .to_string(),
+    );
+  }
+  Ok(parsed)
+}
+
+/// 🔗 关联账号双向明细（2026-12-23）：关联视图展开面板数据源。
+/// 服务端返回 parents（挂靠到谁）/ children（名下关联），权限口径与 list 一致。
+#[tauri::command]
+pub async fn bwbrowser_account_assocs(account_id: i64) -> Result<serde_json::Value, String> {
+  let (username, password) = BWBROWSER_AUTH
+    .get_credentials()
+    .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
+  let form_data = format!(
+    "action=assoc_view&username={}&password={}&account_id={}",
+    urlencode(&username),
+    urlencode(&password),
+    account_id,
+  );
+  let resp = BWBROWSER_AUTH
+    .http()
+    .post(SIMPRINT_ACCOUNTS_URL)
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .body(form_data)
+    .send()
+    .await
+    .map_err(|e| format!("请求失败: {}", e))?;
+  let body = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {}", e))?;
+  let parsed: serde_json::Value = parse_body("assoc_view", &body)?;
+  if !parsed["success"].as_bool().unwrap_or(false) {
+    return Err(
+      parsed["message"]
+        .as_str()
+        .unwrap_or("获取关联账号失败")
         .to_string(),
     );
   }
@@ -4204,6 +4496,10 @@ pub struct BwbrowserProxyItem {
   pub city: Option<String>,
   pub provider: Option<String>,
   pub is_cloud_managed: bool,
+  #[serde(default)]
+  pub user_name: Option<String>,
+  #[serde(default)]
+  pub deleted_at: Option<String>,
 }
 
 impl BwbrowserProxyItem {
@@ -4225,6 +4521,8 @@ impl BwbrowserProxyItem {
       city: sp.city.clone(),
       provider: sp.provider.clone(),
       is_cloud_managed: true,
+      user_name: sp.user_name.clone(),
+      deleted_at: sp.deleted_at.clone(),
     }
   }
 }
@@ -4281,6 +4579,51 @@ pub async fn bwbrowser_sync_proxy(
 #[tauri::command]
 pub async fn bwbrowser_delete_proxy(proxy_id: i64) -> Result<(), String> {
   BWBROWSER_AUTH.delete_cloud_proxy(proxy_id).await
+}
+
+/// 删除云端账号（软删除 → 服务器 PHP 账号管理页回收站）
+#[tauri::command]
+pub async fn bwbrowser_delete_account(
+  account_id: i64,
+  company_id: Option<i64>,
+) -> Result<(), String> {
+  BWBROWSER_AUTH
+    .delete_cloud_account(account_id, company_id)
+    .await
+}
+
+/// 回收站：已删除代理列表
+#[tauri::command]
+pub async fn bwbrowser_list_deleted_proxies(
+  company_id: Option<i64>,
+) -> Result<Vec<BwbrowserProxyItem>, String> {
+  let proxies = BWBROWSER_AUTH
+    .list_deleted_cloud_proxies(company_id)
+    .await?;
+  Ok(
+    proxies
+      .iter()
+      .map(BwbrowserProxyItem::from_bwbrowser)
+      .collect(),
+  )
+}
+
+/// 回收站：恢复代理
+#[tauri::command]
+pub async fn bwbrowser_restore_proxy(proxy_id: i64) -> Result<(), String> {
+  BWBROWSER_AUTH.restore_cloud_proxy(proxy_id).await
+}
+
+/// 回收站：彻底删除单个代理
+#[tauri::command]
+pub async fn bwbrowser_purge_proxy(proxy_id: i64) -> Result<(), String> {
+  BWBROWSER_AUTH.purge_cloud_proxy(proxy_id).await
+}
+
+/// 回收站：清空，返回彻底删除数量
+#[tauri::command]
+pub async fn bwbrowser_purge_all_proxies(company_id: Option<i64>) -> Result<usize, String> {
+  BWBROWSER_AUTH.purge_all_cloud_proxies(company_id).await
 }
 
 /// 测试代理成功后自动回传探测到的国家/城市到云端
@@ -5404,12 +5747,13 @@ pub async fn bwbrowser_set_child_relation(
   parent_id: i64,
   child_id: i64,
   on: bool,
+  role: Option<String>,
 ) -> Result<(), String> {
   let (username, password) = BWBROWSER_AUTH
     .get_credentials()
     .ok_or_else(|| "未登录，请先登录云端账号".to_string())?;
 
-  let form_data = format!(
+  let mut form_data = format!(
     "action=set_child_relation&username={}&password={}&parent_id={}&child_id={}&on={}",
     urlencode(&username),
     urlencode(&password),
@@ -5417,6 +5761,9 @@ pub async fn bwbrowser_set_child_relation(
     child_id,
     if on { 1 } else { 0 }
   );
+  if let Some(r) = role {
+    form_data.push_str(&format!("&role={}", urlencode(&r)));
+  }
 
   log_bwbrowser(
     "set_child_relation",
@@ -7414,6 +7761,49 @@ pub(crate) fn account_profile_name(account_name: &str, account_id: i64) -> Strin
   }
 }
 
+/// 查找账号对应的本地 profile（按「账号名_id」大小写不敏感匹配）。
+fn find_account_profile(
+  account_name: &str,
+  account_id: i64,
+) -> Option<crate::profile::types::BrowserProfile> {
+  let pm = crate::profile::manager::ProfileManager::instance();
+  let lookup_name = account_profile_name(account_name, account_id);
+  match pm.list_profiles() {
+    Ok(profiles) => profiles
+      .into_iter()
+      .find(|p| p.name.to_lowercase() == lookup_name.to_lowercase()),
+    Err(_) => None,
+  }
+}
+
+/// 账号浏览器已在运行时，把已有窗口弹出到前台并返回 true（调用方直接返回，不再启动）。
+async fn focus_existing_account_browser(
+  app_handle: &tauri::AppHandle,
+  account_name: &str,
+  account_id: i64,
+) -> bool {
+  let Some(profile) = find_account_profile(account_name, account_id) else {
+    return false;
+  };
+  if !matches!(
+    crate::profile::manager::ProfileManager::instance()
+      .check_browser_status(app_handle.clone(), &profile)
+      .await,
+    Ok(true)
+  ) {
+    return false;
+  }
+  let focused = crate::window_focus::focus_running_browser_window(&profile).await;
+  log_bwbrowser(
+    "launch_account",
+    &format!(
+      "  账号 {account_name} 浏览器已在运行，跳过重复启动；弹出已有窗口: {}",
+      if focused { "成功" } else { "未找到窗口" }
+    ),
+  );
+  true
+}
+
 fn account_window_label(account_name: &str, phone_id: Option<&str>) -> String {
   let phone_id = phone_id.unwrap_or("").trim();
   if phone_id.is_empty() {
@@ -8042,6 +8432,12 @@ async fn launch_account_impl(
     ),
   );
 
+  // 0.0 快速路径：账号浏览器已启动 → 不拉取账号详情、不重复启动，
+  //     直接把已有浏览器窗口弹出到前台（再次点击启动的预期行为）。
+  if focus_existing_account_browser(&app_handle, &account_name, account_id).await {
+    return Ok("ALREADY_RUNNING".to_string());
+  }
+
   // 真实启动进度：按步骤向后端前端广播百分比，替代前端的模拟动画
   let emit_app = app_handle.clone();
   let emit_progress = |pct: u32, label: &str| {
@@ -8126,33 +8522,15 @@ async fn launch_account_impl(
   //     本地 profile 里的 node: 旧值会被这里覆盖并回写，跨电脑改节点才能立即生效。
   emit_progress(8, "已获取账号信息");
 
-  // 0.6 防重复启动：该账号的本地 profile 浏览器已在运行时直接返回，
-  //     不再 spawn 第二个内核实例——重复 spawn 撞 user-data-dir 锁，
+  // 0.6 防重复启动：该账号的本地 profile 浏览器已在运行时直接把已有窗口弹出到前台
+  //     并返回，不再 spawn 第二个内核实例——重复 spawn 撞 user-data-dir 锁，
   //     任务栏表现为新窗口一闪而过。所有启动入口（云端账号页/视频下载页/
-  //     爆文库绑定入口）统一由此兜底。
-  //     注意：list_profiles 的 Err 是 Box<dyn StdError>（非 Send），必须用
-  //     match 在 await 前终结，不能让 if-let 的临时值跨越 .await。
+  //     爆文库绑定入口）统一由此兜底。快速路径已按前端传入的账号名查过一次，
+  //     这里只在服务端账号名与传入名不同（账号改名）时再查一次。
+  if server_account_name != account_name
+    && focus_existing_account_browser(&app_handle, &server_account_name, account_id).await
   {
-    let pm = crate::profile::manager::ProfileManager::instance();
-    let lookup_name = account_profile_name(&server_account_name, account_id);
-    let existing = match pm.list_profiles() {
-      Ok(profiles) => profiles
-        .into_iter()
-        .find(|p| p.name.to_lowercase() == lookup_name.to_lowercase()),
-      Err(_) => None,
-    };
-    if let Some(profile) = existing {
-      if matches!(
-        pm.check_browser_status(app_handle.clone(), &profile).await,
-        Ok(true)
-      ) {
-        log_bwbrowser(
-          "launch_account",
-          &format!("  账号 {server_account_name} 浏览器已在运行，跳过重复启动"),
-        );
-        return Ok("ALREADY_RUNNING".to_string());
-      }
-    }
+    return Ok("ALREADY_RUNNING".to_string());
   }
 
   // 1. 处理代理
@@ -11329,6 +11707,18 @@ async fn inject_cloud_cookies_after_launch(
       "⚠ 预取阶段云端 Cookie 探测已失效，跳过注入，会话需重新登录",
     );
     should_inject = false;
+  } else if should_inject
+    && local_health.is_some()
+    && cloud_score.as_ref().is_some_and(|s| s.definite_logged_in)
+  {
+    // 本地会话已被 URL 铁证判死、云端评分又确定登录：此时注入前的云端 HTTP
+    // 探测既挡不住 CookieMismatch（模糊信号不否决注入），又多耗 ~2 秒代理请求。
+    // 直接注入并由注入后的 URL 铁证裁决；若云端会话实际已死，注入后探针会
+    // 改标 Expired 让 autofill 继续值守，恢复路径不受影响。
+    log_bwbrowser(
+      "inject_cookies",
+      "本地会话已判失效且云端 Cookie 确定登录，跳过注入前 HTTP 探测（注入后由 URL 铁证裁决）",
+    );
   } else if should_inject {
     if let Some(ref cloud_text) = cloud_cookie_text {
       let cloud_val = serde_json::from_str::<serde_json::Value>(cloud_text)
@@ -11521,8 +11911,14 @@ async fn inject_cloud_cookies_after_launch(
   const MAX_MISMATCH_FREE: u32 = 60;
   let mut mismatch_free_count: u32 = 0;
 
+  // 注入/恢复流程本身已经完成了一次 URL 铁证探测，无需再先空等 3 秒才做
+  // 首次健康检查；首次立即探测，之后维持 3 秒节奏（continue 分支同样受控）。
+  let mut first_login_probe = true;
   loop {
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    if !first_login_probe {
+      tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    first_login_probe = false;
 
     // 浏览器已关闭：停止，不回传 cookie
     let pm = crate::profile::manager::ProfileManager::instance();

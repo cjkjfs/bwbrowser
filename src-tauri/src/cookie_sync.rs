@@ -959,6 +959,12 @@ pub async fn inject_cookies_via_cdp(
   let target = cdp_target::resolve(profile)
     .await
     .map_err(|e| CdpError::Unreachable(e.to_string()))?;
+  // 本连接的页面级 socket：Runtime.evaluate 被 Wayfern 授权网关拦时，
+  // 导航守卫靠它从 HTTP /json 按 target id 反查当前页 URL（见 read_current_page_url）。
+  let conn_ws_url = match &target {
+    CdpTarget::Local { ws_url } => Some(ws_url.clone()),
+    CdpTarget::Remote { .. } => None,
+  };
   let mut conn = target.connect().await?;
 
   // Step 0: Enable Network domain (required by some CDP implementations)
@@ -1070,24 +1076,11 @@ pub async fn inject_cookies_via_cdp(
     // 第一个页是恢复的旧标签：全浏览器里若有标签页已停在目标页，只刷新
     // 那一个；实在没有才把当前页导航过去。
     // 注意必须用现有连接问 location.href——本连接占用的页面在 /json 里
-    // 没有 webSocketDebuggerUrl，list_local_pages 看不到它。
-    let cur_url = conn
-      .call(
-        900u64,
-        "Runtime.evaluate",
-        serde_json::json!({
-          "expression": "location.href",
-          "returnByValue": true,
-        }),
-      )
-      .await
-      .ok()
-      .and_then(|v| {
-        v.get("result")
-          .and_then(|r| r.get("value"))
-          .and_then(Value::as_str)
-          .map(str::to_string)
-      });
+    // 没有 webSocketDebuggerUrl，list_local_pages 看不到它。2026-12-17 起
+    // 改走 read_current_page_url：/json 按 target id 反查（id/url 字段不受
+    // 占用影响），evaluate 只作远端会话兜底——Wayfern 授权网关拦 evaluate
+    //（-32000），URL 读不到会让守卫 fail-open 盲发导航、劫持派生标签。
+    let cur_url = read_current_page_url(profile, conn_ws_url.as_deref(), &mut conn, 900u64).await;
     let on_target = cur_url
       .as_deref()
       .map(|c| same_host_url(c, nav_target))
@@ -1122,6 +1115,17 @@ pub async fn inject_cookies_via_cdp(
       })
     {
       let _ = reload_page_socket(&p.ws_url, nav_target).await;
+    } else if !can_repurpose_page_for_nav(cur_url.as_deref(), nav_target) {
+      // 当前连接占用的标签页停在无关站点（如派生平台 adsense.google.com）：
+      // 不许把它整页导航到目标平台——YouTube 死会话被 302 到 accounts.google.com
+      // 且标签被 autofill 占用时，CDP 解析会落到别的标签页上，直接导航会劫持
+      // 派生平台标签（2026-12-16 用户反馈）。
+      crate::bwbrowser_cloud::log_bwbrowser(
+        "cookie_sync",
+        &format!(
+          "跳过导航到 {nav_target}：当前标签页停在无关站点，避免劫持派生平台/其他标签"
+        ),
+      );
     } else {
       let _ = conn
         .call(901u64, "Page.enable", serde_json::json!({}))
@@ -1146,14 +1150,15 @@ pub async fn navigate_to_url(profile: &BrowserProfile, url: &str) -> Result<(), 
   ensure_docked_at_url(profile, url).await
 }
 
-/// 全量 `/json` 页面 URL 清单（不看 `webSocketDebuggerUrl`）。
+/// `/json` 全量 page 条目（target id + url）。
 ///
-/// 被其它 CDP 连接占用的页在 `/json` 里没有 `webSocketDebuggerUrl`，
-/// [`cdp_target::list_local_pages`] 会把这类页整个滤掉——但它们的 `url`
-/// 字段始终在。判断「浏览器里是否已有标签页停在目标 URL」必须数上它们：
-/// 启动页正被占用时漏判，收尾就会对着另一个标签页再 `Page.navigate` 一遍。
+/// 纯 HTTP 直读，不走 Wayfern 内核的 CDP 授权网关——`Runtime.evaluate` 在
+/// Wayfern 浏览器里被授权服务拦成 `-32000 authorization service temporarily
+/// unavailable`（2026-12-17 实测，autofill watcher 与 cookie_sync 的 evaluate
+/// 全部失效），而 Network.*/Page.* 放行。任何「读当前页 URL」的判断都必须
+/// 以这条 HTTP 路线为主，evaluate 只当远端会话的兜底。
 /// 返回 `None` 表示清单读不到（远端会话 / 浏览器未起），由调用方兜底。
-async fn all_local_page_urls(profile: &BrowserProfile) -> Option<Vec<String>> {
+async fn all_local_page_entries(profile: &BrowserProfile) -> Option<Vec<(String, String)>> {
   let port = cdp_target::local_cdp_port_for(profile).await?;
   let listing = format!("http://127.0.0.1:{port}/json");
   let client = reqwest::Client::new();
@@ -1168,9 +1173,74 @@ async fn all_local_page_urls(profile: &BrowserProfile) -> Option<Vec<String>> {
     targets
       .iter()
       .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-      .filter_map(|t| t.get("url").and_then(Value::as_str).map(str::to_string))
+      .filter_map(|t| {
+        let id = t.get("id").and_then(Value::as_str)?.to_string();
+        let url = t.get("url").and_then(Value::as_str)?.to_string();
+        Some((id, url))
+      })
       .collect(),
   )
+}
+
+/// 全量 `/json` 页面 URL 清单（不看 `webSocketDebuggerUrl`）。
+///
+/// 被其它 CDP 连接占用的页在 `/json` 里没有 `webSocketDebuggerUrl`，
+/// [`cdp_target::list_local_pages`] 会把这类页整个滤掉——但它们的 `url`
+/// 字段始终在。判断「浏览器里是否已有标签页停在目标 URL」必须数上它们：
+/// 启动页正被占用时漏判，收尾就会对着另一个标签页再 `Page.navigate` 一遍。
+async fn all_local_page_urls(profile: &BrowserProfile) -> Option<Vec<String>> {
+  let entries = all_local_page_entries(profile).await?;
+  Some(entries.into_iter().map(|(_, url)| url).collect())
+}
+
+/// 从页面级 ws_url 提取 CDP target id（`ws://127.0.0.1:{port}/devtools/page/{id}`）。
+fn target_id_from_ws_url(ws_url: &str) -> Option<&str> {
+  let id = ws_url.rsplit('/').next().unwrap_or("");
+  if id.is_empty() {
+    None
+  } else {
+    Some(id)
+  }
+}
+
+/// 读「当前 CDP 连接所连页面」的 URL，供导航防劫持守卫用。
+///
+/// 首选 HTTP `/json` 按 target id 匹配（本连接的页面 socket 里就带着 id，
+/// 且 `id`/`url` 字段不受占用影响——被占用只少 `webSocketDebuggerUrl`）。
+/// evaluate 会被 Wayfern 授权网关拦（-32000），只当清单读不到（远端会话等）
+/// 时的兜底；两者都拿不到时返回 `None`，由守卫决定放行与否。
+async fn read_current_page_url(
+  profile: &BrowserProfile,
+  conn_ws_url: Option<&str>,
+  conn: &mut CdpConnection,
+  evaluate_cmd_id: u64,
+) -> Option<String> {
+  if let Some(ws) = conn_ws_url {
+    if let Some(id) = target_id_from_ws_url(ws) {
+      if let Some(entries) = all_local_page_entries(profile).await {
+        if let Some((_, url)) = entries.into_iter().find(|(eid, _)| eid == id) {
+          return Some(url);
+        }
+      }
+    }
+  }
+  conn
+    .call(
+      evaluate_cmd_id,
+      "Runtime.evaluate",
+      serde_json::json!({
+        "expression": "location.href",
+        "returnByValue": true,
+      }),
+    )
+    .await
+    .ok()
+    .and_then(|v| {
+      v.get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    })
 }
 
 /// 已在目标页就不动，不在才导航。
@@ -1227,7 +1297,30 @@ async fn navigate_to_url_force(profile: &BrowserProfile, url: &str) -> Result<()
   let target = cdp_target::resolve(profile)
     .await
     .map_err(|e| CdpError::Unreachable(e.to_string()))?;
+  // 本连接的页面级 socket：Runtime.evaluate 被 Wayfern 授权网关拦时，
+  // 导航守卫靠它从 HTTP /json 按 target id 反查当前页 URL（见 read_current_page_url）。
+  let conn_ws_url = match &target {
+    CdpTarget::Local { ws_url } => Some(ws_url.clone()),
+    CdpTarget::Remote { .. } => None,
+  };
   let mut conn = target.connect().await?;
+
+  // 导航前先读当前页 URL：解析落到无关标签页（派生平台等）时不许劫持导航
+  //（2026-12-16 用户反馈：YouTube 未登录时 AdSense 第二标签总被导到 YouTube）。
+  // 读取优先走 /json 按 target id 反查——Wayfern 授权网关拦 evaluate
+  //（-32000），evaluate 路线在 Wayfern 浏览器整条失效，URL 读不到会让守卫
+  // fail-open 盲发导航，正是 AdSense 仍被劫持的根因（2026-12-17 实测）。
+  let cur_url = read_current_page_url(profile, conn_ws_url.as_deref(), &mut conn, 880u64).await;
+  if !can_repurpose_page_for_nav(cur_url.as_deref(), url) {
+    let _ = conn.close().await;
+    crate::bwbrowser_cloud::log_bwbrowser(
+      "cookie_sync",
+      &format!(
+        "跳过导航到 {url}：解析到的标签页停在无关站点，避免劫持派生平台/其他标签"
+      ),
+    );
+    return Ok(());
+  }
 
   let _ = conn
     .call(CMD_RELOAD - 1, "Page.enable", serde_json::json!({}))
@@ -1303,6 +1396,38 @@ fn page_key(u: &str) -> String {
     s = rest.to_string();
   }
   s
+}
+
+/// 判断一个已连接的页面能否被改导航到目标 URL（防劫持无关标签页，2026-12-17）。
+///
+/// 只允许「属于本次启动的」页面被改导航：空白页、目标站本身、以及会话失效
+/// 后启动页被重定向到的 accounts.google.com 登录流程页。派生平台标签（如
+/// adsense.google.com）等无关站点一律不动——用户实测：YouTube 未登录时
+/// autofill watcher 占住启动标签页（该页在 /json 里没有
+/// webSocketDebuggerUrl），CDP 解析落到 AdSense 标签上被整页导航到 YouTube。
+///
+/// `current` 读不到时放行——本地浏览器的 URL 读取已改走 /json（不经
+/// Wayfern 授权网关，见 [`read_current_page_url`]），None 只剩「清单读不到
+/// （浏览器正在退出，导航本身也会失败）」或远端会话 evaluate 失效两种情况，
+/// 维持旧行为不会造成额外破坏。
+fn can_repurpose_page_for_nav(current: Option<&str>, target: &str) -> bool {
+  let Some(cur) = current else {
+    return true;
+  };
+  let c = cur.trim();
+  if c.is_empty()
+    || c.starts_with("about:")
+    || c.starts_with("chrome://newtab")
+    || c.starts_with("chrome://new-tab-page")
+  {
+    return true;
+  }
+  if same_host_url(c, target) {
+    return true;
+  }
+  // 启动标签页死会话的落点：accounts.google.com 登录流程页，推回目标页安全
+  c.contains("accounts.google.com")
+    && (c.contains("signin") || c.contains("ServiceLogin"))
 }
 
 /// Login check selectors fetched from the backend platform config.

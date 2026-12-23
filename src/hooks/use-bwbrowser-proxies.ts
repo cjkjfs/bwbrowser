@@ -17,6 +17,8 @@ export interface BwbrowserProxy {
   city?: string;
   provider?: string;
   is_cloud_managed: boolean;
+  user_name?: string;
+  deleted_at?: string;
 }
 
 interface UseBwbrowserProxiesReturn {
@@ -27,6 +29,10 @@ interface UseBwbrowserProxiesReturn {
   createProxy: (data: CreateProxyData) => Promise<number>;
   updateProxy: (proxyId: number, data: CreateProxyData) => Promise<void>;
   deleteProxy: (proxyId: number) => Promise<void>;
+  listDeletedProxies: (companyId?: number | null) => Promise<BwbrowserProxy[]>;
+  restoreProxy: (proxyId: number) => Promise<void>;
+  purgeProxy: (proxyId: number) => Promise<void>;
+  purgeAllProxies: (companyId?: number | null) => Promise<number>;
 }
 
 export interface CreateProxyData {
@@ -142,6 +148,47 @@ export function useBwbrowserProxies(
     [loadProxies],
   );
 
+  const listDeletedProxies = useCallback(
+    async (cid?: number | null): Promise<BwbrowserProxy[]> => {
+      const targetCompanyId = cid === undefined ? companyId : cid;
+      const result = await invoke<BwbrowserProxy[]>(
+        "bwbrowser_list_deleted_proxies",
+        { companyId: targetCompanyId ?? null },
+      );
+      return result || [];
+    },
+    [companyId],
+  );
+
+  const restoreProxy = useCallback(
+    async (proxyId: number): Promise<void> => {
+      await invoke("bwbrowser_restore_proxy", { proxyId });
+      try {
+        await invoke("bwbrowser_sync_proxies_to_local");
+      } catch (e) {
+        console.error("同步恢复到本地失败:", e);
+      }
+      await loadProxies();
+    },
+    [loadProxies],
+  );
+
+  const purgeProxy = useCallback(async (proxyId: number): Promise<void> => {
+    await invoke("bwbrowser_purge_proxy", { proxyId });
+  }, []);
+
+  const purgeAllProxies = useCallback(
+    async (cid?: number | null): Promise<number> => {
+      const targetCompanyId = cid === undefined ? companyId : cid;
+      const purged = await invoke<number>("bwbrowser_purge_all_proxies", {
+        companyId: targetCompanyId ?? null,
+      });
+      await loadProxies();
+      return purged;
+    },
+    [loadProxies, companyId],
+  );
+
   return {
     proxies,
     isLoading,
@@ -150,6 +197,10 @@ export function useBwbrowserProxies(
     createProxy,
     updateProxy,
     deleteProxy,
+    listDeletedProxies,
+    restoreProxy,
+    purgeProxy,
+    purgeAllProxies,
   };
 }
 

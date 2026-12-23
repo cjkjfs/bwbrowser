@@ -1970,7 +1970,9 @@ pub async fn probe_youtube_login_via_page_urls(
   profile: &crate::profile::BrowserProfile,
 ) -> YoutubeRedirectProbe {
   const POLL_TOTAL: Duration = Duration::from_secs(20);
-  const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+  // 700ms 足够区分「正在重定向」与「最终落点」，连续 2 轮 = 1.4s 才判未登录，
+  // 比原来的 1500ms（2 轮 3s）更快确认恢复登录，又不放宽防误判门槛。
+  const POLL_INTERVAL: Duration = Duration::from_millis(700);
 
   let ws_url = match crate::cdp_target::resolve(profile).await {
     Ok(crate::cdp_target::CdpTarget::Local { ws_url }) => ws_url,

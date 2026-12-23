@@ -40,6 +40,7 @@ import {
   LuSearch,
   LuSettings2,
   LuStickyNote,
+  LuTag,
   LuTrash2,
   LuUserCheck,
   LuUserPlus,
@@ -115,6 +116,10 @@ import { useBwbrowserCompany } from "@/hooks/use-bwbrowser-company";
 import type { BwbrowserEnvironment } from "@/hooks/use-bwbrowser-environments";
 import { BWBROWSER_ENV_DELETED_EVENT } from "@/hooks/use-bwbrowser-environments";
 import { useBwbrowserPermissions } from "@/hooks/use-bwbrowser-permissions";
+import {
+  togglePinnedAccount,
+  usePinnedAccountIds,
+} from "@/hooks/use-pinned-accounts";
 import { useProxyEvents } from "@/hooks/use-proxy-events";
 import { translateBackendError } from "@/lib/backend-errors";
 import { CLOUD_ROOT } from "@/lib/cloud-config";
@@ -415,20 +420,6 @@ function getPlatformLabel(platform: string): string {
 // 平台按显示名的拼音排序（Intl 中文排序即拼音序，WebView 原生支持）
 const zhCollator = new Intl.Collator("zh-Hans-CN");
 
-// 展开母账号的家族高亮色（2026-12-01）：母账号展开后其行与子账号行同色，
-// 页内多个展开的母账号按展开顺序依次取色（互不重复，超过 8 个循环）。
-// 浅色模式用 100 系淡底、深色模式用 400 系低透明度，保证两种主题都可读。
-const FAMILY_EXPAND_COLORS = [
-  "bg-sky-100/80 dark:bg-sky-400/15",
-  "bg-rose-100/80 dark:bg-rose-400/15",
-  "bg-violet-100/80 dark:bg-violet-400/15",
-  "bg-teal-100/80 dark:bg-teal-400/15",
-  "bg-orange-100/80 dark:bg-orange-400/15",
-  "bg-lime-100/80 dark:bg-lime-400/15",
-  "bg-fuchsia-100/80 dark:bg-fuchsia-400/15",
-  "bg-cyan-100/80 dark:bg-cyan-400/15",
-];
-
 function _formatNumber(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -481,12 +472,15 @@ function ComboWithHistoryInput({
   options,
   placeholder,
   type = "text",
+  note,
 }: {
   value: string;
   onChange: (v: string) => void;
   options: string[];
   placeholder?: string;
   type?: string;
+  /** 可选：每个选项下方的辅助说明（如 AdSense 的「谁在用」标注） */
+  note?: (v: string) => string;
 }) {
   const [open, setOpen] = useState(false);
   const list = options.filter((o) => o !== value.trim());
@@ -514,19 +508,28 @@ function ComboWithHistoryInput({
           <div className="border-b px-2 py-1 text-[10px] text-muted-foreground">
             已设置过的值（点击填入）
           </div>
-          {list.map((v) => (
-            <button
-              key={v}
-              type="button"
-              className="block w-full truncate px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
-              onClick={() => {
-                onChange(v);
-                setOpen(false);
-              }}
-            >
-              {v}
-            </button>
-          ))}
+          {list.map((v) => {
+            const noteText = note ? note(v) : "";
+            return (
+              <button
+                key={v}
+                type="button"
+                title={noteText ? `${v}\n${noteText}` : v}
+                className="block w-full px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+                onClick={() => {
+                  onChange(v);
+                  setOpen(false);
+                }}
+              >
+                <span className="block truncate">{v}</span>
+                {noteText && (
+                  <span className="block truncate text-[10px] font-normal text-amber-600 dark:text-amber-400">
+                    {noteText}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
@@ -1069,14 +1072,24 @@ export function BwbrowserCloudAccountsDialog({
     keyword,
     serverSort,
     setServerSort,
-    togglePin,
-    isPinned,
     isManager,
     isSuperAdmin,
     canViewPassword,
     canView2FA,
     canViewSMS,
   } = useBwbrowserAccounts(selectedCompanyId);
+
+  // 📌 置顶（2026-12-23 最终版）：仅通过账号名称右侧按钮置顶/取消，
+  // 置顶账号在顶部「工具库」右侧按置顶顺序展示；列表本身无任何置顶效果。
+  const pinnedIds = usePinnedAccountIds(selectedCompanyId);
+  const togglePin = useCallback(
+    (accountId: number) => togglePinnedAccount(selectedCompanyId, accountId),
+    [selectedCompanyId],
+  );
+  const isPinned = useCallback(
+    (accountId: number) => pinnedIds.includes(accountId),
+    [pinnedIds],
+  );
 
   // 🌐 节点IP列实测落地 IP（2026-12-12）：账号 proxy_node 是入口串
   // （vless URI / 域名:端口），这里批量实测真实出口 IP 缓存展示。
@@ -1156,6 +1169,13 @@ export function BwbrowserCloudAccountsDialog({
     emails: string[];
     pub_ids: string[];
     pairs?: { email: string; pub_id: string }[];
+    usage?: {
+      id: number;
+      account_name: string;
+      owner_name: string;
+      email: string;
+      pub_id: string;
+    }[];
   }>({ emails: [], pub_ids: [] });
 
   // 💳 AdSense 历史值（点击选择）：已加载账号页内去重 ∪ 服务端全公司去重值
@@ -1191,6 +1211,32 @@ export function BwbrowserCloudAccountsDialog({
     }
     return m;
   }, [accounts, adsenseAllOptions]);
+
+  // 💳 AdSense 谁在用（2026-12-22）：下拉选项后标注「归属人（账号名）」并统计账号/归属人数；
+  // 排除当前编辑账号自身，邮箱与 pub_id 任一匹配即视为同一 AdSense
+  const adsenseUsageNote = useCallback(
+    (val: string, excludeId?: number) => {
+      const v = val.trim().toLowerCase();
+      if (!v) return "";
+      const rows = (adsenseAllOptions.usage ?? []).filter(
+        (r) =>
+          r.id !== excludeId &&
+          ((r.email && r.email.trim().toLowerCase() === v) ||
+            (r.pub_id && r.pub_id.trim().toLowerCase() === v)),
+      );
+      if (!rows.length) return "";
+      const owners = new Set(
+        rows.map((r) => r.owner_name.trim() || "未设归属人"),
+      );
+      const items = rows
+        .map(
+          (r) => `${r.owner_name.trim() || "未设归属人"}（${r.account_name}）`,
+        )
+        .join("、");
+      return `${rows.length} 个账号在用（${owners.size} 位归属人）：${items}`;
+    },
+    [adsenseAllOptions],
+  );
 
   // 切换公司时重置会跨公司裸漏的筛选（2026-12-04）：
   // - sectorFilter 是本地 state，hook 不会重置——上个公司选过赛道，切到没该赛道账号的公司
@@ -1344,6 +1390,15 @@ export function BwbrowserCloudAccountsDialog({
   const [remarkText, setRemarkText] = useState("");
   const [remarkAppend, setRemarkAppend] = useState(true);
   const [isSavingRemark, setIsSavingRemark] = useState(false);
+  // 批量加标签弹窗（2026-12-17）
+  const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
+  const [tagsDialogTargets, setTagsDialogTargets] = useState<
+    BwbrowserAccount[]
+  >([]);
+  const [tagsText, setTagsText] = useState("");
+  const [tagsAppend, setTagsAppend] = useState(true);
+  const [isSavingTags, setIsSavingTags] = useState(false);
+  const [isBatchDeleting, setIsBatchDeleting] = useState(false);
   const [phoneIdDialogOpen, setPhoneIdDialogOpen] = useState(false);
   const [phoneIdDialogTargets, setPhoneIdDialogTargets] = useState<
     BwbrowserAccount[]
@@ -1397,6 +1452,13 @@ export function BwbrowserCloudAccountsDialog({
       emails?: string[];
       pub_ids?: string[];
       pairs?: { email: string; pub_id: string }[];
+      usage?: {
+        id: number;
+        account_name: string;
+        owner_name: string;
+        email: string;
+        pub_id: string;
+      }[];
     }>("bwbrowser_adsense_options", {
       companyId: editAccount.company_id ?? selectedCompanyId,
     })
@@ -1406,6 +1468,15 @@ export function BwbrowserCloudAccountsDialog({
           emails: (r.emails ?? []).filter(Boolean),
           pub_ids: (r.pub_ids ?? []).filter(Boolean),
           pairs: (r.pairs ?? []).filter((p) => p.email && p.pub_id) as {
+            email: string;
+            pub_id: string;
+          }[],
+          usage: (r.usage ?? []).filter(
+            (u) => u.id > 0 && (u.email || u.pub_id),
+          ) as {
+            id: number;
+            account_name: string;
+            owner_name: string;
             email: string;
             pub_id: string;
           }[],
@@ -1513,8 +1584,29 @@ export function BwbrowserCloudAccountsDialog({
   const [fullCookieMsg, setFullCookieMsg] = useState("");
   // 「📥 数据迁移与备份」折叠开关（默认收起，点标题展开）
   const [editImportFolded, setEditImportFolded] = useState(true);
-  // 「👑 母账号」信息折叠开关（默认收起；子账号才显示此块，点标题展开）
+  // 「🔗 关联账号」信息折叠开关（2026-12-23 默认折叠：仅管理员可见，点击标题展开查看）
   const [editParentFolded, setEditParentFolded] = useState(true);
+  // 编辑弹窗双向关联明细（assoc_view）：不受列表分页/默认隐藏影响，完整展示挂靠与名下关联
+  const [editAssocs, setEditAssocs] = useState<{
+    parents: Array<{
+      id: number;
+      account_name: string;
+      platform?: string;
+      owner_name?: string;
+      device_id?: string;
+      login_account?: string;
+      role?: string;
+    }>;
+    children: Array<{
+      id: number;
+      account_name: string;
+      platform?: string;
+      owner_name?: string;
+      device_id?: string;
+      login_account?: string;
+      role?: string;
+    }>;
+  } | null>(null);
   // ===== 编辑账号：📱 扫码到手机（登录账号/密码二维码内联展开 + 2FA/短信自动刷新） =====
   // 折叠开关（默认收起）
   const [editQrFolded, setEditQrFolded] = useState(true);
@@ -2375,9 +2467,47 @@ export function BwbrowserCloudAccountsDialog({
   const handleOpenEdit = useCallback(
     async (account: BwbrowserAccount) => {
       setEditAccount(account);
+      setEditAssocs(null);
       setEditDetail(null);
       setEditLoading(true);
       setEditDialogOpen(true);
+      // 拉取服务端双向关联明细（挂靠 / 名下），与列表显隐、分页完全解耦
+      void invoke<{
+        parents?: Array<{
+          id: number;
+          account_name: string;
+          platform?: string;
+          owner_name?: string;
+          device_id?: string;
+          login_account?: string;
+          role?: string;
+        }>;
+        children?: Array<{
+          id: number;
+          account_name: string;
+          platform?: string;
+          owner_name?: string;
+          device_id?: string;
+          login_account?: string;
+          role?: string;
+        }>;
+      }>("bwbrowser_account_assocs", { accountId: account.id })
+        .then((r) =>
+          setEditAssocs({
+            parents: (r.parents ?? []).map((p) => ({
+              ...p,
+              role: p.role ?? "",
+            })),
+            children: (r.children ?? []).map((c) => ({
+              ...c,
+              role: c.role ?? "",
+            })),
+          }),
+        )
+        .catch(() => {
+          // 拉取失败时回退列表行自带的关联字段，不让编辑弹窗丢掉关联信息
+          setEditAssocs(null);
+        });
       // 重置扫码区状态：内联二维码收起、验证码清空（自动拉取由展开 effect 处理）
       setQrField(null);
       setQrSms({ code: "", error: "", time: "" });
@@ -2725,7 +2855,7 @@ export function BwbrowserCloudAccountsDialog({
       if (childErr) {
         showErrorToast(`部分子账号保存失败: ${childErr}`);
       } else {
-        showSuccessToast("子账号已保存");
+        showSuccessToast("关联账号已保存");
       }
       setChildDialogOpen(false);
       void refresh();
@@ -3178,6 +3308,136 @@ export function BwbrowserCloudAccountsDialog({
       setIsSavingRemark(false);
     }
   }, [remarkDialogTargets, remarkText, remarkAppend, refresh]);
+
+  // 批量加标签：逐个账号调 update_account_info（只传 tags）。
+  // 追加模式 = 原标签与新标签合并去重（逗号分隔）；不勾选 = 覆盖为新标签。
+  const handleBatchSetTags = useCallback(async () => {
+    const targets = tagsDialogTargets;
+    const text = tagsText.trim();
+    if (targets.length === 0) return;
+    if (!text) return;
+    setIsSavingTags(true);
+    let ok = 0;
+    const failed: string[] = [];
+    try {
+      const newTags = text
+        .split(/[,，、\s]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      for (const target of targets) {
+        let finalTags: string;
+        if (tagsAppend) {
+          const baseTags = (target.tags ?? "")
+            .split(/[,，、]+/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+          const merged = Array.from(new Set([...baseTags, ...newTags]));
+          finalTags = merged.join(",");
+        } else {
+          finalTags = newTags.join(",");
+        }
+        try {
+          await invoke("bwbrowser_update_account_info", {
+            accountId: target.id,
+            accountName: null,
+            loginAccount: null,
+            loginPassword: null,
+            remark: null,
+            tags: finalTags,
+            category: null,
+            pureUsername: null,
+            ownerId: null,
+            status: null,
+            phoneId: null,
+            bindPhone: null,
+            safeLink: null,
+            backupEmail: null,
+          });
+          ok += 1;
+        } catch (e) {
+          failed.push(
+            `${target.account_name || target.id}: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          );
+        }
+      }
+      if (targets.length === 1) {
+        if (failed.length > 0) {
+          showErrorToast(`加标签失败: ${failed[0]}`);
+        } else {
+          showSuccessToast("标签已保存");
+        }
+      } else if (failed.length === 0) {
+        showSuccessToast(`加标签完成：${ok} 个账号`);
+      } else {
+        showErrorToast(
+          `加标签：成功 ${ok} 个，失败 ${failed.length} 个 —— ${failed
+            .slice(0, 3)
+            .join("；")}${failed.length > 3 ? "…" : ""}`,
+        );
+      }
+      setTagsDialogOpen(false);
+      setTagsText("");
+      void refresh();
+    } finally {
+      setIsSavingTags(false);
+    }
+  }, [tagsDialogTargets, tagsText, tagsAppend, refresh]);
+
+  // 批量删除：逐个账号软删除进服务器 PHP 回收站（仅经理/超管可见）
+  const handleBatchDeleteAccounts = useCallback(
+    async (targets: BwbrowserAccount[]) => {
+      if (targets.length === 0) return;
+      const ok = await confirmDialog(
+        `确定删除选中的 ${targets.length} 个账号吗？\n\n` +
+          `将移入服务器账号管理页的回收站，可在回收站中恢复或彻底删除。`,
+        {
+          kind: "danger",
+          title: "批量删除账号",
+          okLabel: `删除 ${targets.length} 个`,
+          cancelLabel: "取消",
+        },
+      ).catch(() => false);
+      if (!ok) return;
+      setIsBatchDeleting(true);
+      let done = 0;
+      const failed: string[] = [];
+      try {
+        for (const target of targets) {
+          try {
+            await invoke("bwbrowser_delete_account", {
+              accountId: target.id,
+              companyId: selectedCompanyId ?? null,
+            });
+            done += 1;
+          } catch (e) {
+            failed.push(
+              `${target.account_name || target.id}: ${
+                e instanceof Error ? e.message : String(e)
+              }`,
+            );
+          }
+        }
+        if (failed.length === 0) {
+          showSuccessToast(`已移入回收站：${done} 个账号`, {
+            description: "服务器账号管理页（PHP 后台）可恢复或彻底删除",
+          });
+        } else {
+          showErrorToast(
+            `删除：成功 ${done} 个，失败 ${failed.length} 个 —— ${failed
+              .slice(0, 3)
+              .join("；")}${failed.length > 3 ? "…" : ""}`,
+          );
+        }
+        setSelectedIds({});
+        await refresh();
+      } finally {
+        setIsBatchDeleting(false);
+      }
+    },
+    [selectedCompanyId, refresh],
+  );
 
   const handleBatchSetPhoneId = useCallback(async () => {
     if (phoneIdDialogTargets.length === 0) return;
@@ -3787,34 +4047,38 @@ export function BwbrowserCloudAccountsDialog({
     }
   }, []);
 
-  // ========== 主/子账号树 ==========
-  // 子账号（parent_id 非空）折叠进主账号展开区，顶层只显示主账号；默认全收缩。
-  // 服务端排序保证子账号紧随主账号，普通用户也只看得到授权给自己的（服务端过滤）。
-  const [expandedAccountIds, setExpandedAccountIds] = useState<Set<number>>(
-    new Set(),
-  );
-  // 子账号平铺显示开关：开启后子账号也单独出现在列表顶层（带「子」徽章），
-  // 不再只折叠在母账号展开区里。纯显示层开关，不改动任何母子关系数据；
-  // localStorage 记住选择，下次打开沿用。
-  const SHOW_CHILDREN_FLAT_KEY = "bwbrowser_show_children_flat";
-  const [showChildrenFlat, setShowChildrenFlat] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(SHOW_CHILDREN_FLAT_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
-  const toggleShowChildrenFlat = useCallback(() => {
-    setShowChildrenFlat((prev) => {
-      const next = !prev;
+  // 删除云端账号（软删除 → 服务器 PHP 账号管理页回收站，可恢复）
+  const handleDeleteAccount = useCallback(
+    async (account: BwbrowserAccount) => {
+      const ok = await confirmDialog(
+        `确定删除账号「${account.account_name || account.id}」吗？\n\n` +
+          `将移入服务器账号管理页的回收站，可在回收站中恢复或彻底删除。`,
+        {
+          kind: "danger",
+          title: "删除账号",
+          okLabel: "删除",
+          cancelLabel: "取消",
+        },
+      ).catch(() => false);
+      if (!ok) return;
       try {
-        localStorage.setItem(SHOW_CHILDREN_FLAT_KEY, next ? "1" : "0");
-      } catch {
-        /* ignore */
+        await invoke("bwbrowser_delete_account", {
+          accountId: account.id,
+          companyId: selectedCompanyId ?? null,
+        });
+        showSuccessToast("已移入回收站", {
+          description: "服务器账号管理页（PHP 后台）可恢复或彻底删除",
+        });
+        setIsRefreshing(true);
+        await refresh();
+        setTimeout(() => setIsRefreshing(false), 500);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showErrorToast(`删除失败: ${msg}`);
       }
-      return next;
-    });
-  }, []);
+    },
+    [selectedCompanyId, refresh],
+  );
 
   // 母账号快速定位：待滚动定位的账号 id。列表数据包含该 id 时滚动到该行并高亮。
   const [locateTargetId, setLocateTargetId] = useState<number | null>(null);
@@ -3856,39 +4120,8 @@ export function BwbrowserCloudAccountsDialog({
     }
     return map;
   }, [accounts]);
-  const toggleAccountExpand = useCallback((accountId: number) => {
-    setExpandedAccountIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(accountId)) {
-        next.delete(accountId);
-      } else {
-        next.add(accountId);
-      }
-      return next;
-    });
-  }, []);
-  // 展开母账号 → 家族高亮色映射（2026-12-01）：按展开顺序取色保证页内
-  // 不同展开母账号颜色互不重复；只给确有子账号的母账号分配颜色。
-  // Set 迭代序 = 插入序，收起再展开会重新排队，视觉上直观。
-  const familyColorById = useMemo(() => {
-    const map = new Map<number, string>();
-    let i = 0;
-    for (const pid of expandedAccountIds) {
-      if (childAccountsByParent.has(pid)) {
-        map.set(pid, FAMILY_EXPAND_COLORS[i % FAMILY_EXPAND_COLORS.length]);
-        i += 1;
-      }
-    }
-    return map;
-  }, [expandedAccountIds, childAccountsByParent]);
-  // 当前结果集里存在的账号 id：折叠的前提是母账号可见。母账号被人员/平台
-  // 筛选掉（如子账号归属人与母账号不同）或分页跨页切开时，子账号再折叠
-  // 就会"总数有、列表空"——此时直接平铺显示。
-  const accountIdsInPage = useMemo(() => {
-    const ids = new Set<number>();
-    for (const a of accounts) ids.add(a.id);
-    return ids;
-  }, [accounts]);
+  // （2026-12-23 关联账号改造：家族高亮色与折叠前提判断已随平铺树模型一并移除——
+  // 每个账号一行、永远可见，展开仅用于关联视图的双向关联明细面板）
 
   // 节点IP列自适应宽度：按当前数据里最长节点展示串估算（font-mono text-xs
   // 约 7.2px/字符 + 国家徽章 50px + 间距/内边距 24px），下限 96 上限 320。
@@ -3943,11 +4176,36 @@ export function BwbrowserCloudAccountsDialog({
             <LuChevronsUpDown className="h-3 w-3 opacity-50" />
           </button>
         ),
-        cell: ({ row }) => (
-          <div className="font-mono text-xs text-muted-foreground">
-            {row.getValue("device_id") || "-"}
-          </div>
-        ),
+        cell: ({ row }) => {
+          // 点击手机编号=启动该账号浏览器（2026-12-16，与账号名称同款交互）
+          const v = String(row.getValue("device_id") ?? "");
+          if (!v) {
+            return (
+              <div className="font-mono text-xs text-muted-foreground">-</div>
+            );
+          }
+          const account = row.original;
+          return (
+            <button
+              type="button"
+              onClick={() => void handleLaunchAccount(account)}
+              disabled={account.launch_allowed === false}
+              title={
+                account.launch_allowed === false
+                  ? "超出当前套餐的启动配额，无法启动"
+                  : "点击启动浏览器"
+              }
+              className={cn(
+                "font-mono text-xs transition-colors",
+                account.launch_allowed === false
+                  ? "cursor-not-allowed text-muted-foreground/40"
+                  : "text-muted-foreground hover:text-primary hover:underline",
+              )}
+            >
+              {v}
+            </button>
+          );
+        },
         size: 70,
       },
       {
@@ -3983,12 +4241,29 @@ export function BwbrowserCloudAccountsDialog({
           );
         },
         cell: ({ row }) => {
+          // 点击粉丝量=启动该账号浏览器（2026-12-16，与账号名称同款交互）
           const followers = row.original.followers ?? 0;
+          const account = row.original;
           return (
-            <div className="flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
+            <button
+              type="button"
+              onClick={() => void handleLaunchAccount(account)}
+              disabled={account.launch_allowed === false}
+              title={
+                account.launch_allowed === false
+                  ? "超出当前套餐的启动配额，无法启动"
+                  : "点击启动浏览器"
+              }
+              className={cn(
+                "flex items-center gap-1 text-xs tabular-nums transition-colors",
+                account.launch_allowed === false
+                  ? "cursor-not-allowed text-muted-foreground/40"
+                  : "text-muted-foreground hover:text-primary hover:underline",
+              )}
+            >
               <LuUsers className="h-3 w-3 shrink-0" />
               {followers.toLocaleString()}
-            </div>
+            </button>
           );
         },
         size: 80,
@@ -4051,16 +4326,27 @@ export function BwbrowserCloudAccountsDialog({
           const toShort = inc.to.slice(5, 16);
           const shownHours = viewsDataHours ?? viewsMode;
           return (
-            <div
+            // 点击播放量=启动该账号浏览器（2026-12-16，与账号名称同款交互）
+            <button
+              type="button"
+              onClick={() => void handleLaunchAccount(row.original)}
+              disabled={row.original.launch_allowed === false}
+              title={
+                row.original.launch_allowed === false
+                  ? "超出当前套餐的启动配额，无法启动"
+                  : `点击启动浏览器；过去${shownHours}小时窗口：${fromShort} → ${toShort}`
+              }
               className={cn(
-                "flex items-center gap-1 text-xs tabular-nums",
+                "flex items-center gap-1 text-xs tabular-nums transition-colors",
                 v < 0 ? "text-red-500" : "text-muted-foreground",
+                row.original.launch_allowed === false
+                  ? "cursor-not-allowed opacity-40"
+                  : "hover:text-primary hover:underline",
               )}
-              title={`过去${shownHours}小时窗口：${fromShort} → ${toShort}`}
             >
               <LuPlay className="h-3 w-3 shrink-0" />
               {v.toLocaleString()}
-            </div>
+            </button>
           );
         },
         size: 96,
@@ -4081,13 +4367,6 @@ export function BwbrowserCloudAccountsDialog({
           const account = row.original;
           const avatarUrl = resolveAvatarUrl(account.avatar_url);
           const displayName = account.account_name;
-          // 主/子账号：主账号（有子账号）显示展开箭头；子账号显示「子」徽章
-          const childCount = childAccountsByParent.get(account.id)?.length ?? 0;
-          const isChildAccount =
-            (account.parent_id != null && account.parent_id > 0) ||
-            (account.virtual_parent != null && account.virtual_parent > 0);
-          const childBelongsTo = account.virtual_parent ?? account.parent_id;
-          const expanded = expandedAccountIds.has(account.id);
           // 健康检测：图标颜色即结果（绿=健康，黄=需重新登录，灰=未检测）
           const h = healthStates[account.id];
           const hStatus = h?.status ?? "unknown";
@@ -4098,23 +4377,6 @@ export function BwbrowserCloudAccountsDialog({
           return (
             <div className="flex w-full min-w-0 flex-col gap-1">
               <div className="flex items-center gap-2">
-                {/* 展开箭头：仅有子账号的账号显示；无子账号不留占位，内容直接左对齐 */}
-                {childCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => toggleAccountExpand(account.id)}
-                    className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    title={
-                      expanded ? "收起子账号" : `展开 ${childCount} 个子账号`
-                    }
-                  >
-                    {expanded ? (
-                      <LuChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <LuChevronRight className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => void handleCheckHealth(account)}
@@ -4173,7 +4435,7 @@ export function BwbrowserCloudAccountsDialog({
                 >
                   {displayName || "-"}
                 </button>
-                {/* 置顶开关：置顶后该行固定在列表最前，不受平台/人员筛选与分页影响（本地持久化） */}
+                {/* 置顶开关：点击置顶后账号出现在顶部工具库右侧（列表本身不变色、不前置） */}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -4188,8 +4450,8 @@ export function BwbrowserCloudAccountsDialog({
                   )}
                   title={
                     isPinned(account.id)
-                      ? "取消置顶"
-                      : "置顶（固定在列表最前，不受筛选影响）"
+                      ? "取消置顶（从顶部工具库右侧移除）"
+                      : "置顶（显示在顶部工具库右侧）"
                   }
                 >
                   {isPinned(account.id) ? (
@@ -4198,31 +4460,6 @@ export function BwbrowserCloudAccountsDialog({
                     <LuPinOff className="h-3 w-3" />
                   )}
                 </button>
-                {isChildAccount && (
-                  <span
-                    className="shrink-0 cursor-help rounded bg-primary/10 px-1 py-0.5 text-[10px] leading-none text-primary"
-                    title={
-                      account.parent_accounts?.length
-                        ? `母账号（${account.parent_accounts.length}个）：\n` +
-                          account.parent_accounts
-                            .map(
-                              (p) =>
-                                `👑 ${p.account_name || `#${p.id}`}` +
-                                (p.device_id ? `  📱${p.device_id}` : "") +
-                                (p.login_account
-                                  ? `\n   登录: ${p.login_account}`
-                                  : "") +
-                                (p.owner_name ? `  归属: ${p.owner_name}` : ""),
-                            )
-                            .join("\n")
-                        : account.parent_names
-                          ? `母账号：${account.parent_names}`
-                          : `「${childBelongsTo}」的子账号`
-                    }
-                  >
-                    子
-                  </span>
-                )}
               </div>
               {lp && (launching || lp.pct >= 100) && (
                 <div className="flex items-center gap-1 text-[10px] leading-none text-emerald-600">
@@ -4914,7 +5151,7 @@ export function BwbrowserCloudAccountsDialog({
                   <>
                     <LuLoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-500" />
                     <span className="ml-1 truncate text-xs text-amber-600">
-                      正在获取时区信息
+                      获取时区
                     </span>
                   </>
                 ) : isLaunching ? (
@@ -4933,11 +5170,7 @@ export function BwbrowserCloudAccountsDialog({
                     </span>
                   ) : (
                     <span className="ml-1 text-xs">
-                      {isLaunching
-                        ? progress
-                          ? "已启动"
-                          : "启动中"
-                        : "启动浏览器"}
+                      {isLaunching ? (progress ? "已启动" : "启动中") : "启动"}
                     </span>
                   ))}
               </Button>
@@ -4949,12 +5182,24 @@ export function BwbrowserCloudAccountsDialog({
                 title="删除本地数据和服务器 Cookie（无法登录时使用）"
               >
                 <LuWrench className="h-3.5 w-3.5 shrink-0" />
-                <span className="ml-1 text-xs">一键修复</span>
+                <span className="ml-1 text-xs">修复</span>
               </Button>
+              {(isManager || isSuperAdmin) && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 shrink-0 px-2 text-red-600 hover:bg-red-500/10 hover:text-red-700 dark:text-red-400"
+                  onClick={() => void handleDeleteAccount(account)}
+                  title="删除云端账号（移入服务器回收站，可恢复）"
+                >
+                  <LuTrash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="ml-1 text-xs">删除</span>
+                </Button>
+              )}
             </div>
           );
         },
-        size: 260,
+        size: 320,
         enableSorting: false,
       },
     ];
@@ -4986,13 +5231,11 @@ export function BwbrowserCloudAccountsDialog({
     isSuperAdmin,
     handleCheckHealth,
     handleRepairAccount,
+    handleDeleteAccount,
     serverSort,
     setServerSort,
-    childAccountsByParent,
-    expandedAccountIds,
-    toggleAccountExpand,
-    togglePin,
     isPinned,
+    togglePin,
     viewsData,
     viewsLoading,
     viewsMode,
@@ -5316,20 +5559,6 @@ export function BwbrowserCloudAccountsDialog({
             )}
             一键检测健康
           </Button>
-          <button
-            type="button"
-            className={cn(
-              "flex h-7 items-center gap-1 rounded-md border px-3 text-xs transition-colors",
-              showChildrenFlat
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-background hover:bg-accent",
-            )}
-            onClick={toggleShowChildrenFlat}
-            title="开启后子账号也会单独显示在列表里（默认折叠在母账号展开区）。仅影响显示，不改变母子关系。"
-          >
-            <LuUsers className="h-3.5 w-3.5" />
-            子账号平铺
-          </button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -5488,78 +5717,19 @@ export function BwbrowserCloudAccountsDialog({
               ))}
             </TableHeader>
             <TableBody>
-              {table.getRowModel().rows.flatMap((row) => {
+              {/* 2026-12-23：取消「关联账号」按钮与整套关联模式显隐/上色，
+                  列表恢复直接平铺显示全部账号；关联关系在「编辑账号」弹窗查看。 */}
+              {table.getRowModel().rows.map((row) => {
                 const acc = row.original;
-                const isChildRow =
-                  (acc.parent_id != null && acc.parent_id > 0) ||
-                  (acc.virtual_parent != null && acc.virtual_parent > 0);
-                // 多母列表：子账号可在多个母账号下各出现一行（首母=parent_id，其余=virtual_parent）。
-                // 展开归属用 virtual_parent ?? parent_id 定位到对应母账号的展开区。
-                const parentKey = acc.virtual_parent ?? acc.parent_id;
-                // 子账号行：默认只在其母账号处于展开状态时渲染（缩进显示）；
-                // 「单独显示子账号」开关开启后平铺展示（不再折叠）；
-                // 母账号不在当前结果集（被人员/平台筛选掉、或分页跨页切开）
-                // 时也平铺显示——否则子账号会凭空消失（总数有、列表空）；
-                // 搜索时不过滤（keyword 命中家族任一成员会返回整个家族，直接平铺展示，方便搜到子账号）；
-                // 置顶行始终显示（置顶本身就是为了无视筛选把它钉在顶部）
-                if (
-                  isChildRow &&
-                  !(isPinned(acc.id) && acc.virtual_parent == null)
-                ) {
-                  // 置顶豁免只针对真实行（virtual_parent 为空）：VP 附加行是
-                  // 挂在各母账号展开区的「重复行」，须跟随对应母账号的展开状态，
-                  // 否则置顶子账号会在收起的母账号下凭空常驻一行
-                  if (
-                    !keyword.trim() &&
-                    !showChildrenFlat &&
-                    parentKey != null &&
-                    accountIdsInPage.has(parentKey) &&
-                    !expandedAccountIds.has(parentKey)
-                  ) {
-                    return [];
-                  }
-                  // 归属人筛选（2026-12-01 用户拍板）：跨归属子账号只在展开区内显示。
-                  // 母账号不在当前视图（被归属人筛选掉）时，真实子行不再平铺到顶层，
-                  // 否则筛选「路家慧」顶层会出现中转站/bjz 挂载子号。VP 行只为页内
-                  // 母账号生成、跟随展开区，不受此规则影响；搜索与「子账号平铺」开关
-                  // 仍按原逻辑 bypass（查找场景宁可多显示）。
-                  if (
-                    ownerFilter != null &&
-                    !keyword.trim() &&
-                    !showChildrenFlat &&
-                    acc.virtual_parent == null &&
-                    parentKey != null &&
-                    !accountIdsInPage.has(parentKey) &&
-                    acc.owner_id != null &&
-                    acc.owner_id !== ownerFilter
-                  ) {
-                    return [];
-                  }
-                }
-                // 展开家族高亮（2026-12-01）：子账号行随其母账号取色；
-                // 已展开且确有子账号的母账号行自身也取同色，展开区一眼成组
-                const famColor = isChildRow
-                  ? parentKey != null
-                    ? familyColorById.get(parentKey)
-                    : undefined
-                  : expandedAccountIds.has(acc.id)
-                    ? familyColorById.get(acc.id)
-                    : undefined;
-                return [
+                return (
                   <TableRow
-                    key={`${row.id}-${acc.virtual_parent ?? "x"}`}
+                    key={row.id}
                     data-acc-id={acc.id}
                     data-state={row.getIsSelected() && "selected"}
                     className={cn(
                       "group",
                       row.original.status === 1 &&
                         "text-emerald-600 dark:text-emerald-400",
-                      isChildRow && (famColor ?? "bg-muted/30"),
-                      // 展开母账号家族高亮：母账号与子账号同色，不同母账号不同色
-                      famColor,
-                      // 置顶行：明显金色底色 + 左侧金色竖条（2026-11-20 用户要求加深对比）
-                      isPinned(acc.id) &&
-                        "border-l-4 border-amber-500 bg-amber-400/25 dark:bg-amber-400/15",
                     )}
                   >
                     {row.getVisibleCells().map((cell) => (
@@ -5574,8 +5744,8 @@ export function BwbrowserCloudAccountsDialog({
                         )}
                       </TableCell>
                     ))}
-                  </TableRow>,
-                ];
+                  </TableRow>
+                );
               })}
             </TableBody>
           </Table>
@@ -5659,6 +5829,32 @@ export function BwbrowserCloudAccountsDialog({
               <LuStickyNote className="h-3.5 w-3.5" />
               添加备注
             </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1 px-3 text-xs"
+              disabled={isSavingTags}
+              onClick={() => {
+                setTagsDialogTargets(selectedAccounts);
+                setTagsText("");
+                setTagsDialogOpen(true);
+              }}
+            >
+              <LuTag className="h-3.5 w-3.5" />
+              加标签
+            </Button>
+            {(isManager || isSuperAdmin) && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-1 px-3 text-xs text-red-600 hover:bg-red-500/10 hover:text-red-700 dark:text-red-400"
+                disabled={isBatchDeleting}
+                onClick={() => void handleBatchDeleteAccounts(selectedAccounts)}
+              >
+                <LuTrash2 className="h-3.5 w-3.5" />
+                批量删除
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -5820,6 +6016,63 @@ export function BwbrowserCloudAccountsDialog({
               <LuCheck className="h-3.5 w-3.5" />
             )}
             保存备注
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+
+  const tagsDialog = (
+    <Dialog
+      open={tagsDialogOpen}
+      onOpenChange={(open) => !open && setTagsDialogOpen(false)}
+    >
+      <DialogContent className="flex w-[420px] max-w-[95vw] flex-col overflow-hidden p-0">
+        <div className="flex shrink-0 items-center justify-between border-b px-4 py-3">
+          <div className="flex items-center gap-2">
+            <LuTag className="h-4 w-4 text-primary" />
+            <span className="text-sm font-semibold">
+              加标签 -
+              {tagsDialogTargets.length === 1
+                ? ` ${tagsDialogTargets[0]?.account_name}`
+                : ` ${tagsDialogTargets.length} 个账号`}
+            </span>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 w-7 p-0"
+            onClick={() => setTagsDialogOpen(false)}
+          >
+            <LuX className="h-4 w-4" />
+          </Button>
+        </div>
+        <div className="flex flex-col gap-3 p-4">
+          <Input
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+            placeholder="输入标签，多个用逗号分隔"
+            disabled={isSavingTags}
+          />
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Checkbox
+              checked={tagsAppend}
+              onCheckedChange={(checked) => setTagsAppend(checked === true)}
+              disabled={isSavingTags}
+            />
+            <span>追加到原有标签（不勾选则覆盖）</span>
+          </div>
+          <Button
+            size="sm"
+            disabled={isSavingTags || !tagsText.trim()}
+            onClick={() => void handleBatchSetTags()}
+          >
+            {isSavingTags ? (
+              <LuLoaderCircle className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <LuCheck className="h-3.5 w-3.5" />
+            )}
+            保存标签
           </Button>
         </div>
       </DialogContent>
@@ -6214,6 +6467,135 @@ export function BwbrowserCloudAccountsDialog({
     />
   );
 
+  // 编辑弹窗关联明细：优先用 assoc_view 双向数据（完整、跨页）；未返回时回退列表字段
+  type EditAssocItem = {
+    id?: number;
+    account_name?: string;
+    platform?: string;
+    owner_name?: string;
+    device_id?: string;
+    login_account?: string;
+    role?: string;
+  };
+  // 关联角色（2026-12-23）：YouTube 频道/品牌号的成员权限
+  const ASSOC_ROLE_OPTIONS = [
+    "",
+    "主要所有者",
+    "所有者",
+    "管理员",
+    "编辑",
+    "交流员",
+  ];
+  const editParents: EditAssocItem[] = editAssocs
+    ? editAssocs.parents
+    : editAccount?.parent_accounts?.length
+      ? editAccount.parent_accounts
+      : editAccount?.parent_names
+        ? [{ account_name: editAccount.parent_names }]
+        : [];
+  const editChildren: EditAssocItem[] = editAssocs
+    ? editAssocs.children
+    : (childAccountsByParent.get(editAccount?.id ?? -1) ?? []);
+  // 名下关联账号名称：手机编号 + 登录账号（两者皆空时回退账号名称）
+  const childAssocName = (c: EditAssocItem) => {
+    const parts = [c.device_id?.trim(), c.login_account?.trim()].filter(
+      Boolean,
+    );
+    return parts.length > 0 ? parts.join(" · ") : c.account_name || "-";
+  };
+
+  // 点击关联账号 = 启动该账号的指纹浏览器（不在当前列表时先取详情再启动）
+  const launchAssocAccount = useCallback(
+    async (id?: number) => {
+      if (!id) return;
+      const inList = accounts.find((x) => x.id === id);
+      if (inList) {
+        await handleLaunchAccount(inList);
+        return;
+      }
+      try {
+        const detail = await invoke<BwbrowserAccount>(
+          "bwbrowser_get_account_detail",
+          { accountId: id },
+        );
+        await handleLaunchAccount(detail);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showErrorToast(translateBackendError(t, msg));
+      }
+    },
+    [accounts, handleLaunchAccount, t],
+  );
+
+  // 设置关联角色（2026-12-23）：parent/child 表示关系方向，role 为空=清除角色
+  const setAssocRole = useCallback(
+    async (side: "parent" | "child", peerId: number, role: string) => {
+      const selfId = editAccount?.id;
+      if (!selfId) return;
+      const parentId = side === "parent" ? peerId : selfId;
+      const childId = side === "parent" ? selfId : peerId;
+      // 先就地更新，失败再回滚
+      setEditAssocs((prev) => {
+        if (!prev) return prev;
+        if (side === "parent") {
+          return {
+            ...prev,
+            parents: prev.parents.map((it) =>
+              it.id === peerId ? { ...it, role } : it,
+            ),
+          };
+        }
+        return {
+          ...prev,
+          children: prev.children.map((it) =>
+            it.id === peerId ? { ...it, role } : it,
+          ),
+        };
+      });
+      try {
+        await invoke("bwbrowser_set_child_relation", {
+          parentId,
+          childId,
+          on: true,
+          role,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showErrorToast(translateBackendError(t, msg));
+        // 失败回滚：重新拉取服务端关联
+        try {
+          const r = await invoke<{
+            parents?: Array<{
+              id: number;
+              account_name: string;
+              platform?: string;
+              owner_name?: string;
+              role?: string;
+            }>;
+            children?: Array<{
+              id: number;
+              account_name: string;
+              platform?: string;
+              owner_name?: string;
+              role?: string;
+            }>;
+          }>("bwbrowser_account_assocs", { accountId: selfId });
+          setEditAssocs({
+            parents: (r.parents ?? []).map((p) => ({
+              ...p,
+              role: p.role ?? "",
+            })),
+            children: (r.children ?? []).map((c) => ({
+              ...c,
+              role: c.role ?? "",
+            })),
+          });
+        } catch {}
+      }
+    },
+    [editAccount?.id, t],
+  );
+
   // 编辑账号对话框
   const editAccountDialog = (
     <Dialog
@@ -6295,11 +6677,20 @@ export function BwbrowserCloudAccountsDialog({
                             account_name: e.target.value,
                           }))
                         }
+                        // YouTube 账号名由服务端 cron 自动同步频道标识名（@handle），不允许手动输入
+                        readOnly={editAccount?.platform === "youtube"}
                         disabled={!editPerms.canEditAll}
                         className={cn(
+                          editAccount?.platform === "youtube" &&
+                            "bg-muted opacity-70",
                           !editPerms.canEditAll && "bg-muted opacity-70",
                         )}
                       />
+                      {editAccount?.platform === "youtube" && (
+                        <p className="text-[10px] text-muted-foreground">
+                          YouTube 账号名自动同步频道标识名，无需手动维护
+                        </p>
+                      )}
                     </div>
                     <div className="space-y-1">
                       <div className="text-xs font-medium">平台用户名</div>
@@ -6320,209 +6711,229 @@ export function BwbrowserCloudAccountsDialog({
                     </div>
                   </div>
                 </div>
-                {/* 子母账号（只读，默认折叠）：母=本账号挂在谁名下（琥珀），子=挂在谁名下的是本账号（蓝）。
-                    关系是网状的——A 是 B 的母、B 也是 C 的母、C 甚至可以是 A 的母，两边各自展示完整链条 */}
-                {(editAccount?.parent_accounts?.length ||
-                  editAccount?.parent_names ||
-                  (childAccountsByParent.get(editAccount?.id ?? -1)?.length ??
-                    0) > 0) && (
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      className="flex items-center gap-1.5 text-left"
-                      onClick={() => setEditParentFolded((p) => !p)}
-                    >
-                      <LuChevronDown
-                        className={cn(
-                          "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
-                          editParentFolded && "-rotate-90",
-                        )}
-                      />
-                      <span className="text-xs font-medium">
-                        🧬 子母账号
-                        {(editAccount?.parent_accounts?.length ?? 0) > 0 &&
-                        (childAccountsByParent.get(editAccount?.id ?? -1)
-                          ?.length ?? 0) > 0
-                          ? `（母 ${editAccount?.parent_accounts?.length ?? 0} · 子 ${childAccountsByParent.get(editAccount?.id ?? -1)?.length ?? 0}）`
-                          : (editAccount?.parent_accounts?.length ?? 0) > 0
-                            ? `（母 ${editAccount?.parent_accounts?.length ?? 0}）`
-                            : `（子 ${childAccountsByParent.get(editAccount?.id ?? -1)?.length ?? 0}）`}
-                      </span>
-                    </button>
-                    {!editParentFolded && (
-                      <>
-                        {/* 👑 母账号：本账号挂在谁名下 */}
-                        {(editAccount?.parent_accounts?.length
-                          ? editAccount.parent_accounts
-                          : editAccount?.parent_names
-                            ? [{ account_name: editAccount.parent_names }]
-                            : []
-                        ).map((p, pi) => (
-                          <div
-                            key={`p${pi}`}
-                            className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 dark:border-amber-500/20 dark:bg-amber-500/10"
-                          >
-                            <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
-                              👑 母账号
-                              {editAccount?.parent_accounts &&
-                              editAccount.parent_accounts.length > 1
-                                ? ` ${pi + 1}`
-                                : ""}
-                            </span>
-                            <span
-                              className="text-xs font-medium text-amber-700 dark:text-amber-400"
-                              title={p.account_name}
+                {/* 🔗 关联账号（只读，默认折叠）：挂靠=本账号挂在谁名下（琥珀），名下=挂在谁名下的是本账号（蓝）。
+                    关系是网状的——A 挂靠 B、B 也挂靠 C、C 甚至可以挂靠 A，两边各自展示完整链条 */}
+                {(isManager || isSuperAdmin) &&
+                  (editParents.length > 0 || editChildren.length > 0) && (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        className="flex items-center gap-1.5 text-left"
+                        onClick={() => setEditParentFolded((p) => !p)}
+                      >
+                        <LuChevronDown
+                          className={cn(
+                            "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                            editParentFolded && "-rotate-90",
+                          )}
+                        />
+                        <span className="text-xs font-medium">
+                          🔗 关联账号
+                          {editParents.length > 0 && editChildren.length > 0
+                            ? `（挂靠 ${editParents.length} · 名下 ${editChildren.length}）`
+                            : editParents.length > 0
+                              ? `（挂靠 ${editParents.length}）`
+                              : `（名下 ${editChildren.length}）`}
+                        </span>
+                      </button>
+                      {!editParentFolded && (
+                        <>
+                          {/* 👑 挂靠账号：本账号挂在谁名下 */}
+                          {editParents.map((p, pi) => (
+                            <div
+                              key={`p${p.id ?? pi}`}
+                              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 dark:border-amber-500/20 dark:bg-amber-500/10"
                             >
-                              {p.account_name || "-"}
-                              {p.id ? (
-                                <span className="ml-1 text-[10px] text-muted-foreground">
-                                  #{p.id}
+                              <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                👑 挂靠账号
+                                {editParents.length > 1 ? ` ${pi + 1}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="text-xs font-medium text-amber-700 underline-offset-2 hover:underline dark:text-amber-400"
+                                title={`点击启动该账号：${p.account_name || ""}${p.id ? ` (#${p.id})` : ""}`}
+                                onClick={() => void launchAssocAccount(p.id)}
+                              >
+                                {p.account_name || "-"}
+                                {p.id ? (
+                                  <span className="ml-1 text-[10px] text-muted-foreground">
+                                    #{p.id}
+                                  </span>
+                                ) : null}
+                                {p.id &&
+                                (launchProgress[p.id] ||
+                                  launchingIds.has(p.id)) ? (
+                                  <span className="ml-1.5 text-[10px] font-semibold text-primary">
+                                    {launchProgress[p.id]
+                                      ? `${launchProgress[p.id].label} ${Math.floor(launchProgress[p.id].pct)}%`
+                                      : "启动中..."}
+                                  </span>
+                                ) : null}
+                              </button>
+                              {p.device_id ? (
+                                <span className="text-xs text-muted-foreground">
+                                  📱{" "}
+                                  <button
+                                    type="button"
+                                    className="font-mono hover:text-foreground"
+                                    title="点击复制手机编号"
+                                    onClick={() =>
+                                      void navigator.clipboard?.writeText(
+                                        p.device_id || "",
+                                      )
+                                    }
+                                  >
+                                    {p.device_id}
+                                  </button>
                                 </span>
                               ) : null}
-                            </span>
-                            {p.device_id ? (
-                              <span className="text-xs text-muted-foreground">
-                                📱{" "}
+                              {p.login_account ? (
+                                <span className="text-xs text-muted-foreground">
+                                  登录:{" "}
+                                  <button
+                                    type="button"
+                                    className="font-mono hover:text-foreground"
+                                    title="点击复制登录账号"
+                                    onClick={() =>
+                                      void navigator.clipboard?.writeText(
+                                        p.login_account || "",
+                                      )
+                                    }
+                                  >
+                                    {p.login_account}
+                                  </button>
+                                </span>
+                              ) : null}
+                              {p.owner_name ? (
+                                <span className="text-xs text-muted-foreground">
+                                  归属: {p.owner_name}
+                                </span>
+                              ) : null}
+                              {p.id ? (
+                                <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                                  本账号角色
+                                  <select
+                                    className="h-6 rounded border border-amber-300/70 bg-background px-1 text-[11px] text-foreground dark:border-amber-500/30"
+                                    value={p.role ?? ""}
+                                    title="本账号在该挂靠账号中的角色"
+                                    onChange={(e) =>
+                                      void setAssocRole(
+                                        "parent",
+                                        p.id as number,
+                                        e.target.value,
+                                      )
+                                    }
+                                  >
+                                    {ASSOC_ROLE_OPTIONS.map((r) => (
+                                      <option key={r} value={r}>
+                                        {r || "未设置"}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              ) : null}
+                              {p.account_name ? (
                                 <button
                                   type="button"
-                                  className="font-mono hover:text-foreground"
-                                  title="点击复制手机编号"
-                                  onClick={() =>
-                                    void navigator.clipboard?.writeText(
-                                      p.device_id || "",
-                                    )
-                                  }
+                                  className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-primary transition-colors hover:bg-primary/10"
+                                  title={`快速定位母账号：${p.account_name}${p.id ? ` (#${p.id})` : ""}——滚动到该行并高亮`}
+                                  onClick={() => {
+                                    // 快速定位到母账号行：不在当前列表时先按名搜出家族（服务端家族搜索
+                                    // 会把母账号一起返回），列表数据刷新后自动滚动+高亮
+                                    setEditDialogOpen(false);
+                                    if (
+                                      p.id != null &&
+                                      !accounts.some((x) => x.id === p.id)
+                                    ) {
+                                      setKeyword(p.account_name || "");
+                                    }
+                                    setLocateTargetId(p.id ?? null);
+                                  }}
                                 >
-                                  {p.device_id}
+                                  🔍 定位
                                 </button>
+                              ) : null}
+                            </div>
+                          ))}
+                          {/* 🔗 名下关联：挂在本账号名下的账号（蓝色系区分方向） */}
+                          {editChildren.map((c) => (
+                            <div
+                              key={`c${c.id}`}
+                              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 dark:border-blue-500/20 dark:bg-blue-500/10"
+                            >
+                              <span className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                                🔗 名下关联
                               </span>
-                            ) : null}
-                            {p.login_account ? (
-                              <span className="text-xs text-muted-foreground">
-                                登录:{" "}
-                                <button
-                                  type="button"
-                                  className="font-mono hover:text-foreground"
-                                  title="点击复制登录账号"
-                                  onClick={() =>
-                                    void navigator.clipboard?.writeText(
-                                      p.login_account || "",
-                                    )
-                                  }
-                                >
-                                  {p.login_account}
-                                </button>
-                              </span>
-                            ) : null}
-                            {p.owner_name ? (
-                              <span className="text-xs text-muted-foreground">
-                                归属: {p.owner_name}
-                              </span>
-                            ) : null}
-                            {p.account_name ? (
+                              <button
+                                type="button"
+                                className="text-xs font-medium text-blue-700 underline-offset-2 hover:underline dark:text-blue-400"
+                                title={`点击启动该账号：${childAssocName(c)}${c.id ? ` (#${c.id})` : ""}`}
+                                onClick={() => void launchAssocAccount(c.id)}
+                              >
+                                {childAssocName(c)}
+                                {c.id ? (
+                                  <span className="ml-1 text-[10px] text-muted-foreground">
+                                    #{c.id}
+                                  </span>
+                                ) : null}
+                                {c.id &&
+                                (launchProgress[c.id] ||
+                                  launchingIds.has(c.id)) ? (
+                                  <span className="ml-1.5 text-[10px] font-semibold text-primary">
+                                    {launchProgress[c.id]
+                                      ? `${launchProgress[c.id].label} ${Math.floor(launchProgress[c.id].pct)}%`
+                                      : "启动中..."}
+                                  </span>
+                                ) : null}
+                              </button>
+                              {c.owner_name ? (
+                                <span className="text-xs text-muted-foreground">
+                                  归属: {c.owner_name}
+                                </span>
+                              ) : null}
+                              {c.id ? (
+                                <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                                  关联角色
+                                  <select
+                                    className="h-6 rounded border border-blue-300/70 bg-background px-1 text-[11px] text-foreground dark:border-blue-500/30"
+                                    value={c.role ?? ""}
+                                    title="该关联账号在本账号中的角色"
+                                    onChange={(e) =>
+                                      void setAssocRole(
+                                        "child",
+                                        c.id as number,
+                                        e.target.value,
+                                      )
+                                    }
+                                  >
+                                    {ASSOC_ROLE_OPTIONS.map((r) => (
+                                      <option key={r} value={r}>
+                                        {r || "未设置"}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              ) : null}
                               <button
                                 type="button"
                                 className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-primary transition-colors hover:bg-primary/10"
-                                title={`快速定位母账号：${p.account_name}${p.id ? ` (#${p.id})` : ""}——滚动到该行并高亮`}
+                                title={`快速定位子账号：${childAssocName(c)}${c.id ? ` (#${c.id})` : ""}——滚动到该行并高亮`}
                                 onClick={() => {
-                                  // 快速定位到母账号行：不在当前列表时先按名搜出家族（服务端家族搜索
-                                  // 会把母账号一起返回），列表数据刷新后自动滚动+高亮
                                   setEditDialogOpen(false);
-                                  if (
-                                    p.id != null &&
-                                    !accounts.some((x) => x.id === p.id)
-                                  ) {
-                                    setKeyword(p.account_name || "");
+                                  if (!accounts.some((x) => x.id === c.id)) {
+                                    setKeyword(c.account_name || "");
                                   }
-                                  setLocateTargetId(p.id ?? null);
+                                  setLocateTargetId(c.id ?? null);
                                 }}
                               >
                                 🔍 定位
                               </button>
-                            ) : null}
-                          </div>
-                        ))}
-                        {/* 🧩 子账号：挂在本账号名下的账号（蓝色系区分方向） */}
-                        {(
-                          childAccountsByParent.get(editAccount?.id ?? -1) ?? []
-                        ).map((c) => (
-                          <div
-                            key={`c${c.id}`}
-                            className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 dark:border-blue-500/20 dark:bg-blue-500/10"
-                          >
-                            <span className="text-xs font-semibold text-blue-700 dark:text-blue-400">
-                              🧩 子账号
-                            </span>
-                            <span
-                              className="text-xs font-medium text-blue-700 dark:text-blue-400"
-                              title={c.account_name}
-                            >
-                              {c.account_name || "-"}
-                              {c.id ? (
-                                <span className="ml-1 text-[10px] text-muted-foreground">
-                                  #{c.id}
-                                </span>
-                              ) : null}
-                            </span>
-                            {c.device_id ? (
-                              <span className="text-xs text-muted-foreground">
-                                📱{" "}
-                                <button
-                                  type="button"
-                                  className="font-mono hover:text-foreground"
-                                  title="点击复制手机编号"
-                                  onClick={() =>
-                                    void navigator.clipboard?.writeText(
-                                      c.device_id || "",
-                                    )
-                                  }
-                                >
-                                  {c.device_id}
-                                </button>
-                              </span>
-                            ) : null}
-                            {c.login_account ? (
-                              <span className="text-xs text-muted-foreground">
-                                登录:{" "}
-                                <button
-                                  type="button"
-                                  className="font-mono hover:text-foreground"
-                                  title="点击复制登录账号"
-                                  onClick={() =>
-                                    void navigator.clipboard?.writeText(
-                                      c.login_account || "",
-                                    )
-                                  }
-                                >
-                                  {c.login_account}
-                                </button>
-                              </span>
-                            ) : null}
-                            {c.owner_name ? (
-                              <span className="text-xs text-muted-foreground">
-                                归属: {c.owner_name}
-                              </span>
-                            ) : null}
-                            <button
-                              type="button"
-                              className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-primary transition-colors hover:bg-primary/10"
-                              title={`快速定位子账号：${c.account_name}${c.id ? ` (#${c.id})` : ""}——滚动到该行并高亮`}
-                              onClick={() => {
-                                setEditDialogOpen(false);
-                                if (!accounts.some((x) => x.id === c.id)) {
-                                  setKeyword(c.account_name || "");
-                                }
-                                setLocateTargetId(c.id);
-                              }}
-                            >
-                              🔍 定位
-                            </button>
-                          </div>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )}
+                            </div>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  )}
                 <div className="space-y-2 rounded-md border border-dashed p-2.5">
                   <button
                     type="button"
@@ -7540,6 +7951,7 @@ export function BwbrowserCloudAccountsDialog({
                                 })
                               }
                               options={adsenseEmailOptions}
+                              note={(v) => adsenseUsageNote(v, editAccount?.id)}
                               placeholder="用于结算的 AdSense 邮箱（清空 = 删除）"
                             />
                           </div>
@@ -7556,6 +7968,7 @@ export function BwbrowserCloudAccountsDialog({
                                 }))
                               }
                               options={adsensePubIdOptions}
+                              note={(v) => adsenseUsageNote(v, editAccount?.id)}
                               placeholder="格式: pub-0000000000000000（清空 = 删除）"
                             />
                           </div>
@@ -7930,7 +8343,7 @@ export function BwbrowserCloudAccountsDialog({
           )}
         </div>
         <div className="flex items-center justify-between gap-2 border-t px-4 py-3 flex-shrink-0">
-          {/* 设置子账号：管理员可用；子账号同样显示（子账号也可挂载自己的子账号） */}
+          {/* 管理关联账号：管理员可用；关联账号同样可用（关联账号也可挂载自己的关联账号） */}
           {(isManager || isSuperAdmin) && editAccount ? (
             <Button
               variant="outline"
@@ -7938,11 +8351,11 @@ export function BwbrowserCloudAccountsDialog({
               onClick={() => {
                 void handleOpenChildDialog(editAccount);
               }}
-              title={`子账号：${
+              title={`名下关联：${
                 childAccountsByParent.get(editAccount.id)?.length ?? 0
               } 个`}
             >
-              设置子账号
+              管理关联账号
             </Button>
           ) : (
             <span />
@@ -8217,7 +8630,7 @@ export function BwbrowserCloudAccountsDialog({
     [childAccount, childFilteredPages, childQuery, loadChildPage],
   );
 
-  // 子账号设置弹窗（独立静态编辑框：点击主账号行「设置子账号」触发，账号列表懒加载）
+  // 🔗 关联账号管理弹窗（独立静态编辑框：点击「管理关联账号」触发，账号列表懒加载）
   const childAccountDialog = (
     <Dialog
       open={childDialogOpen}
@@ -8228,10 +8641,10 @@ export function BwbrowserCloudAccountsDialog({
       <DialogContent className="w-[760px] max-w-[95vw] p-0 overflow-hidden flex flex-col">
         <div className="flex items-center justify-between border-b px-4 py-3 flex-shrink-0">
           <span className="text-sm font-semibold">
-            设置子账号
+            管理关联账号
             {childAccount && (
               <span className="ml-1 text-xs font-normal text-muted-foreground">
-                - {childAccount.account_name || `#${childAccount.id}`}（主账号）
+                - {childAccount.account_name || `#${childAccount.id}`}
               </span>
             )}
           </span>
@@ -8246,10 +8659,10 @@ export function BwbrowserCloudAccountsDialog({
           </Button>
         </div>
         <div className="space-y-3 p-4 overflow-y-auto flex-1">
-          {/* 已设置的子账号（每个账号一行）：打开弹窗即展示服务端已挂的子账号 + 本轮新勾选 */}
+          {/* 已设置的关联账号（每个账号一行）：打开弹窗即展示服务端已挂的关联账号 + 本轮新勾选 */}
           <div className="space-y-1.5">
             <div className="text-xs font-medium">
-              已设置的子账号
+              已设置的关联账号
               <span className="ml-1 font-normal text-muted-foreground">
                 （{childSelectedAccounts.length} 个）
               </span>
@@ -8257,7 +8670,7 @@ export function BwbrowserCloudAccountsDialog({
             <div className="max-h-32 overflow-y-auto rounded-md border border-border">
               {childSelectedAccounts.length === 0 ? (
                 <div className="p-2.5 text-center text-xs text-muted-foreground">
-                  暂无子账号
+                  暂无关联账号
                 </div>
               ) : (
                 childSelectedAccounts.map((a) => (
@@ -8298,7 +8711,7 @@ export function BwbrowserCloudAccountsDialog({
           <Input
             value={childQuery}
             onChange={(e) => handleChildQueryChange(e.target.value)}
-            placeholder="搜索：账号名称 / 登录账号 / 手机编号 / 备注"
+            placeholder="搜索关键词"
             className="h-8 text-xs"
           />
           <div className="rounded-md border border-border">
@@ -8339,7 +8752,7 @@ export function BwbrowserCloudAccountsDialog({
                       >
                         <TableCell className="py-1.5">
                           <Checkbox
-                            aria-label={`设为 ${a.account_name || `#${a.id}`} 子账号`}
+                            aria-label={`设为 ${a.account_name || `#${a.id}`} 的关联账号`}
                             checked={childChildIds.includes(a.id)}
                             onCheckedChange={(v) =>
                               setChildChildIds((prev) =>
@@ -8974,6 +9387,7 @@ export function BwbrowserCloudAccountsDialog({
         {proxyDialog}
         {ownerDialog}
         {remarkDialog}
+        {tagsDialog}
         {phoneIdDialog}
         {envDialog}
         {boundEnvDialog}
@@ -9063,6 +9477,7 @@ export function BwbrowserCloudAccountsDialog({
       {proxyDialog}
       {ownerDialog}
       {remarkDialog}
+      {tagsDialog}
       {phoneIdDialog}
       {envDialog}
       {boundEnvDialog}

@@ -124,6 +124,7 @@ mod wayfern_manager;
 mod wayfern_persona;
 mod wayfern_terms;
 mod window_decorations;
+mod window_focus;
 // mod theme_detector; // removed: theme detection handled in webview via CSS prefers-color-scheme
 mod account_flags;
 mod agent;
@@ -4195,6 +4196,7 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_delete_vps_data,
       bwbrowser_cloud::bwbrowser_list_accounts,
       bwbrowser_cloud::bwbrowser_adsense_options,
+      bwbrowser_cloud::bwbrowser_account_assocs,
       bwbrowser_cloud::bwbrowser_get_account_health_states,
       bwbrowser_cloud::bwbrowser_check_account_cookie_health,
       bwbrowser_cloud::bwbrowser_get_account_summary,
@@ -4214,6 +4216,11 @@ pub fn run_with_builder(
       bwbrowser_cloud::bwbrowser_sync_proxy,
       bwbrowser_cloud::bwbrowser_sync_proxy_geo,
       bwbrowser_cloud::bwbrowser_delete_proxy,
+      bwbrowser_cloud::bwbrowser_delete_account,
+      bwbrowser_cloud::bwbrowser_list_deleted_proxies,
+      bwbrowser_cloud::bwbrowser_restore_proxy,
+      bwbrowser_cloud::bwbrowser_purge_proxy,
+      bwbrowser_cloud::bwbrowser_purge_all_proxies,
       bwbrowser_cloud::bwbrowser_sync_proxies_to_local,
       bwbrowser_cloud::bwbrowser_pull_proxy_to_local,
       bwbrowser_cloud::bwbrowser_push_local_proxy_to_cloud,
@@ -4271,6 +4278,8 @@ pub fn run_with_builder(
       video_downloader::video_download_retry,
       video_downloader::video_download_delete,
       video_downloader::video_download_clear_finished,
+      video_downloader::video_download_reset_login_helper_dedupe,
+      video_downloader::video_download_open_login_helper,
       video_downloader::video_download_get_settings,
       video_downloader::video_download_list_proxies,
       video_downloader::video_download_update_settings,
