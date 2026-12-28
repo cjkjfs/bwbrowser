@@ -1293,6 +1293,7 @@ function ActionsDropdown({
   environment: _environment,
   isRunning,
   isTrashMode,
+  canDelete,
   onEdit,
   onToggle,
   onExport,
@@ -1312,6 +1313,8 @@ function ActionsDropdown({
   environment: BwbrowserEnvironment;
   isRunning: boolean;
   isTrashMode: boolean;
+  /** 删除/永久删除仅管理员及以上可见 */
+  canDelete: boolean;
   onEdit: () => void;
   onToggle: () => void;
   onExport: () => void;
@@ -1345,13 +1348,15 @@ function ActionsDropdown({
             <LuRotateCcw className="mr-2 size-4" />
             <span>恢复</span>
           </DropdownMenuItem>
-          <DropdownMenuItem
-            onClick={onPermanentDelete}
-            className="cursor-pointer text-destructive focus:text-destructive"
-          >
-            <LuTrash2 className="mr-2 size-4" />
-            <span>永久删除</span>
-          </DropdownMenuItem>
+          {canDelete && (
+            <DropdownMenuItem
+              onClick={onPermanentDelete}
+              className="cursor-pointer text-destructive focus:text-destructive"
+            >
+              <LuTrash2 className="mr-2 size-4" />
+              <span>永久删除</span>
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     );
@@ -1470,14 +1475,16 @@ function ActionsDropdown({
 
         <DropdownMenuSeparator />
 
-        {/* 删除环境 */}
-        <DropdownMenuItem
-          onClick={onDelete}
-          className="cursor-pointer text-destructive focus:text-destructive"
-        >
-          <LuTrash2 className="mr-2 size-4" />
-          <span>删除环境</span>
-        </DropdownMenuItem>
+        {/* 删除环境：仅管理员及以上可见 */}
+        {canDelete && (
+          <DropdownMenuItem
+            onClick={onDelete}
+            className="cursor-pointer text-destructive focus:text-destructive"
+          >
+            <LuTrash2 className="mr-2 size-4" />
+            <span>删除环境</span>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -1547,7 +1554,8 @@ export function BwbrowserEnvManagementDialog({
   embedded = false,
 }: BwbrowserEnvManagementDialogProps) {
   const { isLoggedIn: isBwbrowserLoggedIn } = useBwbrowserAuth();
-  const { isSuperAdmin: isSuperAdminPerm } = useBwbrowserPermissions();
+  const { isSuperAdmin: isSuperAdminPerm, isManagerRole } =
+    useBwbrowserPermissions();
   const { companies, selectedCompanyId, setSelectedCompanyId } =
     useBwbrowserCompany(isSuperAdminPerm, isBwbrowserLoggedIn);
 
@@ -1963,6 +1971,7 @@ export function BwbrowserEnvManagementDialog({
                 environment={env}
                 isRunning={isRunning}
                 isTrashMode={isTrashMode}
+                canDelete={isManagerRole}
                 onEdit={handleEdit}
                 onToggle={handleToggle}
                 onExport={() => showWipToast("导出环境")}
@@ -1986,7 +1995,7 @@ export function BwbrowserEnvManagementDialog({
         enableSorting: false,
       },
     ],
-    [currentPage, pageSize, viewType],
+    [currentPage, pageSize, viewType, isManagerRole],
   );
 
   // 当前页的 rowSelection 状态

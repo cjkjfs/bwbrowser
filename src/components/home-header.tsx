@@ -47,7 +47,7 @@ const DRAG_THRESHOLD_PX = 3;
 const isInteractiveTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof Element)) return false;
   const el = target.closest(
-    "button, a, [role='button'], input, select, textarea, [contenteditable=''], [contenteditable='true']",
+    "button, a, [role='button'], input, select, textarea, [contenteditable=''], [contenteditable='true'], [data-pinned-strip]",
   );
   return el !== null;
 };

@@ -9,6 +9,7 @@ interface CurrentManagementUser {
   id: number;
   permissions?: Record<string, boolean>;
   is_super_admin?: boolean;
+  role?: string;
 }
 
 export function useBwbrowserPermissions() {
@@ -20,6 +21,7 @@ export function useBwbrowserPermissions() {
   const [currentManagementUserId, setCurrentManagementUserId] = useState<
     number | null
   >(null);
+  const [currentUserRole, setCurrentUserRole] = useState("");
 
   useEffect(() => {
     if (!isLoggedIn) {
@@ -27,6 +29,7 @@ export function useBwbrowserPermissions() {
       setIsSuperAdmin(false);
       setPermissionsReady(false);
       setCurrentManagementUserId(null);
+      setCurrentUserRole("");
       return;
     }
     setPermissionsReady(false);
@@ -36,6 +39,7 @@ export function useBwbrowserPermissions() {
         if (cancelled) return;
         setPermissions(result.permissions || {});
         setIsSuperAdmin(result.is_super_admin ?? false);
+        setCurrentUserRole(result.role || "");
         setPermissionsReady(true);
         setCurrentManagementUserId(result.id);
       })
@@ -75,9 +79,18 @@ export function useBwbrowserPermissions() {
   // 云端账号（左侧菜单「云端账号」页面）：users.php allow_cloud_accounts
   const canCloudAccounts = permissions.allow_cloud_accounts ?? false;
 
+  // 管理角色（与 Rust BWBROWSER_AUTH.is_manager_role 判定一致）：
+  // super_admin，或 role ∈ {manager, supervisor, leader, admin, super_admin}
+  const isManagerRole =
+    isSuperAdmin ||
+    ["manager", "supervisor", "leader", "admin", "super_admin"].includes(
+      currentUserRole.toLowerCase(),
+    );
+
   return {
     permissions,
     isSuperAdmin,
+    isManagerRole,
     permissionsReady,
     canManageUsers,
     canDownloadVideos,

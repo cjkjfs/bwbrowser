@@ -67,9 +67,12 @@ export const togglePinnedAccount = (
   accountId: number,
 ): number[] => {
   const cur = getPinnedIds(companyId);
-  const next = cur.includes(accountId)
-    ? cur.filter((x) => x !== accountId)
-    : [...cur, accountId];
+  if (cur.includes(accountId)) {
+    const next = cur.filter((x) => x !== accountId);
+    setPinnedIds(companyId, next);
+    return next;
+  }
+  const next = [...cur, accountId];
   setPinnedIds(companyId, next);
   return next;
 };

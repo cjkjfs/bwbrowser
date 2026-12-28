@@ -6455,6 +6455,98 @@ fn calc_timezone_offset_minutes(timezone: &str) -> i32 {
   }
 }
 
+/// 由 BCP 47 标签派生 Wayfern languages 阶梯：zh-CN → ["zh-CN","zh"]。
+/// 无连字符的标签返回单元素数组。
+fn location_languages(lang: &str) -> Vec<String> {
+  if lang.contains('-') {
+    vec![
+      lang.to_string(),
+      lang.split('-').next().unwrap_or("en").to_string(),
+    ]
+  } else {
+    vec![lang.to_string()]
+  }
+}
+
+/// 用代理 geoip 补齐 location 中「未声明」的字段。
+/// 环境指纹声明（顶层 timezone/language）已在 env_fingerprint_to_wayfern_config
+/// 写入 location 并打上 __declared_* 标记；有标记的字段保留声明值，
+/// 未声明的字段用当前出口 geoip 填充，避免默认 Europe/London 或过时值残留。
+fn fill_location_from_geoip(
+  config: &mut crate::wayfern_manager::WayfernConfig,
+  geo: &ProxyGeoInfo,
+) {
+  let mut loc: serde_json::Map<String, serde_json::Value> = config
+    .location
+    .as_ref()
+    .and_then(|s| serde_json::from_str(s).ok())
+    .unwrap_or_default();
+
+  let declared_tz = loc
+    .get("__declared_timezone")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let declared_lang = loc
+    .get("__declared_language")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+
+  // 生效值：声明的字段取 location 里的持久值，未声明的字段用代理出口 geoip。
+  let eff_tz = if declared_tz {
+    loc.get("timezone")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty() && *s != "ip")
+      .map(|s| s.to_string())
+      .unwrap_or_default()
+  } else {
+    geo.timezone.clone()
+  };
+  let eff_lang = if declared_lang {
+    loc.get("language")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty() && *s != "ip")
+      .map(|s| s.to_string())
+      .unwrap_or_default()
+  } else {
+    geo.language.clone()
+  };
+
+  if !declared_tz {
+    loc.insert("timezone".to_string(), serde_json::json!(eff_tz));
+    loc.insert(
+      "timezoneOffset".to_string(),
+      serde_json::json!(calc_timezone_offset_minutes(&eff_tz)),
+    );
+  }
+  if !declared_lang {
+    loc.insert("language".to_string(), serde_json::json!(eff_lang));
+    loc.insert(
+      "languages".to_string(),
+      serde_json::json!(location_languages(&eff_lang)),
+    );
+  }
+  if let Some(lat) = geo.latitude {
+    loc.insert("latitude".to_string(), serde_json::json!(lat));
+  }
+  if let Some(lon) = geo.longitude {
+    loc.insert("longitude".to_string(), serde_json::json!(lon));
+  }
+  loc.insert("accuracy".to_string(), serde_json::json!(100));
+  config.location = Some(serde_json::to_string(&loc).unwrap_or_default());
+  log_bwbrowser(
+    "launch_account",
+    &format!(
+      "  地理信息填充: timezone={}, language={}, languages={:?}, lat={:?}, lon={:?}, offset={}",
+      eff_tz,
+      eff_lang,
+      location_languages(&eff_lang),
+      geo.latitude,
+      geo.longitude,
+      calc_timezone_offset_minutes(&eff_tz)
+    ),
+  );
+}
+
 /// 将云端环境的 fingerprint_config 转换为 WayfernConfig
 fn env_fingerprint_to_wayfern_config(
   fingerprint_config: &Option<serde_json::Value>,
@@ -6475,13 +6567,84 @@ fn env_fingerprint_to_wayfern_config(
     None => return config,
   };
 
-  if let Some(fc) = fc {
+  if let Some(fc) = fc.as_ref() {
     if let Some(identity_id) = fc.get("identity_id").and_then(|v| v.as_str()) {
       config.identity_id = Some(identity_id.to_string());
     }
 
     if let Some(location) = fc.get("location") {
       config.location = Some(serde_json::to_string(location).unwrap_or_default());
+    }
+
+    // 顶层指纹声明（前端「指纹声明」面板写入；"ip" / 空 = 跟随出口 IP）。
+    // 声明优先于 location 持久值：声明的时区/语言写入 location 并打声明标记，
+    // 供代理 geoip 填充识别「用户声明」与「代理填充」，避免启动时被覆盖回代理时区。
+    let declared_tz = fc
+      .get("timezone")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty() && *s != "ip");
+    let declared_lang = fc
+      .get("language")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty() && *s != "ip");
+    let declared_ilang = fc
+      .get("interfaceLanguage")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty() && *s != "ip");
+    if declared_tz.is_none() && declared_lang.is_none() && declared_ilang.is_none() {
+      // 无任何声明：仅清除历史声明标记，location 里的持久值原样保留
+      // （geoip 填充阶段会自动覆盖为当前出口时区）。
+      if let Some(loc_str) = config.location.as_deref() {
+        if let Ok(mut loc) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+          loc_str,
+        ) {
+          if loc.contains_key("__declared_timezone")
+            || loc.contains_key("__declared_language")
+            || loc.contains_key("__declared_interfaceLanguage")
+          {
+            loc.remove("__declared_timezone");
+            loc.remove("__declared_language");
+            loc.remove("__declared_interfaceLanguage");
+            config.location = Some(serde_json::to_string(&loc).unwrap_or_default());
+          }
+        }
+      }
+    } else {
+      let mut loc: serde_json::Map<String, serde_json::Value> = config
+        .location
+        .as_ref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+      if let Some(tz) = declared_tz {
+        loc.insert("timezone".to_string(), serde_json::json!(tz.to_string()));
+        loc.insert(
+          "timezoneOffset".to_string(),
+          serde_json::json!(calc_timezone_offset_minutes(tz)),
+        );
+        loc.insert("__declared_timezone".to_string(), serde_json::json!(true));
+      }
+      if let Some(lang) = declared_lang {
+        loc.insert("language".to_string(), serde_json::json!(lang.to_string()));
+        loc.insert(
+          "languages".to_string(),
+          serde_json::json!(location_languages(lang)),
+        );
+        loc.insert("__declared_language".to_string(), serde_json::json!(true));
+      }
+      if let Some(ilang) = declared_ilang {
+        loc.insert(
+          "interfaceLanguage".to_string(),
+          serde_json::json!(ilang.to_string()),
+        );
+        loc.insert(
+          "__declared_interfaceLanguage".to_string(),
+          serde_json::json!(true),
+        );
+      }
+      config.location = Some(serde_json::to_string(&loc).unwrap_or_default());
     }
 
     if let Some(os) = fc.get("os").and_then(|v| v.as_str()) {
@@ -6547,11 +6710,59 @@ fn default_wayfern_config_for_host() -> crate::wayfern_manager::WayfernConfig {
 
 /// 将 WayfernConfig 转换为 fingerprint_config JSON 字符串（用于 sync_cloud_env）
 fn wayfern_config_to_fingerprint_json(config: &crate::wayfern_manager::WayfernConfig) -> String {
+  // 顶层 timezone/language/interfaceLanguage 回填「用户声明」的值（location 中带
+  // __declared_* 标记的字段）；未声明的字段保持 "ip"（跟随出口 IP），避免把
+  // 代理 geoip 填充值误写成声明。
+  let mut tz = "ip".to_string();
+  let mut lang = "ip".to_string();
+  let mut ilang = "ip".to_string();
+  if let Some(loc_str) = config.location.as_deref() {
+    if let Ok(loc_val) = serde_json::from_str::<serde_json::Value>(loc_str) {
+      let pick = |key: &str| {
+        loc_val
+          .get(key)
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty() && *s != "ip")
+          .map(|s| s.to_string())
+      };
+      let declared_tz = loc_val
+        .get("__declared_timezone")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let declared_lang = loc_val
+        .get("__declared_language")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let declared_ilang = loc_val
+        .get("__declared_interfaceLanguage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      if declared_tz {
+        if let Some(v) = pick("timezone") {
+          tz = v;
+        }
+      }
+      if declared_lang {
+        if let Some(v) = pick("language") {
+          lang = v;
+        }
+      }
+      // interfaceLanguage 只有在用户显式声明时才回填（location 里带声明标记）；
+      // 未声明保持 "ip"（跟随出口 IP），避免清除声明后 location 残留旧值复活。
+      if declared_ilang {
+        if let Some(v) = pick("interfaceLanguage") {
+          ilang = v;
+        }
+      }
+    }
+  }
+
   let mut obj = serde_json::json!({
     "os": config.os.as_deref().unwrap_or("windows"),
-    "timezone": "ip",
-    "language": "ip",
-    "interfaceLanguage": "ip",
+    "timezone": tz,
+    "language": lang,
+    "interfaceLanguage": ilang,
     "geolocation": "ip",
     "geolocationPrompt": "allow",
   });
@@ -7519,55 +7730,9 @@ async fn build_wayfern_config(
         if config.os.is_none() {
           config.os = default_wayfern_config_for_host().os;
         }
-        // 始终用代理 geoip 覆盖时区
-        // 服务器环境中的 timezone 通常是 Wayfern 默认值（Europe/London），不是真实代理时区
+        // 用代理 geoip 补齐 location：声明的时区/语言保留声明值，未声明的用出口 geoip 填充
         if let Some(geo) = geo_info {
-          let mut loc: serde_json::Map<String, serde_json::Value> = config
-            .location
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-          let old_tz = loc
-            .get("timezone")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
-          loc.insert("timezone".to_string(), serde_json::json!(geo.timezone));
-          loc.insert("language".to_string(), serde_json::json!(geo.language));
-          // languages 数组：[en-US, en] 防止中文泄露
-          let lang = &geo.language;
-          let langs_arr = if lang.contains('-') {
-            vec![
-              lang.clone(),
-              lang.split('-').next().unwrap_or("en").to_string(),
-            ]
-          } else {
-            vec![lang.clone()]
-          };
-          loc.insert("languages".to_string(), serde_json::json!(langs_arr));
-          if let Some(lat) = geo.latitude {
-            loc.insert("latitude".to_string(), serde_json::json!(lat));
-          }
-          if let Some(lon) = geo.longitude {
-            loc.insert("longitude".to_string(), serde_json::json!(lon));
-          }
-          // 计算正确的 timezoneOffset（分钟）
-          // 浏览器中 timezoneOffset 是 UTC 相对于本地的偏移（分钟），即 UTC - local
-          // 例如 America/Los_Angeles PDT = UTC-7 → offset = +420
-          let tz_offset = calc_timezone_offset_minutes(&geo.timezone);
-          loc.insert("timezoneOffset".to_string(), serde_json::json!(tz_offset));
-          config.location = Some(serde_json::to_string(&loc).unwrap_or_default());
-          log_bwbrowser(
-            "launch_account",
-            &format!(
-              "  地理信息覆盖: timezone={}, language={}, languages={:?}, lat={:?}, lon={:?}, offset={}",
-              geo.timezone, geo.language, langs_arr, geo.latitude, geo.longitude, tz_offset
-            ),
-          );
-          log_bwbrowser(
-            "launch_account",
-            &format!("  时区覆盖: {} → {}", old_tz, geo.timezone),
-          );
+          fill_location_from_geoip(&mut config, geo);
           // 同步更新到服务器
           let fp_json = wayfern_config_to_fingerprint_json(&config);
           let _ = BWBROWSER_AUTH
@@ -7601,36 +7766,7 @@ async fn build_wayfern_config(
               config.os = default_wayfern_config_for_host().os;
             }
             if let Some(geo) = geo_info {
-              let mut loc: serde_json::Map<String, serde_json::Value> = config
-                .location
-                .as_ref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-              loc.insert("timezone".to_string(), serde_json::json!(geo.timezone));
-              loc.insert("language".to_string(), serde_json::json!(geo.language));
-              let lang = &geo.language;
-              let langs_arr = if lang.contains('-') {
-                vec![
-                  lang.clone(),
-                  lang.split('-').next().unwrap_or("en").to_string(),
-                ]
-              } else {
-                vec![lang.clone()]
-              };
-              loc.insert("languages".to_string(), serde_json::json!(langs_arr));
-              if let Some(lat) = geo.latitude {
-                loc.insert("latitude".to_string(), serde_json::json!(lat));
-              }
-              if let Some(lon) = geo.longitude {
-                loc.insert("longitude".to_string(), serde_json::json!(lon));
-              }
-              let tz_offset = calc_timezone_offset_minutes(&geo.timezone);
-              loc.insert("timezoneOffset".to_string(), serde_json::json!(tz_offset));
-              config.location = Some(serde_json::to_string(&loc).unwrap_or_default());
-              log_bwbrowser(
-                "launch_account",
-                &format!("  地理信息覆盖: timezone={}", geo.timezone),
-              );
+              fill_location_from_geoip(&mut config, geo);
             }
             return (Some(config), None);
           }
@@ -8621,60 +8757,12 @@ async fn launch_account_impl(
     );
   }
 
-  // 2.1 始终用代理 geoip 覆盖 wayfern_config 的 location
-  //     服务器环境的 timezone 通常是 Wayfern 默认值（Europe/London），不是真实代理时区
+  // 2.1 用代理 geoip 补齐 location：用户声明的时区/语言保留声明值，
+  //     未声明的字段用出口 geoip 填充（幂等，build_wayfern_config 已填充过一次）
   let wayfern_config = match wayfern_config {
     Some(mut wc) => {
       if let Some(geo) = geo_info.as_ref() {
-        let old_tz = wc
-          .location
-          .as_ref()
-          .and_then(|loc_str| {
-            serde_json::from_str::<serde_json::Value>(loc_str)
-              .ok()
-              .and_then(|v| {
-                v.get("timezone")
-                  .and_then(|t| t.as_str())
-                  .map(|s| s.to_string())
-              })
-          })
-          .unwrap_or_default();
-        let mut loc: serde_json::Map<String, serde_json::Value> = wc
-          .location
-          .as_ref()
-          .and_then(|s| serde_json::from_str(s).ok())
-          .unwrap_or_default();
-        loc.insert("timezone".to_string(), serde_json::json!(geo.timezone));
-        loc.insert("language".to_string(), serde_json::json!(geo.language));
-        // languages 数组：[en-US, en] 防止中文泄露
-        let lang = &geo.language;
-        let langs_arr = if lang.contains('-') {
-          vec![
-            lang.clone(),
-            lang.split('-').next().unwrap_or("en").to_string(),
-          ]
-        } else {
-          vec![lang.clone()]
-        };
-        loc.insert("languages".to_string(), serde_json::json!(langs_arr));
-        if let Some(lat) = geo.latitude {
-          loc.insert("latitude".to_string(), serde_json::json!(lat));
-        }
-        if let Some(lon) = geo.longitude {
-          loc.insert("longitude".to_string(), serde_json::json!(lon));
-        }
-        // 计算正确的 timezoneOffset（分钟）
-        let tz_offset = calc_timezone_offset_minutes(&geo.timezone);
-        loc.insert("timezoneOffset".to_string(), serde_json::json!(tz_offset));
-        loc.insert("accuracy".to_string(), serde_json::json!(100));
-        wc.location = Some(serde_json::to_string(&loc).unwrap_or_default());
-        log_bwbrowser(
-          "launch_account",
-          &format!(
-            "  时区覆盖 (step 2.1): {} → {}, languages={:?}, offset={}",
-            old_tz, geo.timezone, langs_arr, tz_offset
-          ),
-        );
+        fill_location_from_geoip(&mut wc, geo);
       } else {
         let current_tz = wc.location.as_ref().and_then(|loc_str| {
           serde_json::from_str::<serde_json::Value>(loc_str)
@@ -8736,6 +8824,28 @@ async fn launch_account_impl(
       geo_info.as_ref().map(|geo| geo.timezone.clone())
     } else {
       from_config
+    }
+  };
+
+  // 提前提取 language（CDP 兜底路径用；wayfern_config 后面会被 move）
+  // 声明的语言已在 location 中有值，未声明则退回代理出口 geoip
+  let lang_for_cdp: Option<String> = {
+    let lang_from_config = wayfern_config.as_ref().and_then(|wc| {
+      wc.location.as_ref().and_then(|loc_str| {
+        serde_json::from_str::<serde_json::Value>(loc_str)
+          .ok()
+          .and_then(|v| {
+            v.get("language")
+              .and_then(|t| t.as_str())
+              .map(|s| s.to_string())
+          })
+      })
+    });
+
+    if lang_from_config.as_ref().is_none_or(|l| l.is_empty()) {
+      geo_info.as_ref().map(|geo| geo.language.clone())
+    } else {
+      lang_from_config
     }
   };
 
@@ -9698,7 +9808,7 @@ async fn launch_account_impl(
           // 第一步：用 Wayfern 自己的 CDP 命令设置时区 + 语言
           //   getFingerprint → 修改 timezone + language → setFingerprint
           //   这样时区和语言都是 Wayfern 内核级设置，所有 tab 都生效
-          let lang = geo_info.as_ref().map(|geo| geo.language.as_str());
+          let lang = lang_for_cdp.as_deref();
           let lat = geo_info.as_ref().and_then(|geo| geo.latitude);
           let lng = geo_info.as_ref().and_then(|geo| geo.longitude);
           log_bwbrowser(
