@@ -16,6 +16,7 @@ import { useTranslation } from "react-i18next";
 import {
   LuArrowDown,
   LuArrowUp,
+  LuBot,
   LuCheck,
   LuChevronDown,
   LuChevronLeft,
@@ -4047,6 +4048,68 @@ export function BwbrowserCloudAccountsDialog({
     }
   }, []);
 
+  // 复制 AI 助手接管指令：没启动就启动，拿到端口即等待下一步命令
+  const handleCopyAiAgentPrompt = useCallback(
+    async (account: BwbrowserAccount) => {
+      const accountName = account.account_name || String(account.id);
+      const expectedProfileName = `${accountName}_${account.id}`;
+      const email = account.login_account || account.aux_email || "";
+      let localProfileId = "";
+      let apiToken = "";
+      let apiPort = 10108;
+      let apiEnabled = false;
+      try {
+        const [profiles, settings] = await Promise.all([
+          invoke<Array<{ id?: string; name?: string }>>(
+            "list_browser_profiles",
+          ),
+          invoke<{
+            api_token?: string | null;
+            api_port?: number | null;
+            api_enabled?: boolean;
+          }>("get_app_settings"),
+        ]);
+        const hit =
+          profiles.find((p) => p.name === expectedProfileName) ||
+          profiles.find((p) =>
+            (p.name || "").toLowerCase().includes(accountName.toLowerCase()),
+          );
+        if (hit) localProfileId = hit.id || "";
+        apiToken = settings.api_token || "";
+        apiPort = settings.api_port || 10108;
+        apiEnabled = Boolean(settings.api_enabled);
+      } catch {
+        // 拿不到本地列表时提示重定位
+      }
+      const copy = (
+        text: string,
+        ok = "AI 助手接管指令已复制，粘贴给 AI 即可",
+      ) =>
+        navigator.clipboard.writeText(text).then(
+          () => showSuccessToast(ok),
+          () => showErrorToast("复制失败，请检查剪贴板权限"),
+        );
+      if (!localProfileId || !apiEnabled || !apiToken) {
+        copy(
+          `接管 BWBrowser：${accountName}（本地配置名=${expectedProfileName}${email ? `，邮箱=${email}` : ""}）\n本机 API 未就绪或本地 profile 未匹配，先点该账号界面「启动」，再重新点「AI助手」按钮复制指令；不要猜、不要接管其他浏览器。`,
+          "已复制简要身份，请先启动账号后重试",
+        );
+        return;
+      }
+      const launchCmd = `$h=@{Authorization='Bearer ${apiToken}'}; Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:${apiPort}/v1/profiles/${localProfileId}/run' -Headers $h -ContentType 'application/json' -Body '{}' | ConvertTo-Json -Compress`;
+      const prompt = [
+        `接管 BWBrowser：${accountName}（本地配置id=${localProfileId}${email ? `，邮箱=${email}` : ""}）`,
+        "未启动就启动，原样执行这一条：",
+        launchCmd,
+        "返回 remote_debugging_port 即准备完毕；不要核对身份、不要截图、不要列元素、不要连其他浏览器，直接等我下一步命令。",
+        `后续工具：控制台只连该端口（GET http://127.0.0.1:<P>/json 取 webSocketDebuggerUrl，走 Page/DOM/Input，不用 Runtime.evaluate），或带 $h 调 POST http://127.0.0.1:${apiPort}/v1/profiles/${localProfileId}/agent/perceive（body {}）读页面。`,
+        `视频下载：POST http://127.0.0.1:10118/v1/video-download/enqueue（无需 token），body {"url":"视频地址","profileId":"${localProfileId}"}；返回的 taskId 可用 GET http://127.0.0.1:10118/v1/video-download/task/<taskId> 查进度。`,
+      ].join("\n");
+      copy(prompt);
+    },
+    [],
+  );
+
   // 删除云端账号（软删除 → 服务器 PHP 账号管理页回收站，可恢复）
   const handleDeleteAccount = useCallback(
     async (account: BwbrowserAccount) => {
@@ -5178,6 +5241,16 @@ export function BwbrowserCloudAccountsDialog({
                 variant="ghost"
                 size="sm"
                 className="h-6 shrink-0 px-2"
+                onClick={() => void handleCopyAiAgentPrompt(account)}
+                title="复制该账号的 AI 助手接管指令（粘贴给 AI 即可启动并控制浏览器）"
+              >
+                <LuBot className="h-3.5 w-3.5 shrink-0 text-violet-500" />
+                <span className="ml-1 text-xs">AI助手</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 shrink-0 px-2"
                 onClick={() => void handleRepairAccount(account)}
                 title="删除本地数据和服务器 Cookie（无法登录时使用）"
               >
@@ -5199,7 +5272,7 @@ export function BwbrowserCloudAccountsDialog({
             </div>
           );
         },
-        size: 320,
+        size: 390,
         enableSorting: false,
       },
     ];
@@ -5231,6 +5304,7 @@ export function BwbrowserCloudAccountsDialog({
     isSuperAdmin,
     handleCheckHealth,
     handleRepairAccount,
+    handleCopyAiAgentPrompt,
     handleDeleteAccount,
     serverSort,
     setServerSort,

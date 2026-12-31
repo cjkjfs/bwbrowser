@@ -2947,6 +2947,13 @@ const TaskRow = memo(function TaskRow({
     return `${Math.floor(seconds / 3600)} 时 ${Math.floor((seconds % 3600) / 60)} 分`;
   };
 
+  /** 秒级时间戳 → 本地时间「年-月-日 时:分:秒」（started_at 为 Unix 秒）。 */
+  const formatDateTime = (seconds: number) => {
+    const d = new Date(seconds * 1000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+
   /** 播放/点赞/评论数缩写显示（12345 → 1.2万）。 */
   const formatCountShort = (n: number | null | undefined) => {
     if (n === null || n === undefined || n <= 0) return null;
@@ -3212,6 +3219,11 @@ const TaskRow = memo(function TaskRow({
               {task.started_at && task.finished_at && (
                 <span>
                   用时 {formatDuration(task.finished_at - task.started_at)}
+                </span>
+              )}
+              {task.started_at && (
+                <span title="开始下载时间">
+                  开始 {formatDateTime(task.started_at)}
                 </span>
               )}
               {task.filename && (
